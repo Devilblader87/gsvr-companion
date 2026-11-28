@@ -18,8 +18,8 @@ from ro_conv import api, dungeons  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
 CS = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoDungeon.cs')
-CLIENT = '/path/to/gsvr-testdata Online/'
-PACKS = os.environ.get('RO_DUNGEON_PACKS', '/path/to/gsvr-testdata')
+CLIENT = '/Volumes/Daten/ro_data/Ragnarok Online/'
+PACKS = os.environ.get('RO_DUNGEON_PACKS', '/Volumes/Daten/ro_out/w37')
 
 
 def rd(p):

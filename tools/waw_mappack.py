@@ -7,7 +7,7 @@ one RGBA32 lightmap, the entity text, and these sections:
 
   MODL  1 record (the world; no brush entities yet), PLAN/HNOD empty (no GoldSrc hull: every headnode = -1 empty)
   ENTS / EKVS  keyvalue table over the entity text (all map ents, worldspawn first, + info_player_deathmatch aliases)
-  CLIP  collision mesh: clipMap brushes (solid | playerclip) + collision triangles + static model collision LODs,
+  CLIP  collision mesh: world clipMap brushes (solid | playerclip; not the brush entities' brushes) + collision triangles + static model collision LODs,
         welded, internal brush faces removed. Unity metres. The loader appends it to the map collider and chunks it.
   SKY6  6 RGBA faces rendered from the map's skybox xmodel (GoldSrc face order rt bk lf ft up dn)
   CSRF  (CoD extension, older loaders skip it) uint8 per CLIP triangle = WaW SURF_TYPE_* index (footsteps/impacts)
@@ -60,10 +60,12 @@ import waw_gfx  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_map as wm  # noqa: E402
 
-VERSION = 3      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 4      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
+#                  4: CLIP = world brushes only: the brush entities' (triggers, script_brushmodels) local-space brushes around the
+#                     map origin were invisible walls (mp_dome 9 / 33 TDM spawns reachable -> 33 / 33; tools/waw_reach.py)
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -505,8 +507,12 @@ def collision(md, log, extra=(), boxes=()):
     stats = {}
     polys = []           # (points, outward normal, surftype, source)
     nb = 0
+    nsub = 0
     for b in md.brushes:
-        if not b["contents"] & wm.PLAYER_SOLID:
+        if b.get("submodel"):
+            nsub += 1                   # brush entity (trigger / script_brushmodel) in local space: never world collision
+            continue
+        if not wm.blocks_player(b):
             continue
         nb += 1
         for pi, poly in wm.brush_polys(b["planes"]):
@@ -514,6 +520,7 @@ def collision(md, log, extra=(), boxes=()):
             st = (md.cmaterials[mn][1] >> 20) & 0x1F if mn is not None and 0 <= mn < len(md.cmaterials) else 0
             polys.append((poly, b["planes"][pi][0], st, "brush"))
     stats["brushes_player_solid"] = nb
+    stats["brushes_submodel_skipped"] = nsub
     stats["brush_faces"] = len(polys)
     # internal faces: two brush faces with the same (rounded) outline and opposite normals touch -> drop both
     q = 1.0 / 8.0

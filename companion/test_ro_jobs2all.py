@@ -20,10 +20,10 @@ import ro_jobs2q_gen as Q  # noqa: E402
 
 QT = os.path.join(REPO, 'unity/Assets/GoldSrcVR/Editor/ro_jobs2q.txt')
 S2 = os.path.join(REPO, 'unity/Assets/GoldSrcVR/Editor/ro_skills2.txt')
-RA_NPC = os.environ.get('RO_RA_NPC', '/path/to/gsvr-testdata')
-RA_DIR = os.environ.get('RO_RA_DIR', '/path/to/gsvr-testdata')
-RA_DB = os.environ.get('RO_RA_DB', '/path/to/gsvr-testdata')
-OWNER = os.environ.get('GSVR_RO_INSTALL', '/path/to/gsvr-testdata Online')
+RA_NPC = os.environ.get('RO_RA_NPC', '/Volumes/Daten/w45/rathena_src/ra/npc')
+RA_DIR = os.environ.get('RO_RA_DIR', '/Volumes/Daten/w37/jobs2_ra')
+RA_DB = os.environ.get('RO_RA_DB', '/Volumes/Daten/w45/rathena_src/ra/db/pre-re')
+OWNER = os.environ.get('GSVR_RO_INSTALL', '/Volumes/Daten/ro_data/Ragnarok Online')
 
 
 class Jobs2All(unittest.TestCase):

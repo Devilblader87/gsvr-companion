@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 from ro_conv import api, grf, img, ui, items  # noqa: E402
 import test_ro_e2e as E2E  # noqa: E402
 
-REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/path/to/gsvr-testdata Online")
+REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/Volumes/Daten/ro_data/Ragnarok Online")
 UIP = 'data\\texture\\유저인터페이스\\'
 
 

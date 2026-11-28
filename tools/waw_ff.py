@@ -26,7 +26,7 @@ Usage:
   waw_ff.py xmodel <file.ff> <xmodel name> [--obj out.obj] [--lod 0]
   waw_ff.py sound  <file.ff> <path substring> [--out dir] [--pcm]  dump inline RIFF loaded sounds (+ PCM16)
   waw_ff.py weapon <file.ff> <weapon name>        WeaponDef location + int fields that match a value list
-The decompressed zone is cached next to --cache (default /tmp/codwaw_scratch/ff).
+The decompressed zone is cached next to --cache (default /Volumes/Daten/codwaw_scratch/ff).
 """
 import argparse
 import json
@@ -38,7 +38,7 @@ import zlib
 
 MAGIC = b"IWffu100"
 VERSION_WAW_PC = 0x183
-DEFAULT_CACHE = "/tmp/codwaw_scratch/ff"
+DEFAULT_CACHE = "/Volumes/Daten/codwaw_scratch/ff"
 
 # WaW PC XAssetType (confirmed against content: 4 = xanim, 5 = xmodel, 6 = material, 7 = techset,
 # 9 = sound alias list, 12 = clipmap_pvs, 13 = comworld, 15 = gameworld_mp, 17 = gfxworld, 24 = weapon,

@@ -19,9 +19,9 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 from ro_conv import api, culvert, dungeons, jobmaps, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
-RA = os.environ.get('GSVR_RA_JOBS1', '/path/to/gsvr-testdata')
-PACKS = os.environ.get('GSVR_PACKS_JOBS1', '/path/to/gsvr-testdata')
-CLIENT = os.environ.get('GSVR_RO_CLIENT', '/path/to/gsvr-testdata Online')
+RA = os.environ.get('GSVR_RA_JOBS1', '/Volumes/Daten/w41/jobs_ra')
+PACKS = os.environ.get('GSVR_PACKS_JOBS1', '/Volumes/Daten/w41/jobs_allpacks')
+CLIENT = os.environ.get('GSVR_RO_CLIENT', '/Volumes/Daten/ro_data/Ragnarok Online')
 
 
 def rd(p):

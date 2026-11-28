@@ -28,7 +28,7 @@ import waw_xmodel as X  # noqa: E402
 import waw_xanim  # noqa: E402
 import waw_iwd  # noqa: E402
 
-SCRATCH = os.environ.get("CODWAW_SCRATCH", "/tmp/codwaw_scratch")
+SCRATCH = os.environ.get("CODWAW_SCRATCH", "/Volumes/Daten/codwaw_scratch")
 GAME_MAIN = os.environ.get("CODWAW_MAIN", os.path.join(os.path.expanduser("~"), "MacBackup", "GameInstalls", "CoDWaW", "main"))
 
 

@@ -19,8 +19,8 @@ sys.path.insert(0, os.path.join(HERE, 'rose_conv'))
 from ro_conv import api, dungeons, maps2, maps3, maps3_data, mobsets, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
-CLIENT = '/path/to/gsvr-testdata Online/'
-PACKS = os.environ.get('RO_MAPS3_PACKS', '/path/to/gsvr-testdata')
+CLIENT = '/Volumes/Daten/ro_data/Ragnarok Online/'
+PACKS = os.environ.get('RO_MAPS3_PACKS', '/Volumes/Daten/w53/d3_out')
 
 
 def rd(*p):

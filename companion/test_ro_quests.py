@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "rose_conv"))
 ROOT = os.path.dirname(HERE)
 DATA = os.path.join(ROOT, "unity", "Assets", "GoldSrcVR", "Editor", "ro_quests.txt")
 NPCS = os.path.join(ROOT, "unity", "Assets", "GoldSrcVR", "Editor", "ro_npcs.txt")
-REAL_PACKS = os.environ.get("GSVR_RO_REAL_DIR", "/path/to/gsvr-testdata")
+REAL_PACKS = os.environ.get("GSVR_RO_REAL_DIR", "/Volumes/Daten/ro_out/lmv3")
 MAPS = ["prontera", "prt_in", "prt_church", "prt_fild08", "izlude", "izlude_in", "geffen_in", "payon", "payon_in01", "alberta", "alberta_in", "moc_ruins", "moc_prydb1"]          # w53: + the maps of the skill / headgear quest givers
 TALK, KILL, ITEM, GIVE, PAY = 1, 2, 3, 4, 5
 OLD_TAGS = {"q_tutor", "q_swd", "q_mag", "q_arc", "q_aco", "q_asc", "q_mer", "q_mer2", "q_thf", "q_thf2", "q_herb", "q_guard", "q_clerk", "q_nun", "q_tailor", "q_bottle"}

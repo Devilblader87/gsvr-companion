@@ -20,7 +20,7 @@ from ro_conv import api, equip, grf, imf, sprite as S  # noqa: E402
 import test_ro_e2e as E2E  # noqa: E402
 import test_ro_sprite as RS  # noqa: E402
 
-REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/path/to/gsvr-testdata Online")
+REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/Volumes/Daten/ro_data/Ragnarok Online")
 
 
 def _pal_file(seed):

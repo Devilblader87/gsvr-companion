@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ro_conv import grf, img, ui  # noqa: E402
 
-REAL_CLIENT = '/path/to/gsvr-testdata Online'
+REAL_CLIENT = '/Volumes/Daten/ro_data/Ragnarok Online'
 LOGIN_DIR = 'data\\texture\\유저인터페이스\\login_interface\\'
 
 

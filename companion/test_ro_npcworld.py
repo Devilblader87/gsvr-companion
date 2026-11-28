@@ -23,9 +23,9 @@ import rpg1 as P  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 WORLD = os.path.join(ROOT, "unity", "Assets", "GoldSrcVR", "Editor", "ro_npc_world.txt")
-REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/path/to/gsvr-testdata Online")
-REAL_PACKS = os.environ.get("GSVR_RO_REAL_DIR", "/path/to/gsvr-testdata")
-RATHENA = os.environ.get("GSVR_RATHENA", "/path/to/gsvr-testdata")
+REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/Volumes/Daten/ro_data/Ragnarok Online")
+REAL_PACKS = os.environ.get("GSVR_RO_REAL_DIR", "/Volumes/Daten/ro_out/lmv3")
+RATHENA = os.environ.get("GSVR_RATHENA", "/Volumes/Daten/w42/atmo_data/rathena")
 
 
 def rows(kind):

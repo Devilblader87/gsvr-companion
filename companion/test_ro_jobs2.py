@@ -19,8 +19,8 @@ import test_ro_e2e as E  # noqa: E402
 import ro_job2db as G  # noqa: E402
 
 TABLE = os.path.join(REPO, 'unity/Assets/GoldSrcVR/Editor/ro_jobs2.txt')
-OWNER = os.environ.get('GSVR_RO_INSTALL', '/path/to/gsvr-testdata Online')
-RA_DIR = os.environ.get('RO_RA_DIR', '/path/to/gsvr-testdata')
+OWNER = os.environ.get('GSVR_RO_INSTALL', '/Volumes/Daten/ro_data/Ragnarok Online')
+RA_DIR = os.environ.get('RO_RA_DIR', '/Volumes/Daten/w37/jobs2_ra')
 
 
 class _Vfs:

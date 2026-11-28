@@ -37,6 +37,8 @@ definition table of all MP weapons (WDF1 + WDJ1), the sound alias table (SAL1) a
     2 V view (arms 0 + gun, 4 poses: 0 idle, 1 fire frame 1, 2 reload first sound note, 3 reload last sound note),
     7 skinned gun part (bind pose, view-rig model space, 1 pose), 8 skinned arms part (bind pose, 1 pose),
     9 target dummy (MP soldier body + head, posed, model space: feet at y 0, facing +Z; CDUM has its hit boxes).
+    10 / 11 / 12 vehicle hull / turret / barrel (CVEH: the MP tank xmodel LOD0 at its bind pose, model space, split by the bone
+    every vertex is bound to: under tag_barrel = barrel, else under tag_turret = turret, else hull; facing +Z, ground at y 0).
     hideTags are applied: every surface whose bones all sit under a hidden tag is left out (P, W, V, 7).
   atlas: RGBA32, 4 mips, colour maps only (TS_COLOR_MAP), each texture <= --max-px (a lower stored IWI mip, no resampling),
     8 px edge-extended gutter. samples: mono float32 (stereo files are averaged), the sound's own (odd) rate.
@@ -92,6 +94,16 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
 "CNS1" detail atlas (normal + specular maps, tools/waw_gfx.py): int32 hdr[8] = version 1, width, height, mips, normal maps,
   specular maps, 0, 0 + RGBA32 mips. The colour atlas at half resolution (same normalised rects): R / G = normal X / Y
   (tangent space, X along +u, Y along +v), B = specular intensity, A = gloss; (128, 128, 0, 0) where a texture has none.
+"CVEH" MP vehicles (the tanks of the install's MP maps: the script_vehicle xmodels + their VEHICLEFILE vehicles/<type> rawfile,
+  both from the first map zone that has them, mp_roundhouse / mp_downfall / mp_seelow / mp_outskirts):
+  int32 hdr[4]       vehicles V, tags T, keys K, 0
+  int32 veh[V*12]    hull mesh, turret mesh, barrel mesh (GSM1 kinds 10 / 11 / 12, -1 = none), tagFirst, tagCount, keyFirst, keyCount,
+                     typeNameOff, typeNameLen (vehicletype "t34_mp"), modelNameOff, modelNameLen, 0
+  float vehF[V*8]    mins xyz, maxs xyz (LOD0 mesh bounds, Unity m, model space), 0, 0
+  int32 tag[T*4]     vehicle, nameOff, nameLen, parent tag row (-1 = none)
+  float tagF[T*4]    bind position xyz (Unity m, model space), 0     (every bone of the model, e.g. tag_turret, tag_barrel, tag_flash)
+  int32 key[K*4]     vehicle, keyOff, keyLen (VEHICLEFILE key), strOff, strLen (the value as written)
+  float keyF[K]      the value as a number (NaN = not a number / empty)
 "CHUD" HUD images: int32 count, 0; per image int32[8] nameOff, nameLen, w, h, byteOffset (into the pixel area after the
   table), 0, 0, 0 + float[8] drawW, drawH, offsetX, offsetY (virtual 640x480 screen px), fadeSeconds, 0, 0, 0; then the
   RGBA32 pixels (top row first). damage_feedback = the MP hit marker (maps/mp/gametypes/_damagefeedback.gsc: 24x48 at
@@ -132,7 +144,7 @@ import waw_gfx  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 7                # 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 8                # 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -149,6 +161,12 @@ SLOT_NAMES = {v: k[len("WEAP_ANIM_"):].lower() for k, v in S.ENUMS.items()
 SLOT_OF = {n: v for v, n in SLOT_NAMES.items()}
 KINDS = ("fire", "fire2", "empty", "draw", "reload1", "reload2", "reload3", "special1", "special2", "special3")
 K_P, K_W, K_V, K_SKIN_GUN, K_SKIN_ARMS, K_DUMMY = 0, 1, 2, 7, 8, 9
+K_VEH_HULL, K_VEH_TURRET, K_VEH_BARREL = 10, 11, 12
+# MP tanks (maps/mp/_vehicles.gsc vehicle_is_tank: sherman_mp, panzer4_mp, type97_mp, t34_mp; the shipped MP maps place t34_mp + panzer4_mp
+# script_vehicles: mp_roundhouse 3, mp_downfall 8, mp_seelow 10, mp_outskirts 11): (vehicletype, xmodel of the map entity)
+DEFAULT_VEHICLES = (("t34_mp", "veh_t34_mp_dpm_main"), ("panzer4_mp", "veh_ger_panzer_mp_dpm_main"))
+VEHICLE_ZONES = ("mp_roundhouse", "mp_downfall", "mp_seelow", "mp_outskirts")
+VEHICLE_MAX_PX = 512
 # target dummies / team soldiers: (body xmodel, head xmodel, team 0 allies / 1 axis) from the localized MP map zones, posed at frame 0
 # of DUMMY_ANIM. One per MP nation (_teams.gsc: russian = mptype_rus_guard, german = mptype_ger_hnrgrd (models char_ger_hnrgd_*),
 # marines = mptype_usa_raider, japanese = mptype_jap_impinf; the rifle class = game["*_model"]["SNIPER"]). The world picks the
@@ -734,7 +752,77 @@ def dec_cns1(p, s):
     return waw_gfx.dec_cns1(p)
 
 
-CHUNKS = {"CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
+def enc_cveh(o, name):
+    veh, vehF, tag, tagF, key, keyF = _i([]), _f([]), _i([]), _f([]), _i([]), _f([])
+    for v in o["vehicles"]:
+        to, tl = name(v["type"])
+        mo, ml = name(v["model"])
+        veh.extend([v["hull"], v["turret"], v["barrel"], v["tagFirst"], v["tagCount"], v["keyFirst"], v["keyCount"], to, tl, mo, ml, 0])
+        vehF.extend(list(v["mins"]) + list(v["maxs"]) + [0.0, 0.0])
+    for t in o["tags"]:
+        no, nl = name(t["name"])
+        tag.extend([t["vehicle"], no, nl, t["parent"]])
+        tagF.extend(list(t["pos"]) + [0.0])
+    for k in o["keys"]:
+        ko, kl = name(k["key"])
+        so, sl = name(k["str"])
+        key.extend([k["vehicle"], ko, kl, so, sl])
+        keyF.append(k["num"])
+    hdr = _i([len(o["vehicles"]), len(o["tags"]), len(o["keys"]), 0])
+    return b"".join(_b(a) for a in (hdr, veh, vehF, tag, tagF, key, keyF))
+
+
+def dec_cveh(p, s):
+    h, off = _arr("i", p, 0, 4)
+    V, T, K = h[0], h[1], h[2]
+    if not (0 <= V <= 16 and 0 <= T <= 4096 and 0 <= K <= 8192):
+        raise ValueError("CVEH counts")
+    veh, off = _arr("i", p, off, V * 12)
+    vehF, off = _arr("f", p, off, V * 8)
+    tag, off = _arr("i", p, off, T * 4)
+    tagF, off = _arr("f", p, off, T * 4)
+    key, off = _arr("i", p, off, K * 5)
+    keyF, off = _arr("f", p, off, K)
+    if off != len(p):
+        raise ValueError("CVEH size")
+    o = {"vehicles": [], "tags": [], "keys": []}
+    for i in range(V):
+        r, f = veh[i * 12:i * 12 + 12], vehF[i * 8:i * 8 + 8]
+        if r[3] < 0 or r[3] + r[4] > T or r[5] < 0 or r[5] + r[6] > K:
+            raise ValueError("CVEH tag / key range")
+        o["vehicles"].append({"hull": r[0], "turret": r[1], "barrel": r[2], "tagFirst": r[3], "tagCount": r[4], "keyFirst": r[5],
+                              "keyCount": r[6], "type": s(r[7], r[8]), "model": s(r[9], r[10]), "mins": tuple(f[0:3]),
+                              "maxs": tuple(f[3:6])})
+    for i in range(T):
+        r, f = tag[i * 4:i * 4 + 4], tagF[i * 4:i * 4 + 4]
+        if not 0 <= r[0] < V or r[3] < -1 or r[3] >= T:
+            raise ValueError("CVEH tag values")
+        o["tags"].append({"vehicle": r[0], "name": s(r[1], r[2]), "parent": r[3], "pos": tuple(f[0:3])})
+    for i in range(K):
+        r = key[i * 5:i * 5 + 5]
+        if not 0 <= r[0] < V:
+            raise ValueError("CVEH key vehicle")
+        o["keys"].append({"vehicle": r[0], "key": s(r[1], r[2]), "str": s(r[3], r[4]), "num": keyF[i]})
+    return o
+
+
+def vehiclefile(data):
+    """VEHICLEFILE rawfile bytes (backslash separated key / value pairs, like WEAPONFILE) -> [(key, value string)] in file order."""
+    t = data.decode("latin1").rstrip("\x00").split("\\")
+    if not t or t[0] != "VEHICLEFILE":
+        raise ValueError("not a VEHICLEFILE")
+    return [(t[i], t[i + 1]) for i in range(1, len(t) - 1, 2)]
+
+
+def num_or_nan(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return float("nan")
+    return f if math.isfinite(f) else float("nan")
+
+
+CHUNKS = {"CVEH": (enc_cveh, dec_cveh), "CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
           "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
           "CUIM": (enc_cuim, dec_cuim),
           "CNS1": (enc_cns1, dec_cns1)}
@@ -1070,7 +1158,7 @@ def weapon_table(files):
 # ───────────────────────────── builder ─────────────────────────────
 class Builder:
     def __init__(self, game_root, lang="auto", zone_dir=None, weapons=DEFAULT_WEAPONS, arms=DEFAULT_ARMS, max_px=512,
-                 max_clip_s=6.0, impacts=("small", "large"), dummies=DEFAULT_DUMMIES):
+                 max_clip_s=6.0, impacts=("small", "large"), dummies=DEFAULT_DUMMIES, vehicles=DEFAULT_VEHICLES):
         self.game_root = game_root
         self.main_dir = os.path.join(game_root, "main")
         self.lang = find_lang(game_root, lang) if not zone_dir else (lang if lang != "auto" else "custom")
@@ -1083,6 +1171,7 @@ class Builder:
         self.max_clip_s = max_clip_s
         self.impacts = tuple(impacts)
         self.dummy_names = list(dummies)
+        self.vehicle_names = list(vehicles)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
@@ -1335,6 +1424,7 @@ class Builder:
                     self.alias(k)
         progress("sounds", 1, 1)
         cdum = self.dummies() if self.dummy_names else {"dummies": [], "boxes": []}
+        cveh = self.vehicles() if self.vehicle_names else {"vehicles": [], "tags": [], "keys": []}
         hud = {"images": []}
         for nm, dw, dh, ox, oy, fade in HUD_IMAGES + STREAK_HUD:
             if nm in self.iwi:
@@ -1380,7 +1470,7 @@ class Builder:
               "chunks": [("CSK1", csk), ("WDF1", wdf), ("WDJ1", wdj),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CHUD", hud)]
               + ([("CDUM", cdum)] if cdum["dummies"] else []) + ([("CUIM", ui)] if ui["images"] or ui["strings"] else [])
-              + ([("CNS1", cns)] if cns["normals"] else [])}
+              + ([("CNS1", cns)] if cns["normals"] else []) + ([("CVEH", cveh)] if cveh["vehicles"] else [])}
         progress("write", 0, 1)
         data = encode(pk)
         if len(data) > MAX_PACK and ui["images"]:
@@ -1407,7 +1497,8 @@ class Builder:
                       "wdf1": [len(wdf["rows"]), len(wdf["cols"])], "wdj1Bytes": len(wdj["json"]),
                       "hud": [im["name"] for im in hud["images"]], "dummies": len(cdum["dummies"]),
                       "dummyBoxes": len(cdum["boxes"]), "detail": [cns["w"], cns["h"], cns["normals"], cns["speculars"]],
-                      "detailBytes": sum(len(x) for x in cns["levels"]), "seconds": round(time.time() - t0, 1)}
+                      "detailBytes": sum(len(x) for x in cns["levels"]), "vehicles": [v["type"] for v in cveh["vehicles"]],
+                      "seconds": round(time.time() - t0, 1)}
         log(f"{out}: {len(weapons)} weapons, {len(meshes)} meshes ({self.stats['verts']} verts, "
             f"{self.stats['poseVerts']} pose verts), atlas {aw}x{ah}x{MIPS} ({len(self.textures)} textures, "
             f"{len(atlas) / 1e6:.2f} MB), {len(self.sounds)} sounds ({self.stats['soundSeconds']} s, {nsamp * 4 / 1e6:.2f} MB), "
@@ -1524,6 +1615,87 @@ class Builder:
                 f"eye {eye:.2f} m{'' if anim else ' (bind pose: ' + DUMMY_ANIM + ' not in common_mp)'}")
             out["dummies"].append(d)
         return out
+
+    def vehicles(self):
+        """CVEH: the MP tanks (DEFAULT_VEHICLES) from the first map zone of VEHICLE_ZONES that has the xmodel + vehicles/<type> rawfile:
+        LOD0 at the bind pose split into hull / turret / barrel meshes (kinds 10 / 11 / 12) by the bone of each vertex (tag_barrel subtree,
+        tag_turret subtree, rest), every bone's bind position as a tag, every VEHICLEFILE key. Vehicles not found are skipped (logged)."""
+        out = {"vehicles": [], "tags": [], "keys": []}
+        todo = list(self.vehicle_names)
+        for zn in VEHICLE_ZONES:
+            if not todo:
+                break
+            path = os.path.join(self.zone_dir, zn + ".ff")
+            if not os.path.isfile(path):
+                continue
+            w = open_walker(path)
+            for vt, mn in list(todo):
+                raw = w.by_name.get(("XModel", mn)) or w.by_name.get(("XModel", "," + mn))
+                vf = w.by_name.get(("RawFile", "vehicles/" + vt))
+                if raw is None or vf is None:
+                    continue
+                buf = vf.get("buffer") if isinstance(vf, dict) else None
+                data = w.u[buf.pos:buf.pos + buf.count] if isinstance(buf, waw_zone.Blob) and buf.pos is not None else b""
+                try:
+                    kv = vehiclefile(bytes(data))
+                except ValueError as ex:
+                    log(f"vehicle {vt}: vehicles/{vt} in {zn}: {ex}")
+                    continue
+                self.vehicle(out, vt, X.model_from_zone(w, mn), kv, zn)
+                todo.remove((vt, mn))
+            del w
+        for vt, mn in todo:
+            log(f"vehicle {vt} ({mn}): not in the map zones {', '.join(VEHICLE_ZONES)}, skipped")
+        return out
+
+    def vehicle(self, out, vt, model, kv, zn):
+        bones = model["bones"]
+        part = []                       # 0 hull, 1 turret, 2 barrel per bone
+        for b in bones:
+            k, j = 0, len(part)
+            while j >= 0:
+                nm = bones[j]["name"]
+                if nm == "tag_barrel":
+                    k = 2
+                    break
+                if nm == "tag_turret":
+                    k = max(k, 1)
+                j = bones[j]["parent"]
+            part.append(k)
+        rig = waw_pose.build_rig([(model, None)])
+        world = waw_pose.pose(rig, None)
+        mats = skin_mats(world, waw_pose.bind_world(rig))
+        surfs = ([], [], [])
+        for sf in model["lods"][0]["surfs"]:
+            P, N = skin_surface(sf, mats, 0)
+            vp = [part[max(wl, key=lambda x: x[1])[0]] if wl else 0 for wl in sf["weights"]]
+            for k in range(3):
+                tris = [t for t in sf["tris"] if sorted((vp[t[0]], vp[t[1]], vp[t[2]]))[1] == k]
+                if not tris:
+                    continue
+                used = sorted({i for t in tris for i in t})
+                re_ = {o: n for n, o in enumerate(used)}
+                sub = dict(sf)
+                sub["tris"] = [(re_[a], re_[b], re_[c]) for a, b, c in tris]
+                sub["uv"] = [sf["uv"][i] for i in used]
+                surfs[k].append((sub, [P[i] for i in used], [N[i] for i in used]))
+        mi = [self.add_mesh(K_VEH_HULL + k, -1, surfs[k], VEHICLE_MAX_PX) if surfs[k] else -1 for k in range(3)]
+        pts = [p for k in range(3) if mi[k] >= 0 for p in self.meshes[mi[k]]["poses"][0][0]]
+        lo = tuple(min(p[k] for p in pts) for k in range(3)) if pts else (0.0, 0.0, 0.0)
+        hi = tuple(max(p[k] for p in pts) for k in range(3)) if pts else (0.0, 0.0, 0.0)
+        v = len(out["vehicles"])
+        tf = len(out["tags"])
+        for bi, b in enumerate(bones):
+            out["tags"].append({"vehicle": v, "name": b["name"], "parent": tf + b["parent"] if b["parent"] >= 0 else -1,
+                                "pos": u_pos(world[bi][1])})
+        kf = len(out["keys"])
+        for k, val in kv:
+            out["keys"].append({"vehicle": v, "key": k, "str": val, "num": num_or_nan(val)})
+        out["vehicles"].append({"hull": mi[0], "turret": mi[1], "barrel": mi[2], "tagFirst": tf, "tagCount": len(bones), "keyFirst": kf,
+                                "keyCount": len(kv), "type": vt, "model": model["name"], "mins": lo, "maxs": hi})
+        nv = [len(self.meshes[m]["poses"][0][0]) if m >= 0 else 0 for m in mi]
+        log(f"vehicle {vt} ({model['name']}, {zn}): hull / turret / barrel {nv[0]} / {nv[1]} / {nv[2]} verts, {len(bones)} tags, "
+            f"{len(kv)} VEHICLEFILE keys, {hi[2] - lo[2]:.2f} x {hi[0] - lo[0]:.2f} x {hi[1] - lo[1]:.2f} m")
 
     def weapon(self, wn, wi, wdf, arms, arms_mesh, events, csk):
         zw = self.zw
@@ -1747,6 +1919,10 @@ def summarize(pk):
     if cdum:
         out["dummies"] = [{"body": d["body"], "head": d["head"], "team": d["team"], "boxes": d["boxCount"],
                            "height": round(d["maxs"][1] - d["mins"][1], 3), "eye": round(d["eye"], 3)} for d in cdum["dummies"]]
+    cveh = chunk(pk, "CVEH")
+    if cveh:
+        out["vehicles"] = [{"type": v["type"], "model": v["model"], "meshes": [v["hull"], v["turret"], v["barrel"]], "tags": v["tagCount"],
+                            "keys": v["keyCount"]} for v in cveh["vehicles"]]
     return out
 
 
@@ -1797,6 +1973,7 @@ def main(argv=None):
     b.add_argument("--max-clip-s", type=float, default=6.0)
     b.add_argument("--impacts", default="small,large", help="bullet impact alias sets: small,large or none")
     b.add_argument("--dummies", default="default", help="target dummies: default (rus guard, ger honour guard, usa raider, jap imperial infantry rifle soldiers) or none")
+    b.add_argument("--vehicles", default="default", help="MP tanks (CVEH): default (t34_mp, panzer4_mp from the tank maps' zones) or none")
     b.add_argument("--stats", help="write the build statistics as JSON here")
     b.add_argument("out")
     sp.add_parser("catalog", help="print the weapon catalogue (codes, classes, families, bipod twins) as JSON")
@@ -1815,7 +1992,7 @@ def main(argv=None):
         imp = () if a.impacts in ("", "none") else tuple(x for x in a.impacts.split(",") if x)
         bd = Builder(a.game_root, a.lang, a.zone_dir, [x for x in a.weapons.split(",") if x],
                      [x for x in a.arms.split(",") if x], a.max_px, a.max_clip_s, imp,
-                     () if a.dummies == "none" else DEFAULT_DUMMIES)
+                     () if a.dummies == "none" else DEFAULT_DUMMIES, () if a.vehicles == "none" else DEFAULT_VEHICLES)
         st = bd.run(a.out)
         if a.stats:
             with open(a.stats, "w") as fh:

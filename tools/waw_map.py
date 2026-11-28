@@ -25,8 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import waw_zone as wz  # noqa: E402
 
 # decompressed zone cache: only on the dev Mac (scratch disk) or where CODWAW_ZONE_CACHE says; elsewhere (the companion on a
-# player's PC) no cache file is written (it used to create /tmp/... on the current drive)
-CACHE = os.environ.get("CODWAW_ZONE_CACHE") or ("/tmp/codwaw_scratch/map" if os.path.isdir("/tmp/codwaw_scratch") else None)
+# player's PC) no cache file is written (it used to create /Volumes/Daten/... on the current drive)
+CACHE = os.environ.get("CODWAW_ZONE_CACHE") or ("/Volumes/Daten/codwaw_scratch/map" if os.path.isdir("/Volumes/Daten/codwaw_scratch") else None)
 IWD_DIR = os.environ.get("CODWAW_MAIN", os.path.join(os.path.expanduser("~"), "MacBackup", "GameInstalls", "CoDWaW", "main"))   # default for the CLI; --iwd overrides
 
 # IW3-family contents bits (bg_public.h conventions; the ones that matter for player movement)
@@ -35,6 +35,17 @@ CONTENTS = {0x1: "solid", 0x2: "foliage", 0x4: "noncolliding", 0x10: "glass", 0x
             0x2000: "clipshot", 0x4000: "mover", 0x10000: "playerclip", 0x20000: "monsterclip",
             0x8000000: "detail", 0x10000000: "structural", 0x20000000: "transparent"}
 PLAYER_SOLID = 0x1 | 0x10000
+
+
+def blocks_player(b):
+    """True for a clipMap brush the player collides with in the static world: solid | playerclip contents AND a brush of the world
+    model. Brushes of the submodels (cmodels 1..N = the brush entities "model" "*N": trigger_multiple / trigger_hurt / trigger_use /
+    ambient + landmark triggers / script_brushmodel) are stored in their entity's LOCAL space around (0, 0, 0) and carry the brush
+    contents of their material (mostly solid | detail): placed as world brushes they are invisible boxes around the map origin
+    (mp_dome: the 8944 x 6664 x 1312 trigger_hurt *20 and the 2176 x 1472 x 416 ambient trigger *39 enclose the whole centre).
+    The game gives those entities their own contents (triggers are not solid); the gametype scripts delete the script_brushmodels
+    of the other modes."""
+    return bool(b["contents"] & PLAYER_SOLID) and not b.get("submodel")
 SEMANTIC = {0: "2d", 1: "function", 2: "color", 5: "normal", 8: "specular", 11: "water"}
 
 
@@ -359,6 +370,59 @@ class MapData:
         return out
 
     # -- clipMap
+    def _leaf_brushes(self, nodes, i0):
+        """Brush indices under one cLeafBrushNode tree (CM leaf brush nodes: leafBrushCount > 0 = leaf with that many uint16 brush
+        indices; otherwise children at node + childOffset[0 / 1], and leafBrushCount < 0 also has the brushes spanning the split
+        plane in the node right after it; 0 / 0 offsets = empty)."""
+        out, todo, seen = set(), [i0], set()
+        while todo:
+            i = todo.pop()
+            if i in seen or not 0 <= i < len(nodes):
+                continue
+            seen.add(i)
+            n = nodes[i]
+            k = n["leafBrushCount"]
+            if k > 0:
+                b = n["data"]["leaf"]["brushes"]
+                if isinstance(b, wz.Blob) and b.pos is not None:
+                    out.update(struct.unpack_from("<%dH" % k, self.u, b.pos))
+                continue
+            co = n["data"]["children"]["childOffset"]
+            if co[0] == 0 and co[1] == 0:
+                continue
+            if k < 0:
+                todo.append(i + 1)
+            todo += [i + co[0], i + co[1]]
+        return out
+
+    def _submodel_brushes(self):
+        """{brush index: cmodel index >= 1} for the brushes of the brush entities' submodels (see blocks_player); world brushes
+        (reached from the BSP leafs of cmodel 0) are never in it."""
+        c = self.c
+        nodes = items(c["leafbrushNodes"])
+        cms = items(c["cmodels"])
+        leafs = items(c["leafs"])
+        bsp = items(c["nodes"])
+        world = set()
+        if bsp:
+            todo, seen = [0], set()
+            while todo:
+                x = todo.pop()
+                if x < 0:
+                    if -1 - x < len(leafs):
+                        world |= self._leaf_brushes(nodes, leafs[-1 - x]["leafBrushNode"])
+                    continue
+                if x in seen or x >= len(bsp):
+                    continue
+                seen.add(x)
+                todo += list(bsp[x]["children"])
+        out = {}
+        for k in range(1, len(cms)):
+            for bi in self._leaf_brushes(nodes, cms[k]["leaf"]["leafBrushNode"]):
+                if bi not in world:
+                    out.setdefault(bi, k)
+        return out
+
     def _decode_clip(self):
         c = self.c
         planes_ref = deref(c["planes"])
@@ -397,6 +461,10 @@ class MapData:
             self.brushes.append({"contents": b["contents"], "mins": mins, "maxs": maxs, "planes": planes,
                                  "mats": mats, "numsides": ns})
         self.bad_side_refs = bad_side_refs
+        self.submodel_brushes = self._submodel_brushes()
+        for bi, k in self.submodel_brushes.items():
+            if 0 <= bi < len(self.brushes):
+                self.brushes[bi]["submodel"] = k
         self.cverts = [tuple(r) for r in self.arr(c["verts"], "3f")]
         ti = [x[0] for x in self.arr(c["triIndices"], "H")]
         self.ctris = [(ti[3 * k], ti[3 * k + 1], ti[3 * k + 2]) for k in range(len(ti) // 3)]
@@ -536,7 +604,7 @@ def summary(md, tex=None):
     cont = {}
     for b in md.brushes:
         cont[b["contents"]] = cont.get(b["contents"], 0) + 1
-    player_brushes = sum(1 for b in md.brushes if b["contents"] & PLAYER_SOLID)
+    player_brushes = sum(1 for b in md.brushes if blocks_player(b))
     walk = sum(1 for k in range(len(md.ctris)) if md.walk_bits and (md.walk_bits[(3 * k) >> 3] >> ((3 * k) & 7)) & 1)
     classes = {}
     for e in md.ents:
@@ -560,7 +628,8 @@ def summary(md, tex=None):
                           "materials": len(md.smodel_materials), "names": xm_names},
         "clipmap": {
             "planes": len(md.planes), "brushes": len(md.brushes), "brush_sides": len(md.sides),
-            "player_solid_brushes": player_brushes, "brush_side_refs_unresolved": md.bad_side_refs,
+            "player_solid_brushes": player_brushes, "submodel_brushes": len(md.submodel_brushes),
+            "brush_side_refs_unresolved": md.bad_side_refs,
             "brush_contents": {hex(k): v for k, v in sorted(cont.items(), key=lambda kv: -kv[1])},
             "collision_verts": len(md.cverts), "collision_tris": len(md.ctris), "partitions": len(md.partitions),
             "walkable_edge_bits_set": walk, "clip_materials": len(md.cmaterials),
@@ -654,7 +723,7 @@ def export(md, out):
         ncv = len(md.cverts)
         f.write("o brushes\n")
         for bi, b in enumerate(md.brushes):
-            if not b["contents"] & PLAYER_SOLID:
+            if not blocks_player(b):
                 continue
             for pi, poly in brush_polys(b["planes"]):
                 for p in poly:
@@ -798,7 +867,7 @@ def collision_tris(md):
     """(A, B, C, colour) for player-solid brush faces (blue, walkable tops green) and collision tris (orange)."""
     out = []
     for b in md.brushes:
-        if not b["contents"] & PLAYER_SOLID:
+        if not blocks_player(b):
             continue
         clipish = not b["contents"] & 0x1        # playerclip-only brushes: invisible walls
         for pi, poly in brush_polys(b["planes"]):

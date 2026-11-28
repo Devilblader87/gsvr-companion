@@ -4,7 +4,7 @@ builder. Python 3 stdlib only (pypy3 recommended). BYOG: reads the player's own 
 the scratch dir, never into the repo. Format: docs/xmodel.md ("Intermediate export") and docs/xanim.md.
 
   waw_export.py --ff common_mp.ff --arms-ff localized_mp_dome.ff --arms viewmodel_rus_guard_arms
-                --weapons thompson_mp,kar98k_mp,m1garand_mp --out /tmp/codwaw_scratch/export
+                --weapons thompson_mp,kar98k_mp,m1garand_mp --out /Volumes/Daten/codwaw_scratch/export
 
 Writes:
   models/<xmodel>.json + .bin     bones + surfaces (pos/nrm/uv/col/bone idx/weights/tris), WaW units + axes
@@ -225,7 +225,7 @@ def main():
     ap.add_argument("--arms-ff")
     ap.add_argument("--arms", default="viewmodel_rus_guard_arms")
     ap.add_argument("--weapons", default="thompson_mp,kar98k_mp,m1garand_mp")
-    ap.add_argument("--out", default="/tmp/codwaw_scratch/export")
+    ap.add_argument("--out", default="/Volumes/Daten/codwaw_scratch/export")
     ap.add_argument("--no-images", action="store_true", help="do not copy the referenced .iwi files")
     a = ap.parse_args()
     t0 = time.time()

@@ -23,8 +23,8 @@ import ro_itemdb as DB  # noqa: E402
 import test_ro_e2e as E2E  # noqa: E402
 import test_ro_sprite as RS  # noqa: E402
 
-REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/path/to/gsvr-testdata Online")
-RA_SRC = os.environ.get("GSVR_RA_SRC", "/path/to/gsvr-testdata")
+REAL_CLIENT = os.environ.get("GSVR_RO_CLIENT", "/Volumes/Daten/ro_data/Ragnarok Online")
+RA_SRC = os.environ.get("GSVR_RA_SRC", "/Volumes/Daten/w34/ra_src")
 DATA = os.path.join(ROOT, "unity", "Assets", "GoldSrcVR", "Editor", "ro_items.txt")
 
 

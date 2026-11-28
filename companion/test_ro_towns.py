@@ -3,8 +3,8 @@
 the owner's converted packs / iRO client are checked too when they are on this machine (Mac only, else skipped).
 
   cd companion && python3 -I test_ro_towns.py
-  GSVR_RO_TOWNS_PACKS=<dir with ro__<map>.pack>   real packs (default /path/to/gsvr-testdata)
-  GSVR_RO_CLIENT=<iRO client folder>               the RSM survey (default /path/to/gsvr-testdata Online)
+  GSVR_RO_TOWNS_PACKS=<dir with ro__<map>.pack>   real packs (default /Volumes/Daten/ro_out/towns/packs)
+  GSVR_RO_CLIENT=<iRO client folder>               the RSM survey (default /Volumes/Daten/ro_data/Ragnarok Online)
 """
 import collections
 import os
@@ -24,8 +24,8 @@ import rpg1 as P  # noqa: E402
 import ro_towns_warps as TW  # noqa: E402
 
 ED = os.path.join(ROOT, "unity", "Assets", "GoldSrcVR", "Editor")
-PACKS_DIR = os.environ.get("GSVR_RO_TOWNS_PACKS", "/path/to/gsvr-testdata")
-CLIENT = os.environ.get("GSVR_RO_CLIENT", "/path/to/gsvr-testdata Online")
+PACKS_DIR = os.environ.get("GSVR_RO_TOWNS_PACKS", "/Volumes/Daten/ro_out/towns/packs")
+CLIENT = os.environ.get("GSVR_RO_CLIENT", "/Volumes/Daten/ro_data/Ragnarok Online")
 
 
 def rd(*p):
@@ -222,7 +222,7 @@ class RealPacks(unittest.TestCase):
         self.assertGreater(sum(d["mb"] for d in me.values()), budget, "all maps at once would not fit (the budget is real)")
 
 
-@unittest.skipUnless(os.path.isfile("/path/to/gsvr-testdata") and os.path.isfile("/path/to/gsvr-testdata"), "no converted culvert / dungeon packs on this machine")
+@unittest.skipUnless(os.path.isfile("/Volumes/Daten/ro_out/culvert/ro__prt_sewb1.pack") and os.path.isfile("/Volumes/Daten/ro_out/w37/ro__pay_dun00.pack"), "no converted culvert / dungeon packs on this machine")
 class OnDemandPools(unittest.TestCase):
     """w39: the builder's pool needs of the culvert floors (ids 27..30) and the dungeons (31..42) are the measured packs"""
     def test_needs_equal_the_measured_packs(self):
@@ -230,7 +230,7 @@ class OnDemandPools(unittest.TestCase):
         t, o = builder_array(src, "RoMapTerrNeed"), builder_array(src, "RoMapObjNeed")
         n = len(towns.NAMES)
         for i, m in enumerate(culvert.NAMES + dungeons.NAMES):
-            d = TW.measure(os.path.join("/path/to/gsvr-testdata" if m in culvert.NAMES else "/path/to/gsvr-testdata", "ro__%s.pack" % m))
+            d = TW.measure(os.path.join("/Volumes/Daten/ro_out/culvert" if m in culvert.NAMES else "/Volumes/Daten/ro_out/w37", "ro__%s.pack" % m))
             self.assertEqual((t[n + i], o[n + i]), (d["terr"], d["chunks"]), m)
 
 
