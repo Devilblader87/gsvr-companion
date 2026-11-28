@@ -289,11 +289,18 @@ def run_job(state, mconv, job, log):
         mod = (mod or "").lower()
         if not steam.SAFE_NAME.match(mod):
             raise RuntimeError("bad mod name")
+        base = mod.split(".", 1)[0]          # CoD loadout packs: models=codwaw.<code>.<code> (codwaw.py); the index knows the game
         with state.lock:
-            entry = state.index.get(mod)
-            own = state.ownership.get(mod)
+            entry = state.index.get(base)
+            own = state.ownership.get(base)
+        if entry is None and base == "codwaw" and getattr(state, "rescan_for_codwaw", None):
+            # the install may only show after a later rescan (laptop log 0.9.66-cod1: the world's first request came before it): one rescan, then retry
+            state.rescan_for_codwaw()
+            with state.lock:
+                entry = state.index.get(base)
+                own = state.ownership.get(base)
         if entry is None:
-            raise RuntimeError(f"mod '{mod}' not allowed ({own['reason'] if own else 'unknown mod'})")
+            raise RuntimeError(f"mod '{base}' not allowed ({own['reason'] if own else 'unknown mod'})")
         r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
         with state.lock:
             state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"])

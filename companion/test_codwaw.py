@@ -124,12 +124,21 @@ class Installs(unittest.TestCase):
         self.assertEqual(codwaw.ownership([root], "french")[codwaw.MOD]["lang"], "French")
         idx = codwaw.build_index(own)[codwaw.MOD]
         self.assertEqual(list(idx["maps"]), ["mp_dome"])
+        self.assertEqual(idx["maps"]["mp_dome"]["title"], "Dome")
         self.assertEqual(idx["maps"]["mp_dome"]["dir"], "main")
         self.assertTrue(idx["maps"]["mp_dome"]["path"].endswith(os.path.join("zone", "German", "mp_dome.ff")))
         g = codwaw.game_entry(own)
         self.assertEqual((g["id"], g["found"], g["source"]), ("codwaw", True, "manual"))
         # the GUI table gets the row next to the HL mods (companion.rescan appends it to games_section)
         self.assertTrue(all(isinstance(x, dict) and "id" in x for x in games.games_section(own) + [g]))
+
+    def test_more_maps_in_index(self):
+        root = fake_install(os.path.join(self.d, "WaW"), lang="German", maps=("mp_dome", "mp_castle", "mp_makin_day", "mp_upheaval"))
+        idx = codwaw.build_index(codwaw.ownership([root]))[codwaw.MOD]
+        self.assertEqual(list(idx["maps"]), ["mp_dome", "mp_castle", "mp_makin_day"])     # MAPS order; mp_upheaval is not in MAPS
+        self.assertEqual(idx["maps"]["mp_makin_day"]["title"], "Makin Day")
+        self.assertEqual(codwaw.MAPS[0], "mp_dome")
+        self.assertEqual(len(set(codwaw.MAPS)), len(codwaw.MAPS))
 
     def test_not_an_install(self):
         root = os.path.join(self.d, "half")
@@ -173,8 +182,54 @@ class Converters(unittest.TestCase):
         self.assertEqual(a, ["py", "-X", "utf8", "-I", os.path.join(TOOLS, "waw_mappack.py"), "/g/zone/German/mp_dome.ff", "/c/m.tmp",
                              "--iwd", "/g/main"])
         self.assertTrue(w.version.startswith("v-") and m.version.startswith("v-") and w.version != m.version)
+        a = w.argv(game_root="/g", lang="German", out="/c/x.tmp", loadout="sprs.dp.colt")
+        self.assertEqual(a[-3:], ["--loadout", "sprs.dp.colt", "/c/x.tmp"])
         wf = codwaw.WeaponBuilder(frozen=True, python="gsvr-cli")
         self.assertEqual(wf.argv(game_root="/g", lang="english", out="o")[:3], ["gsvr-cli", "--run-converter", os.path.join(TOOLS, "codwaw_pack.py")])
+
+    def test_loadout_names(self):
+        self.assertEqual(codwaw.split_mod("codwaw"), ("codwaw", ""))
+        self.assertEqual(codwaw.split_mod("CODWAW.Sprs.dp"), ("codwaw", "sprs.dp"))
+        self.assertEqual(codwaw.split_mod("cstrike"), ("cstrike", ""))
+        self.assertEqual(codwaw.loadout_codes(""), [])
+        self.assertEqual(codwaw.loadout_codes("sprs.dp.colt.frag.smk"), ["sprs", "dp", "colt", "frag", "smk"])
+        for bad in ("sprs.", ".sprs", "sprs..dp", "sp rs", "sprs.dp.colt.frag.smk.k98.mos", "sprs.sprs", "a" * 13, "../x", "sprs;dp"):
+            with self.assertRaises(RuntimeError, msg=bad):
+                codwaw.loadout_codes(bad)
+
+    def test_loadout_cache(self):
+        """build(): one cache file per loadout (key has l-<codes>), a cache hit never runs the converter, the 6 newest loadout packs stay."""
+        root = fake_install(os.path.join(self.d, "WaW"))
+        pack = tiny_weapon_pack()
+        conv = os.path.join(self.d, "fake_cw.py")
+        with open(conv, "w") as fh:
+            fh.write("import shutil, sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[-1])\n"
+                     % (os.path.join(self.d, "argv.log"), os.path.join(self.d, "w.gsm")))
+        with open(os.path.join(self.d, "w.gsm"), "wb") as fh:
+            fh.write(pack)
+        w = codwaw.WeaponBuilder(converter=conv, frozen=False, python=sys.executable)
+        cache = os.path.join(self.d, "cache")
+        r0 = w.build(cache, "codwaw", root, log=lambda *_: None)
+        r1 = w.build(cache, "codwaw.sprs.dp", root, log=lambda *_: None)
+        self.assertNotEqual(r0["key"], r1["key"])
+        self.assertIn("-l-sprs.dp-", r1["key"])
+        self.assertNotIn("-l-", r0["key"])
+        calls = open(os.path.join(self.d, "argv.log")).read().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--loadout", calls[0])
+        self.assertIn("--loadout sprs.dp ", calls[1])
+        self.assertTrue(w.build(cache, "codwaw.sprs.dp", root, log=lambda *_: None)["cached"])
+        self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 2)
+        with self.assertRaises(RuntimeError):
+            w.build(cache, "codwaw.BAD!", root, log=lambda *_: None)
+        for i, code in enumerate(("k98", "gar", "tom", "mp40", "colt", "frag", "smk")):
+            r = w.build(cache, "codwaw." + code, root, log=lambda *_: None)
+            os.utime(r["path"], (1000 + i, 1000 + i))
+        left = sorted(f for f in os.listdir(cache) if "-l-" in f and f.endswith(".gsm"))
+        self.assertEqual(len(left), codwaw.LOADOUT_KEEP)
+        self.assertFalse(any("-l-k98-" in f for f in left))         # the oldest went
+        self.assertTrue(any("-l-smk-" in f for f in left))
+        self.assertTrue(os.path.isfile(r0["path"]))                 # the starter pack is never pruned
 
     def test_validate_weapons(self):
         good = os.path.join(self.d, "good.gsm")
@@ -245,7 +300,8 @@ class Live(unittest.TestCase):
             fw, fm = os.path.join(work, "fake_cw.py"), os.path.join(work, "fake_map.py")
             with open(fw, "w") as fh:     # argv: build --game-root R --lang L out
                 fh.write("import shutil, sys\nassert sys.argv[1:4] == ['build', '--game-root', %r]\nprint('@progress weapons 1 1')\n"
-                         "shutil.copyfile(%r, sys.argv[-1])\n" % (os.path.normpath(root), os.path.join(src, "w.gsm")))
+                         "open(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[-1])\n"
+                         % (os.path.normpath(root), os.path.join(work, "argv.log"), os.path.join(src, "w.gsm")))
             with open(fm, "w") as fh:     # argv: <ff> <out> --iwd <main>
                 fh.write("import shutil, sys\nassert sys.argv[1].endswith('mp_dome.ff') and sys.argv[3] == '--iwd'\n"
                          "shutil.copyfile(%r, sys.argv[2])\n" % os.path.join(src, "m.bin"))
@@ -278,6 +334,15 @@ class Live(unittest.TestCase):
             s = wait(port, lambda s: s["models"]["req"] == "cw1" and s["models"]["state"] in ("ready", "error"), 30)
             self.assertEqual(s["models"]["state"], "ready", s["models"])
             self.assertEqual(http(port, "/pack/models.bin"), (200, wpack))
+            log("[GSVR-REQ] models=codwaw.sprs.dp.colt req=cw3")          # a loadout pack: the converter gets --loadout
+            s = wait(port, lambda s: s["models"]["req"] == "cw3" and s["models"]["state"] in ("ready", "error"), 30)
+            self.assertEqual(s["models"]["state"], "ready", s["models"])
+            self.assertEqual(s["models"]["mod"], "codwaw.sprs.dp.colt")
+            self.assertEqual(http(port, "/pack/models.bin"), (200, wpack))
+            self.assertIn("--loadout sprs.dp.colt ", open(os.path.join(work, "argv.log")).read().splitlines()[-1])
+            log("[GSVR-REQ] models=codwaw.not!a.loadout req=cw4")         # refused before any converter run
+            s = wait(port, lambda s: s["models"]["req"] == "cw4" and s["models"]["state"] in ("ready", "error"), 30)
+            self.assertEqual(s["models"]["state"], "error", s["models"])
             log("[GSVR-REQ] map=codwaw/mp_dome req=cm1")
             s = wait(port, lambda s: s["req"] == "cm1" and s["state"] in ("ready", "error"), 30)
             self.assertEqual((s["state"], s["map"]), ("ready", "codwaw/mp_dome"), s.get("error"))
@@ -286,7 +351,7 @@ class Live(unittest.TestCase):
             log("[GSVR-REQ] models=codwaw req=cw2")
             s = wait(port, lambda s: s["models"]["req"] == "cw2" and s["models"]["state"] in ("ready", "error"), 30)
             self.assertEqual(s["models"]["state"], "ready", s["models"])
-            log("[GSVR-REQ] map=codwaw/mp_castle req=cm2")          # not in MAPS: never converted
+            log("[GSVR-REQ] map=codwaw/mp_castle req=cm2")          # in MAPS but not in this install: never converted
             s = wait(port, lambda s: s["req"] == "cm2" and s["state"] in ("ready", "error"), 60)
             self.assertEqual(s["state"], "error")
         finally:
@@ -294,10 +359,6 @@ class Live(unittest.TestCase):
                 proc.terminate()
                 proc.wait(10)
             shutil.rmtree(work, ignore_errors=True)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=1)
 
 
 class LateRescan(unittest.TestCase):
@@ -316,3 +377,70 @@ class LateRescan(unittest.TestCase):
         first = st.cwconv
         companion.State.ensure_codwaw(st)
         self.assertIs(st.cwconv, first)
+
+
+class ManifestlessAndPause(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        codwaw.STEAM_ROOTS = None
+
+    def test_detected_without_appmanifest(self):
+        """laptop log cod1: no appmanifest_10090 in the libraries -> still found by the folder scan of steamapps/common (startup too)"""
+        lib = os.path.join(self.d, "SteamLibrary")
+        os.makedirs(os.path.join(lib, "steamapps"))
+        with open(os.path.join(lib, "steamapps", "appmanifest_10.acf"), "w") as fh:
+            fh.write('"AppState" { "appid" "10" "StateFlags" "4" }')
+        fake_install(os.path.join(lib, "steamapps", "common", "Call of Duty - World at War"), lang="German")
+        codwaw.STEAM_ROOTS = [lib]
+        orig = codwaw.reg_read
+        codwaw.reg_read = lambda *a: None
+        try:
+            own = codwaw.ownership(None)[codwaw.MOD]
+        finally:
+            codwaw.reg_read = orig
+        self.assertTrue(own["allowed"], own["reason"])
+        self.assertEqual(own["lang"], "German")
+        self.assertEqual(own["source"], "steam")
+        self.assertEqual(codwaw.common_candidates(os.path.join(self.d, "nothing")), [])
+
+    def test_models_request_retried_after_rescan(self):
+        import types
+        import models
+        calls = []
+        st = types.SimpleNamespace(lock=__import__("threading").RLock(), index={}, ownership={}, seq=0, models={}, args=types.SimpleNamespace(cache_dir="/c"))
+
+        def rescan():
+            calls.append(1)
+            st.index = {codwaw.MOD: {"game_root": "/g", "lang": "german", "maps": {}}}
+        st.rescan_for_codwaw = rescan
+
+        class Conv:
+            def build(self, cache, mod, root, log=print):
+                return dict(path="/p", size=5, key="k", cached=False, seconds=0)
+        models.run_job(st, Conv(), ("codwaw.sprs.dp", "r1"), lambda *_: None)
+        self.assertEqual(calls, [1])
+        self.assertEqual(st.models["state"], "ready", st.models)
+
+    def test_pause_other_games(self):
+        import types
+        import companion, worlds
+        st = types.SimpleNamespace(world=worlds.WORLDS["codwaw"][0], world_ok=True)
+        st.world_key = lambda: companion.State.world_key(st)
+        self.assertEqual(st.world_key(), "codwaw")
+        pb = lambda g: companion.State.pause_background(st, g)       # noqa: E731
+        self.assertTrue(pb("ro") and pb("rose") and pb("hl") and pb("cs"))
+        self.assertFalse(pb("codwaw"))
+        self.assertFalse(pb(None))
+        st.world_ok = False
+        self.assertFalse(pb("ro"))
+        st.world_ok, st.world = True, "wrld_unknown"
+        self.assertFalse(pb("ro"))
+        st.world = None
+        self.assertFalse(pb("ro"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

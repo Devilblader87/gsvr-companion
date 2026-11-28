@@ -4,11 +4,15 @@ verbatim from the codwaw repo, GPL-3.0; tools/codwaw_SOURCE.txt = source commit 
 is the codwaw repo's companion draft (companion/codwaw/install.py, same author, GPL-3.0), folded into one module.
 
 Routes (the existing ones, nothing new for the world):
-  [GSVR-REQ] models=codwaw req=<id>        -> GET /pack/models.bin = the weapon pack (GSM1 + CSK1 / WDF1 / WDJ1 / SAL1 / CHUD / CDUM,
+  [GSVR-REQ] models=codwaw req=<id>        -> GET /pack/models.bin = the weapon pack (GSM1 + CSK1 / WDF1 / WDJ1 / SAL1 / CHUD / CDUM / CUIM,
                                               tools/codwaw_pack.py: Thompson, Kar98k, M1 Garand + the MP soldier dummies)
+  [GSVR-REQ] models=codwaw.<code>.<code>.. -> the same pack for ONE LOADOUT (weapon catalogue codes of tools/codwaw_pack.py CATALOG, e.g.
+                                              models=codwaw.sprs.dp.colt.frag: scoped Springfield, DP-28 + its bipod twin, Colt, frag):
+                                              a weapon costs ~13-20 MB, so the world asks for the weapons it wants instead of one pack
+                                              with all 70 (VRChat 100 MB). Cached per loadout, the 6 newest loadout packs are kept.
   [GSVR-REQ] map=codwaw/mp_dome req=<id>   -> GET /pack/current.bin = the map as GSV3 (tools/waw_mappack.py, GsvrPackLoader reads it)
 status.json "ownership": {"codwaw": true} once an install with zone/<lang>/common_mp.ff + main/iw_00.iwd was found;
-/index.json lists the maps of MAPS that the install has (mp_dome first; mp_castle does not fit 100 MB yet, see the codwaw docs).
+/index.json lists the maps of MAPS that the install has (mp_dome first; docs/codwaw_maps.md).
 
 An install = main/iw_00.iwd + zone/<language>/common_mp.ff (any language folder: English, German, ...). Places tried, in order:
   1. explicit roots (--codwaw-root), source "manual"
@@ -17,7 +21,7 @@ An install = main/iw_00.iwd + zone/<language>/common_mp.ff (any language folder:
   3. the Windows registry keys of the retail / Activision installer, source "registry"
 Nothing is copied: the converters read the files in place, the packs go to the companion cache.
 """
-import hashlib, os, shlex, subprocess, sys, time
+import hashlib, os, re, shlex, subprocess, sys, time
 
 import builder, buildprog, runtime
 
@@ -25,7 +29,11 @@ MOD = "codwaw"
 NAME = "Call of Duty: World at War"
 APPID = 10090
 STEAM_DIR = "Call of Duty World at War"
-MAPS = ("mp_dome",)             # maps the world can load today (GSV3 <= 100 MB); more once the converter has instancing / DXT
+# maps the world can load (GSV3 <= 100 MB each with the converter's static model instancing + atlas fit; sizes and the
+# ones that do not fit: docs/codwaw_maps.md). Same order as the TDM board (GsvrSceneBuilder.CodMaps); mp_dome first.
+MAPS = ("mp_dome", "mp_makin", "mp_courtyard", "mp_asylum", "mp_castle", "mp_roundhouse", "mp_downfall", "mp_seelow",
+        "mp_airfield", "mp_hangar", "mp_suburban", "mp_subway", "mp_outskirts", "mp_kneedeep", "mp_nachtfeuer", "mp_kwai",
+        "mp_stalingrad", "mp_docks", "mp_drum", "mp_bgate", "mp_vodka", "mp_shrine", "mp_makin_day")
 STATE_UNINSTALLED, STATE_FULLY_INSTALLED = 1, 4
 RETAIL_REG = (("HKLM", r"SOFTWARE\WOW6432Node\Activision\Call of Duty WAW", "InstallPath"),
               ("HKLM", r"SOFTWARE\Activision\Call of Duty WAW", "InstallPath"),
@@ -38,6 +46,25 @@ LANG_ORDER = ("english", "german", "french", "italian", "spanish", "russian", "p
 WEAPON_CONVERTER = "codwaw_pack.py"
 MAP_CONVERTER = "waw_mappack.py"
 SOURCE_FILE = "codwaw_SOURCE.txt"
+LOADOUT_CODE = re.compile(r"^[a-z0-9_]{1,12}$")
+LOADOUT_MAX_CODES = 6           # codes in one request (primary, secondary, grenades; bipod twins are added by the converter)
+LOADOUT_KEEP = 6                # loadout packs kept in the cache (~70 MB each)
+
+
+def split_mod(mod):
+    """'codwaw.sprs.dp' -> ('codwaw', 'sprs.dp'); 'codwaw' -> ('codwaw', ''). The base is lower-cased; the loadout part is NOT validated."""
+    base, _, spec = (mod or "").lower().partition(".")
+    return base, spec
+
+
+def loadout_codes(spec):
+    """'sprs.dp.colt' -> ['sprs', 'dp', 'colt'] (validated: 1..6 codes of [a-z0-9_], no duplicates); '' -> [] (the starter pack)."""
+    if not spec:
+        return []
+    codes = spec.split(".")
+    if len(codes) > LOADOUT_MAX_CODES or any(not LOADOUT_CODE.match(c) for c in codes) or len(set(codes)) != len(codes):
+        raise RuntimeError("bad loadout")
+    return codes
 
 
 def _reg_read(hive, key, value):
@@ -170,6 +197,20 @@ def library_folders(steam_root):
     return [d for d in libs if os.path.isdir(os.path.join(d, "steamapps"))]
 
 
+def common_candidates(common):
+    """folders of steamapps/common whose name looks like Call of Duty: World at War (any case, '-' / ':' / spaces / underscores)."""
+    try:
+        names = sorted(os.listdir(common))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        k = re.sub(r"[^a-z0-9]+", " ", n.lower()).strip()
+        if k in ("cod waw", "cod world at war", "call of duty waw") or ("call of duty" in k and "world at war" in k):
+            out.append(os.path.join(common, n))
+    return out
+
+
 def find_installs(manual=()):
     """-> [{root, source, languages}] every distinct install, manual roots first."""
     found, seen = [], set()
@@ -197,7 +238,11 @@ def find_installs(manual=()):
                     st, flags = {}, 0
                 if flags & STATE_FULLY_INSTALLED and not flags & STATE_UNINSTALLED:
                     add(os.path.join(lib, "steamapps", "common", st.get("installdir") or STEAM_DIR), "steam")
+            # no appmanifest (copied / moved install, manifest of another account): the folder itself counts, at startup too. The exact
+            # folder name first, then any folder of common/ that looks like it ("Call of Duty - World at War", "CoD WaW", ...).
             add(os.path.join(lib, "steamapps", "common", STEAM_DIR), "steam")
+            for d in common_candidates(os.path.join(lib, "steamapps", "common")):
+                add(d, "steam")
     for hive, key, val in RETAIL_REG:
         add(reg_read(hive, key, val), "registry")
     return found
@@ -248,8 +293,14 @@ def build_index(own):
     for name in MAPS:
         p = os.path.join(zd, name + ".ff")
         if os.path.isfile(p):
-            maps[name] = {"path": p, "size": os.path.getsize(p), "dir": "main", "title": name}
+            maps[name] = {"path": p, "size": os.path.getsize(p), "dir": "main", "title": map_title(name)}
     return {MOD: {"appid": APPID, "name": NAME, "game_root": e["game_root"], "lang": e["lang"], "maps": maps}}
+
+
+def map_title(name):
+    """"mp_makin_day" -> "Makin Day" (index / GUI title)."""
+    t = name[3:] if name.startswith("mp_") else name
+    return " ".join(w[:1].upper() + w[1:] for w in t.split("_")) or name
 
 
 def source_version():
@@ -277,10 +328,11 @@ class MapConverter(builder.Converter):
 
 
 def weapon_input_files(root, lang):
-    """Files the weapon converter reads (cache key): zone/<lang>/common_mp.ff + localized_mp_*.ff, main/*.iwd -> [(rel, size, mtime)]."""
+    """Files the weapon converter reads (cache key): zone/<lang>/common_mp.ff + localized_mp_*.ff + the localized UI texts of the host panel
+    (localized_code_post_gfx_mp.ff, localized_common_mp.ff: CUIM), main/*.iwd -> [(rel, size, mtime)]."""
     out = []
     zd = os.path.join(root, "zone", lang)
-    for d, test in ((zd, lambda n: n == "common_mp.ff" or (n.startswith("localized_mp_") and n.endswith(".ff"))),
+    for d, test in ((zd, lambda n: n in ("common_mp.ff", "localized_code_post_gfx_mp.ff", "localized_common_mp.ff") or (n.startswith("localized_mp_") and n.endswith(".ff"))),
                     (os.path.join(root, "main"), lambda n: n.endswith(".iwd"))):
         try:
             names = sorted(os.listdir(d))
@@ -349,14 +401,33 @@ class WeaponBuilder:
         return self.version
 
     def argv(self, **kw):
-        out = [tok.format(python=self.python, converter=self.converter, **kw) for tok in shlex.split(self.template, posix=True)]
+        loadout = kw.pop("loadout", "")
+        tmpl = self.template.replace("{out}", "--loadout {loadout} {out}") if loadout else self.template
+        out = [tok.format(python=self.python, converter=self.converter, loadout=loadout, **kw) for tok in shlex.split(tmpl, posix=True)]
         if out and out[0] == self.python and "-X" not in out[1:3] and not self.frozen:
             out[1:1] = ["-X", "utf8"]
         return out
 
+    def prune_loadouts(self, cache_dir, keep_path, log=print):
+        """Old loadout packs (codwaw-weapons-<lang>-<inputs>-l-<spec>-<version>.gsm) beyond the LOADOUT_KEEP newest are deleted."""
+        try:
+            packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
+                           if f.startswith("codwaw-weapons-") and "-l-" in f and f.endswith(".gsm"))
+        except OSError:
+            return
+        for _m, f in packs[:-LOADOUT_KEEP]:
+            if os.path.join(cache_dir, f) != keep_path:
+                try:
+                    os.remove(os.path.join(cache_dir, f))
+                    log(f"codwaw: dropped old loadout pack {f}")
+                except OSError:
+                    pass
+
     def build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
         os.makedirs(cache_dir, exist_ok=True)
+        codes = loadout_codes(split_mod(mod)[1])
+        loadout = ".".join(codes)
         lang = pick_language(languages(game_root), self.lang)
         files = weapon_input_files(game_root, lang)
         if not any(r.lower().endswith("/common_mp.ff") for r, _s, _m in files):
@@ -364,20 +435,21 @@ class WeaponBuilder:
         h = hashlib.sha1()
         for rel, size, mtime in files:
             h.update(f"{rel}\0{size}\0{mtime}\n".encode())
-        key = f"codwaw-weapons-{lang.lower()}-{h.hexdigest()[:16]}-{self.version}"
+        key = f"codwaw-weapons-{lang.lower()}-{h.hexdigest()[:16]}-" + (f"l-{loadout}-" if loadout else "") + self.version
         final = os.path.join(cache_dir, key + ".gsm")
         if os.path.isfile(final):
             try:
                 size = validate_weapons(final)
+                os.utime(final, None)
                 return dict(path=final, size=size, key=key, cached=True, seconds=round(time.monotonic() - t0, 3))
             except RuntimeError as e:
                 log(f"codwaw: cached weapon pack rejected ({e}), rebuilding")
                 os.remove(final)
         tmp = os.path.join(cache_dir, key + ".tmp")
-        argv = self.argv(game_root=game_root, lang=lang, out=tmp)
+        argv = self.argv(game_root=game_root, lang=lang, out=tmp, loadout=loadout)
         log("codwaw weapons build: " + " ".join(shlex.quote(a) for a in argv))
         try:
-            with buildprog.TRACKER.job("models", MOD, "weapons") as job:
+            with buildprog.TRACKER.job("models", MOD, "weapons" + (" " + loadout if loadout else "")) as job:
                 r = buildprog.run(argv, self.timeout, on_line=job.feed, **runtime.low_priority_kwargs(),
                                   cwd=cache_dir, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
@@ -397,6 +469,8 @@ class WeaponBuilder:
             os.remove(tmp)
             raise RuntimeError(f"codwaw weapon pack rejected: {e}")
         os.replace(tmp, final)
+        if loadout:
+            self.prune_loadouts(cache_dir, final, log)
         return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))
 
 

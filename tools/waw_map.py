@@ -24,7 +24,9 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import waw_zone as wz  # noqa: E402
 
-CACHE = "/tmp/codwaw_scratch/map"
+# decompressed zone cache: only on the dev Mac (scratch disk) or where CODWAW_ZONE_CACHE says; elsewhere (the companion on a
+# player's PC) no cache file is written (it used to create /tmp/... on the current drive)
+CACHE = os.environ.get("CODWAW_ZONE_CACHE") or ("/tmp/codwaw_scratch/map" if os.path.isdir("/tmp/codwaw_scratch") else None)
 IWD_DIR = os.environ.get("CODWAW_MAIN", os.path.join(os.path.expanduser("~"), "MacBackup", "GameInstalls", "CoDWaW", "main"))   # default for the CLI; --iwd overrides
 
 # IW3-family contents bits (bg_public.h conventions; the ones that matter for player movement)
@@ -93,6 +95,33 @@ def vec(s):
         return None
 
 
+TEAM_KEYS = ("allies", "axis", "attackers", "defenders")
+TEAM_RE = re.compile(rb'game\[\s*"(allies|axis|attackers|defenders)"\s*\]\s*=\s*"([A-Za-z_]+)"')
+
+
+def raw_text(md, obj):
+    """Bytes of a RawFile asset's buffer (inline in the zone), b"" when not resolvable."""
+    buf = deref(obj.get("buffer")) if isinstance(obj, dict) else None
+    if isinstance(buf, wz.Blob) and buf.pos is not None:
+        return md.u[buf.pos:buf.pos + buf.count]
+    if isinstance(buf, (bytes, bytearray)):
+        return bytes(buf)
+    return b""
+
+
+def map_teams(md):
+    """game["allies" / "axis" / "attackers" / "defenders"] from the map's own level script maps/mp/<map>.gsc (the gametypes read
+    them: sd.gsc attackers plant, _globallogic.gsc defaults attackers = allies, defenders = axis). {} when the script is missing."""
+    out = {}
+    for name, obj in getattr(md, "raws", {}).items():
+        n = (name or "").replace("\\", "/").lower()
+        if not (n.startswith("maps/mp/mp_") and n.endswith(".gsc")) or n.count("/") != 2 or "_fx" in n or "_amb" in n:
+            continue
+        for k, v in TEAM_RE.findall(raw_text(md, obj)):
+            out.setdefault(k.decode(), v.decode())
+    return out
+
+
 # ---- brush hulls ------------------------------------------------------------------------------------
 def clip_poly(poly, n, d, eps=0.01):
     """Keep the part of poly with n.p <= d."""
@@ -148,9 +177,13 @@ class MapData:
         self.log = log
         got = {}
 
+        raws = {}
+
         def on(tname, obj, at):
             if tname in ("GfxWorld", "clipMap_t", "ComWorld", "GameWorldMp"):
                 got.setdefault(tname, obj)
+            elif tname == "RawFile":
+                raws[kstr(obj.get("name"))] = obj
         import waw_ff
         _, self.u = waw_ff.load_zone(ff, cache)
         w = self.w = wz.Walker(self.u)
@@ -158,6 +191,7 @@ class MapData:
         self.assets = w.assets
         self.zone_exact = w.pos == len(self.u)
         self.g, self.c, self.com = got["GfxWorld"], got["clipMap_t"], got.get("ComWorld")
+        self.raws = raws
         self.iwd_dir = iwd_dir
         self._iwd_index = None
         self._decode_world()
@@ -387,6 +421,9 @@ class MapData:
         self.ent_text = self.u[es.pos:es.pos + es.count].split(b"\0")[0].decode("latin1")
         self.ents = parse_ents(self.ent_text)
         self.cmodels = deref(c["cmodels"]).count
+        # brush model bounds (cmodel_t mins / maxs, game units, relative to the entity origin): the size of trigger brushes ("model" "*N")
+        self.cmodel_bounds = [(tuple(m["mins"]), tuple(m["maxs"])) for m in items(deref(c["cmodels"]))]
+        self.map_teams = map_teams(self)
 
     # -- textures / iwd
     def iwd_index(self):

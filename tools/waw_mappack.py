@@ -12,6 +12,26 @@ one RGBA32 lightmap, the entity text, and these sections:
   SKY6  6 RGBA faces rendered from the map's skybox xmodel (GoldSrc face order rt bk lf ft up dn)
   CSRF  (CoD extension, older loaders skip it) uint8 per CLIP triangle = WaW SURF_TYPE_* index (footsteps/impacts)
   CODI  (CoD extension) JSON: source map, converter version, stats, spawn class counts
+  CMAP  (CoD extension, v3) compass minimap: int32 4 (version, w, h, 0), float32 8 (north-west x, y, south-east x, y in game
+        units = setMiniMap's corners from _compass.gsc setupMiniMap, northyaw, 0, 0, 0), then w x h RGBA (top row first) of
+        the map script's compass material image (compass_map_<map>; w = h = 0 when the image is not in the player's iwds)
+  DNAV  (CoD extension, v3) the map's AI pathnodes (GameWorldMp.path, what _dogs.gsc's getallnodes() / setgoalnode use):
+        int32 4 (version, nodes N, links L, 0); N x (float x, y, z Unity metres, int flags, int first link, int link count,
+        float fAngle, int type); L x int32 node index (pathlink_s.nodeNum)
+  SMIN  (CoD extension, v2) static model instancing: one prototype per (xmodel, LOD) in model space behind the world
+        range of the arrays + one 3x4 matrix + lightmap coordinate per placement; GsvrPackLoader expands it into the
+        world model on load (header 8 ints: 1, prototypes, placements, expanded V / I, stored world V / I, 0; then
+        prototypes 4 ints (first vertex, count, first index, count; indices relative), placements int + 14 floats)
+  CDET  (CoD extension, gfx) detail atlas: the colour atlas' cells at half resolution, R/G = normal map X/Y, B = specular,
+        A = gloss (tools/waw_gfx.py has the layout); --no-gfx leaves CDET / CGFX out
+  CGFX  (CoD extension, gfx) sun direction / colour, spec scale, the map script's fog and the vision file's film tweak
+        (float table, tools/waw_gfx.py CGFX_FIELDS). The lightmap alpha holds the sun visibility (primary lightmap).
+
+Map script (v2): maps/mp/<map>.gsc (patch_mp.ff's copy wins) + createart/<map>_art.gsc -> worldspawn keys codwaw_allies /
+codwaw_axis / codwaw_attackers / codwaw_defenders / *_soldiertype, codwaw_fog, codwaw_vision; createSpawnpoint() points
+as entities; spawncollision() boxes in CLIP. Brush entities ("model" "*N": CTF flag / S&D bomb site triggers) get
+gsvr_mins / gsvr_maxs (clipMap cmodel bounds). Fit: static model LODs step down above --smodel-budget placed triangles;
+identical images share one atlas cell; the largest images are halved until the pack fits --max-pack.
 
 Render geometry: the world surfaces (lit range, no sky / tool / decal surfaces) + every static model instance
 baked into the world mesh (LOD chosen by --smodel-max-tris). S = 0: no render triangle collides; collision is CLIP.
@@ -26,23 +46,35 @@ Usage: waw_mappack.py <mp_x.ff> <out.bin> [--iwd <main dir>] [--max-tex 256] [--
 """
 import argparse
 import array
+import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import waw_gfx  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_map as wm  # noqa: E402
 
-VERSION = 1
+VERSION = 3      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+#                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
+#                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
+#                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
+CMAP_VERSION = 1
+DNAV_VERSION = 1
+CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
+NODE_SPAWN, NODE_EXIT, NODE_NOTEWORTHY, NODE_TRAVERSE = 1, 2, 4, 8     # DNAV node flags (script_noteworthy spawn / exit / any, targetname traverse)
 INCH = 0.0254
 GUTTER = 8
 MIPS = 4
 HEADER = 64
 MAX_PACK = 100 * 1024 * 1024
+SMODEL_BUDGET = 700000           # placed static model triangles per map (the LOD choice steps down above it)
+VERSION_NOTE = "2: SMIN instancing, LOD budget, atlas fit + sharing, map script (teams, spawns, collision, fog), brush model bounds"
 COLORMAP = 0xA0AB1041          # MaterialTextureDef.nameHash of "colorMap" (layer 0); colorMap1/2 = 0xB60D185x
 SKIP_TECHSETS = ("wc_sky", "wc_shadowcaster", "wc_default", "wc_unlit_distfalloff", "shadowcaster", "default")
 SKIP_MATERIAL_PARTS = ("hdrportal", "$default", "shadowcaster", "caulk", "clip", "portal_nodraw", "nodraw")
@@ -315,7 +347,8 @@ def raster_lightmap_normals(tris, S):
 
 def bake_lightmap(md, surfaces, S, sec_gain=1.6, sun_gain=0.7):
     """S x S RGBA lightmap (128 = 1.0 after the shader's x2): secondary (A + B) / 2 x sec_gain + primary sun mask x
-    sun colour x max(0, N.L) x sun_gain, N rasterised in lightmap space from the vertex normals."""
+    sun colour x max(0, N.L) x sun_gain, N rasterised in lightmap space from the vertex normals. Alpha = the primary
+    sun mask (sun visibility 0..255; GoldSrcVR/CodWorld re-lights the sun term with the normal map, waw_gfx)."""
     (pri, pw, ph, _), (sec, sw, sh, _) = lightmap_planes(md)
     half = sh // 2
     sun = md.g["sunLight"]
@@ -352,7 +385,7 @@ def bake_lightmap(md, surfaces, S, sec_gain=1.6, sun_gain=0.7):
             for c, (bi) in enumerate((2, 1, 0)):          # BGRA -> RGB
                 v = (sec[ka + bi] + sec[kb + bi]) * 0.5 / 255.0 * sec_gain + pv * scol[c] * ndl * sun_gain
                 out[o + c] = min(255, int(v * 128.0 + 0.5))
-            out[o + 3] = 255
+            out[o + 3] = min(255, int(pv * 255.0 + 0.5))        # sun visibility (CodWorld's normal-mapped sun term)
     return out, cov
 
 
@@ -466,8 +499,9 @@ def surf_type_of_material(mi):
     return 0
 
 
-def collision(md, log):
-    """-> (verts in game units, tris [(a, b, c, surftype)], stats). Wound like the render mesh (outward normals)."""
+def collision(md, log, extra=(), boxes=()):
+    """-> (verts in game units, tris [(a, b, c, surftype)], stats). Wound like the render mesh (outward normals).
+    extra = [(xmodel, origin, axis)] and boxes = [((x, y, z) size, origin, axis)] from the map script's spawncollision."""
     stats = {}
     polys = []           # (points, outward normal, surftype, source)
     nb = 0
@@ -594,6 +628,28 @@ def collision(md, log):
                 add_tri(P[a], P[b], P[c], nn, st)
     stats["static_models_with_collision"] = nsm
     stats["static_model_tris"] = len(tris) - n0
+    # map script spawncollision(): the named collision xmodel (its collision LOD, else LOD 0), or a box from the name
+    n0 = len(tris)
+    for xm, o, ax in extra:
+        lod = xm["collLod"] if 0 <= xm.get("collLod", -1) < xm["numLods"] else 0
+        for mi, vs, ts in xmodel_lod_geom(md, xm, lod):
+            P = [place(o, ax, 1.0, p) for p, _, _ in vs]
+            N = [rot(ax, nn) for _, _, nn in vs]
+            for a, b, c in ts:
+                nn = (N[a][0] + N[b][0] + N[c][0], N[a][1] + N[b][1] + N[c][1], N[a][2] + N[b][2] + N[c][2])
+                add_tri(P[a], P[b], P[c], nn, surf_type_of_material(mi))
+    for (sx, sy, sz), o, ax in boxes:
+        hx, hy = sx / 2.0, sy / 2.0
+        hz = sz / 2.0
+        c = [place(o, ax, 1.0, (x, y, z)) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)]
+        ctr = tuple(o)
+        for q in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)):
+            A, B, C, D = (c[k] for k in q)
+            mid = tuple((A[k] + C[k]) / 2.0 for k in range(3))
+            n = _sub(mid, ctr)
+            add_tri(A, B, C, n, 0)
+            add_tri(A, C, D, n, 0)
+    stats["script_collision"] = {"models": len(extra), "boxes": len(boxes), "tris": len(tris) - n0}
     stats["total_tris"] = len(tris)
     stats["verts"] = len(verts)
     return verts, tris, stats
@@ -651,12 +707,58 @@ def sky_section(faces, side):
 
 # ───────────────────────── entities ─────────────────────────
 
-def entity_text(md):
-    """GoldSrc-style entity text (worldspawn first) + [(classname, [(koff, klen, voff, vlen)])]."""
-    ents = [e for e in md.ents if e.get("classname") == "worldspawn"] + \
-           [e for e in md.ents if e.get("classname") != "worldspawn"]
+def _num(x):
+    """Compact number text (1 decimal, no trailing .0)."""
+    t = "%.1f" % x
+    return t[:-2] if t.endswith(".0") else t
+
+
+TEAM_KEYS = ("allies", "axis", "attackers", "defenders")
+
+
+def entity_text(md, script=None, bounds=()):
+    """GoldSrc-style entity text (worldspawn first) + [(classname, [(koff, klen, voff, vlen)])].
+    With the map script: worldspawn gets codwaw_<game key> (allies, axis, attackers, defenders, *_soldiertype),
+    codwaw_fog ("exp|vol start halfway r g b [halfheight base]", inches), codwaw_vision, codwaw_ambient; the
+    createSpawnpoint() points follow as entities ("gsvr_script" "createSpawnpoint"). Every brush entity ("model" "*N")
+    gets "gsvr_mins" / "gsvr_maxs" = the clipMap cmodel bounds (game units, as stored, 1 decimal). Gametype objectives
+    (docs/map_pack.md, converter 2): worldspawn also gets gsvr_allies / gsvr_axis / gsvr_attackers / gsvr_defenders (the map
+    script's teams: the parsed script, else md.map_teams); bounds default to md.cmodel_bounds."""
+    src = [dict(e) for e in md.ents]
+    script = script or {"game": {}, "spawns": [], "fog": None, "vision": None, "ambient": None}
+    bounds = bounds or getattr(md, "cmodel_bounds", None) or []
+    teams = {k: v for k, v in script["game"].items() if k in TEAM_KEYS} or dict(getattr(md, "map_teams", None) or {})
+    for e in src:
+        if e.get("classname") == "worldspawn":
+            for k, v in sorted(script["game"].items()):
+                e["codwaw_" + k] = v
+            for k in TEAM_KEYS:
+                if k in teams:
+                    e["gsvr_" + k] = teams[k]
+            f = script.get("fog")
+            if f:
+                v = [f["start"], f["halfway"]] + list(f["rgb"]) + ([f["halfheight"], f["base"]] if f["kind"] == "vol" else [])
+                e["codwaw_fog"] = f["kind"] + " " + " ".join(f"{x:g}" for x in v)
+            if script.get("vision"):
+                e["codwaw_vision"] = script["vision"]
+            if script.get("ambient"):
+                e["codwaw_ambient"] = script["ambient"]
+            if script.get("compassmaxrange"):
+                e["codwaw_compassmaxrange"] = f"{script['compassmaxrange']:g}"
+            if script.get("minimap"):
+                e["codwaw_minimap"] = script["minimap"]
+        m = e.get("model", "")
+        if m.startswith("*") and m[1:].isdigit() and int(m[1:]) < len(bounds):
+            mn, mx = bounds[int(m[1:])]
+            e["gsvr_mins"] = " ".join(_num(x) for x in mn)
+            e["gsvr_maxs"] = " ".join(_num(x) for x in mx)
+    for cls, o, yaw in script["spawns"]:
+        src.append({"classname": cls, "origin": " ".join(f"{x:g}" for x in o), "angles": f"0 {yaw:g} 0",
+                    "gsvr_script": "createSpawnpoint"})
+    ents = [e for e in src if e.get("classname") == "worldspawn"] + \
+           [e for e in src if e.get("classname") != "worldspawn"]
     extra = []
-    for e in md.ents:
+    for e in src:
         if e.get("classname") == "mp_dm_spawn" and e.get("origin"):
             a = {"classname": "info_player_deathmatch", "origin": e["origin"], "gsvr_alias": "mp_dm_spawn"}
             if e.get("angles"):
@@ -681,6 +783,392 @@ def entity_text(md):
         pos += len(enc)
         table.append((e.get("classname", ""), kvs))
     return b"".join(parts), table
+
+
+# ───────────────────────── map script (maps/mp/<map>.gsc, createart/<map>_art.gsc) ─────────────────────────
+
+def rawfiles(md):
+    """{name: text} of the rawfiles (gsc / csc / cfg) in the map's own fastfile."""
+    out = {}
+    for tn, obj, _ in md.assets:
+        if tn != "RawFile" or not isinstance(obj, dict):
+            continue
+        b = obj.get("buffer")
+        name = obj.get("name")
+        name = name if isinstance(name, str) else wm.kstr(name)
+        if isinstance(b, wm.wz.Blob) and b.pos is not None and name:
+            out[name] = bytes(md.u[b.pos:b.pos + max(0, obj["len"])]).decode("latin-1")
+    return out
+
+
+def strip_gsc(t):
+    t = re.sub(r"/\*.*?\*/", " ", t, flags=re.S)
+    return re.sub(r"//[^\n]*", "", t)
+
+
+NUM = r"(-?[0-9]*\.?[0-9]+(?:e-?[0-9]+)?)"
+VEC = r"\(\s*" + NUM + r"\s*,\s*" + NUM + r"\s*,\s*" + NUM + r"\s*\)"
+
+
+def patch_rawfiles(ff, log=print):
+    """{name: text} of zone/<lang>/patch_mp.ff next to the map (the game's patch overrides 13 map scripts, e.g. extra
+    spawncollision on mp_makin); {} when it is not there."""
+    p = os.path.join(os.path.dirname(os.path.abspath(ff)), "patch_mp.ff")
+    if not os.path.isfile(p):
+        return {}
+    try:
+        import waw_ff
+        _, u = waw_ff.load_zone(p, wm.CACHE)
+        w = wm.wz.Walker(u)
+        out = {}
+
+        def on(t, obj, at):
+            if t == "RawFile" and isinstance(obj, dict):
+                b = obj.get("buffer")
+                n = obj.get("name")
+                n = n if isinstance(n, str) else wm.kstr(n)
+                if isinstance(b, wm.wz.Blob) and b.pos is not None and n:
+                    out[n] = bytes(u[b.pos:b.pos + max(0, obj["len"])]).decode("latin-1")
+        w.walk(on_asset=on)
+        return out
+    except Exception as e:                                     # noqa: BLE001 - the map script of the map's own zone is used then
+        log(f"  patch_mp.ff unreadable ({e}); using the map's own script")
+        return {}
+
+
+def map_script(md, name, log=print):
+    raw = rawfiles(md)
+    patch = patch_rawfiles(md.ff, log)
+    key = f"maps/mp/{name}.gsc"
+    s = map_script_from(dict(raw, **{key: patch[key]}) if key in patch else raw, name)
+    s["patched"] = key in patch
+    return s
+
+
+def map_script_from(raw, name):
+    """What the map's own script sets: team nations (game["allies"] ...), extra spawn points (createSpawnpoint), script
+    collision (spawncollision), fog (setExpFog / setVolFog in createart), vision set, ambient. raw = {rawfile: text}."""
+    gsc = strip_gsc(raw.get(f"maps/mp/{name}.gsc", ""))
+    art = strip_gsc(raw.get(f"maps/mp/createart/{name}_art.gsc", ""))
+    amb = strip_gsc(raw.get(f"maps/mp/{name}_amb.gsc", ""))
+    out = {"script": f"maps/mp/{name}.gsc" if gsc else None, "game": {}, "spawns": [], "collision": [], "fog": None,
+           "vision": None, "ambient": None, "unified_spawning": "level_use_unified_spawning(true)" in gsc.replace(" ", "")}
+    for k, v in re.findall(r'game\s*\[\s*"([a-z_]+)"\s*\]\s*=\s*"([^"]*)"', gsc):
+        out["game"].setdefault(k, v)
+    for cls, x, y, z, yaw in re.findall(r'createSpawnpoint\s*\(\s*"([a-z_]+)"\s*,\s*' + VEC + r"\s*,\s*" + NUM + r"\s*\)", gsc):
+        out["spawns"].append((cls, (float(x), float(y), float(z)), float(yaw)))
+    for mdl, x, y, z, p, yw, r in re.findall(r'spawncollision\s*\(\s*"([^"]+)"\s*,\s*"[^"]*"\s*,\s*' + VEC + r"\s*,\s*" + VEC + r"\s*\)", gsc):
+        out["collision"].append((mdl, (float(x), float(y), float(z)), (float(p), float(yw), float(r))))
+    for txt in (art, gsc):                      # createart wins; the map gsc only when it has its own (uncommented) fog
+        m = re.search(r"setVolFog\s*\(([^)]*)\)", txt)
+        if m and out["fog"] is None:
+            v = [float(s) for s in re.findall(NUM, m.group(1))]
+            if len(v) >= 7:                    # start, halfway, halfheight, baseheight, r, g, b, (time)
+                out["fog"] = {"kind": "vol", "start": v[0], "halfway": v[1], "halfheight": v[2], "base": v[3], "rgb": v[4:7]}
+        m = re.search(r"setExpFog\s*\(([^)]*)\)", txt)
+        if m and out["fog"] is None:
+            v = [float(s) for s in re.findall(NUM, m.group(1))]
+            if len(v) >= 5:                    # start, halfway, r, g, b, (time)
+                out["fog"] = {"kind": "exp", "start": v[0], "halfway": v[1], "rgb": v[2:5]}
+    m = re.search(r'setdvar\s*\(\s*"compassmaxrange"\s*,\s*"?(' + NUM + r')"?\s*\)', gsc, re.I)
+    out["compassmaxrange"] = float(m.group(1)) if m else None
+    m = re.search(r'setupMiniMap\s*\(\s*"([^"]+)"', gsc)
+    out["minimap"] = m.group(1) if m else None
+    m = re.search(r'VisionSetNaked\s*\(\s*"([^"]+)"', art + gsc)
+    out["vision"] = m.group(1) if m else None
+    m = re.search(r'ambientPlay\s*\(\s*"([^"]+)"', amb + gsc)
+    out["ambient"] = m.group(1) if m else None
+    return out
+
+
+# ───────────────────────── killstreak data: compass minimap (CMAP) + AI pathnodes (DNAV) ─────────────────────────
+
+def minimap_bounds(corners, northyaw=0.0, aspect=0.0):
+    """_compass.gsc setupMiniMap: the two minimap_corner origins (x, y) -> (north-west, south-east) corners for setMiniMap.
+    north = (cos northyaw, sin northyaw), west = (-north.y, north.x); scr_requiredMapAspectRatio (aspect) is never set by
+    the game (getdvarfloat of an unset dvar = 0: no stretching), kept for completeness."""
+    (ax, ay), (bx, by) = corners
+    ny = math.radians(northyaw)
+    north = (math.cos(ny), math.sin(ny))
+    west = (-north[1], north[0])
+    d = (bx - ax, by - ay)
+    dot = lambda u, v: u[0] * v[0] + u[1] * v[1]           # noqa: E731
+    c0, c1 = (ax, ay), (bx, by)
+    if dot(d, west) > 0:
+        if dot(d, north) > 0:
+            nw, se = c1, c0
+        else:
+            k = dot(d, north)
+            nw, se = (c1[0] - north[0] * k, c1[1] - north[1] * k), (c0[0] + north[0] * k, c0[1] + north[1] * k)
+    else:
+        if dot(d, north) > 0:
+            k = dot(d, north)
+            nw, se = (c0[0] + north[0] * k, c0[1] + north[1] * k), (c1[0] - north[0] * k, c1[1] - north[1] * k)
+        else:
+            nw, se = c0, c1
+    if aspect > 0:
+        dd = (nw[0] - se[0], nw[1] - se[1])
+        northp, westp = dot(dd, north), dot(dd, west)
+        ratio = westp / northp
+        if ratio < aspect:
+            inc = aspect / ratio
+            add = (west[0] * westp * (inc - 1) * 0.5, west[1] * westp * (inc - 1) * 0.5)
+        else:
+            inc = ratio / aspect
+            add = (north[0] * northp * (inc - 1) * 0.5, north[1] * northp * (inc - 1) * 0.5)
+        nw, se = (nw[0] + add[0], nw[1] + add[1]), (se[0] - add[0], se[1] - add[1])
+    return nw, se
+
+
+def cmap_section(md, script, name, log=print):
+    """CMAP bytes or None (no / not two minimap_corner entities: setupMiniMap prints an error and sets no minimap)."""
+    corners = [wm.vec(e["origin"]) for e in md.ents if e.get("targetname") == "minimap_corner" and e.get("origin")]
+    if len(corners) != 2:
+        log(f"minimap: {len(corners)} minimap_corner entities - no CMAP")
+        return None, {"corners": len(corners)}
+    ws = next((e for e in md.ents if e.get("classname") == "worldspawn"), {})
+    try:
+        northyaw = float(ws.get("northyaw", 0) or 0)
+    except ValueError:
+        northyaw = 0.0
+    nw, se = minimap_bounds([(c[0], c[1]) for c in corners], northyaw)
+    mat = (script or {}).get("minimap") or f"compass_map_{name}"
+    w = h = 0
+    px = b""
+    try:
+        b = md.read_image(mat) if md.iwd_dir else None
+        if b is not None:
+            try:
+                w, h, px = iwi_level(b, CMAP_MAX_PX)
+            except ValueError:                 # UI images carry no mip chain: decode the full image, box filter it down
+                _, w, h, px = waw_iwd.decode_iwi(b)
+                while max(w, h) > CMAP_MAX_PX and w % 2 == 0 and h % 2 == 0:
+                    px = half_rgba(w, h, px)
+                    w, h = w // 2, h // 2
+            px = bytes(px)
+    except Exception as e:                     # noqa: BLE001 - no image = bounds only (the world draws its own map)
+        log(f"minimap image {mat}: {e}")
+        w = h = 0
+        px = b""
+    data = struct.pack("<4i8f", CMAP_VERSION, w, h, 0, nw[0], nw[1], se[0], se[1], northyaw, 0.0, 0.0, 0.0) + px
+    return data + b"\0" * (-len(data) % 4), {"material": mat, "image": [w, h], "northwest": nw, "southeast": se,
+                                                 "northyaw": northyaw, "bytes": len(data)}
+
+
+def half_rgba(w, h, px):
+    out = bytearray((w // 2) * (h // 2) * 4)
+    for y in range(h // 2):
+        for x in range(w // 2):
+            o = 4 * (2 * y * w + 2 * x)
+            for c in range(4):
+                out[4 * (y * (w // 2) + x) + c] = (px[o + c] + px[o + 4 + c] + px[o + 4 * w + c] + px[o + 4 * w + 4 + c] + 2) // 4
+    return out
+
+
+def game_world_mp(md):
+    for tn, obj, _ in md.assets:
+        if tn == "GameWorldMp" and isinstance(obj, dict):
+            return obj
+    return None
+
+
+def path_nodes(md):
+    """The map's AI pathnodes: [(origin game units, flags, type, fAngle, [linked node indices])]."""
+    gw = game_world_mp(md)
+    if gw is None:
+        return []
+    ss = getattr(md.w, "script_strings", []) or []
+    name = lambda i: (ss[i] or "") if isinstance(i, int) and 0 < i < len(ss) else ""   # noqa: E731
+    out = []
+    for n in wm.items(gw["path"]["nodes"]):
+        k = n["constant"]
+        fl = 0
+        nw = name(k["script_noteworthy"])
+        if nw:
+            fl |= NODE_NOTEWORTHY
+        if nw == "spawn":
+            fl |= NODE_SPAWN
+        if nw == "exit":
+            fl |= NODE_EXIT
+        if name(k["targetname"]) == "traverse":
+            fl |= NODE_TRAVERSE
+        links = [r[1] for r in md.arr(k["Links"], "fHbbb3x")] if k["totalLinkCount"] else []
+        out.append((tuple(k["vOrigin"]), fl, k["type"], float(k["fAngle"]), links[:k["totalLinkCount"]]))
+    return out
+
+
+def dnav_section(md, log=print):
+    nodes = path_nodes(md)
+    if not nodes:
+        log("pathnodes: none - no DNAV (the game: level.no_pathnodes -> no dogs)")
+        return None, {"nodes": 0}
+    links = []
+    rec = b""
+    for o, fl, ty, ang, ls in nodes:
+        u = to_unity(o)
+        ok = [x for x in ls if 0 <= x < len(nodes)]
+        rec += struct.pack("<3f3ifi", u[0], u[1], u[2], fl, len(links), len(ok), ang, ty)
+        links += ok
+    data = struct.pack("<4i", DNAV_VERSION, len(nodes), len(links), 0) + rec + struct.pack(f"<{len(links)}i", *links)
+    st = {"nodes": len(nodes), "links": len(links), "spawn": sum(1 for n in nodes if n[1] & NODE_SPAWN),
+          "exit": sum(1 for n in nodes if n[1] & NODE_EXIT), "bytes": len(data)}
+    log(f"pathnodes {st['nodes']} ({st['links']} links, {st['spawn']} spawn, {st['exit']} exit) -> DNAV {len(data)} B")
+    return data, st
+
+
+def angles_axis(p, y, r):
+    """CoD AnglesToAxis(pitch, yaw, roll) -> [forward, left, up] = the axis[3][3] place() expects (rows = the model's
+    x, y, z axes in world space; left = -AngleVectors right)."""
+    cp, sp = math.cos(math.radians(p)), math.sin(math.radians(p))
+    cy, sy = math.cos(math.radians(y)), math.sin(math.radians(y))
+    cr, sr = math.cos(math.radians(r)), math.sin(math.radians(r))
+    fwd = (cp * cy, cp * sy, -sp)
+    left = (sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, sr * cp)
+    up = (cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp)
+    return [list(fwd), list(left), list(up)]
+
+
+def xmodels_by_name(md):
+    out = {}
+    for tn, obj, _ in md.assets:
+        if tn == "XModel" and isinstance(obj, dict):
+            out.setdefault(wm.kstr(obj["name"]) if not isinstance(obj["name"], str) else obj["name"], obj)
+    return out
+
+
+def script_collision(md, script):
+    """spawncollision(model, ..., origin, angles) -> [(xmodel, origin, axis)] for collision(); models that are not in the
+    fastfile -> a box from the name (see the comment below)."""
+    byname = xmodels_by_name(md)
+    out, boxes = [], []
+    for mdl, o, ang in script["collision"]:
+        ax = angles_axis(*ang)
+        xm = byname.get(mdl)
+        if isinstance(xm, dict) and xm.get("numLods", 0) > 0:
+            out.append((xm, o, ax))
+            continue
+        m = re.search(r"(\d+)x(\d+)x(\d+)", mdl)
+        if m:
+            a, b, c = (float(v) for v in m.groups())
+            # interpretation (the collision xmodels live in common_mp, not in the map's fastfile): geo = x * y * z,
+            # wall = length (x) * height (z) * thickness (y); the model origin is the box centre
+            boxes.append(((a, c, b) if "_wall_" in mdl else (a, b, c), o, ax))
+    return out, boxes
+
+
+def cmodel_bounds(md):
+    try:
+        return [(tuple(c["mins"]), tuple(c["maxs"])) for c in wm.items(md.c["cmodels"])]
+    except Exception:                                          # noqa: BLE001 - an odd cmodel list only loses the bounds
+        return []
+
+
+# ───────────────────────── static model instancing (SMIN) ─────────────────────────
+# One prototype per (xmodel, LOD) with its triangles in model space, one record per placement (3x4 matrix in Unity
+# space + the lightmap coordinate below it). The loader expands them into the world mesh (docs/map_pack.md, SMIN).
+
+SMIN_VERSION = 1
+
+
+def unity_matrix(o, ax, sc):
+    """Model-space Unity metres -> world Unity metres: world = M[:, :3] . local + M[:, 3] (3 x 4, row major)."""
+    O = to_unity(o)
+    cols = []
+    for e in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):                 # unity unit vectors -> game -> placed -> unity
+        g = (e[0], e[2], e[1])
+        w = place((0.0, 0.0, 0.0), ax, sc, g)
+        cols.append((w[0], w[2], w[1]))
+    return [[cols[0][r], cols[1][r], cols[2][r], O[r]] for r in range(3)]
+
+
+def det3(m):
+    return (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+
+
+def choose_lods(md, smodels, max_tris, budget, log):
+    """LOD per xmodel: the finest LOD <= max_tris, then (while the instanced total is above `budget` triangles) the model
+    with the most placed triangles steps one LOD coarser. -> ({model name: lod}, total tris, steps)."""
+    cnt, xms = {}, {}
+    for sm in smodels:
+        xm = sm["xm"]
+        if isinstance(xm, dict):
+            cnt[sm["model"]] = cnt.get(sm["model"], 0) + 1
+            xms[sm["model"]] = xm
+    lods = {n: pick_lod(md, xm, max_tris) for n, xm in xms.items()}
+    tris = {n: [lod_tris(md, xm, k) for k in range(max(1, xm["numLods"]))] for n, xm in xms.items()}
+    total = sum(cnt[n] * tris[n][lods[n]] for n in lods)
+    steps = 0
+    while budget and total > budget:
+        cand = [(cnt[n] * tris[n][lods[n]], n) for n in lods if lods[n] + 1 < len(tris[n])
+                and tris[n][lods[n] + 1] > 0 and tris[n][lods[n] + 1] < tris[n][lods[n]]]
+        if not cand:
+            break
+        _, n = max(cand)
+        total -= cnt[n] * (tris[n][lods[n]] - tris[n][lods[n] + 1])
+        lods[n] += 1
+        steps += 1
+    return lods, total, steps
+
+
+# ───────────────────────── texture fit ─────────────────────────
+
+def atlas_bytes(AW, AH):
+    return sum((AW >> m) * (AH >> m) * 4 for m in range(MIPS))
+
+
+def halve(w, h, px):
+    """2 x 2 box filter -> (w/2, h/2) (sides stay multiples of 8, >= 8)."""
+    nw, nh = max(8, w // 2), max(8, h // 2)
+    if (nw, nh) == (w, h):
+        return w, h, px
+    if nw * 2 != w or nh * 2 != h:
+        return nw, nh, resize_nearest(w, h, px, nw, nh)
+    out = bytearray(nw * nh * 4)
+    for y in range(nh):
+        r0 = 4 * w * 2 * y
+        r1 = r0 + 4 * w
+        o = 4 * nw * y
+        for x in range(nw):
+            a, b = r0 + 8 * x, r1 + 8 * x
+            for c in range(4):
+                out[o + c] = (px[a + c] + px[a + 4 + c] + px[b + c] + px[b + 4 + c] + 2) >> 2
+            o += 4
+    return nw, nh, out
+
+
+def fit_textures(texs, modes, budget, log):
+    """Shares identical images (one atlas cell) and halves the largest images until the atlas fits `budget` bytes.
+    -> (unique texs, {name: canonical name}, halved names, (AW, AH, pos))."""
+    canon, by_hash, uniq = {}, {}, {}
+    for n in sorted(texs):
+        w, h, px = texs[n]
+        k = (w, h, hashlib.sha1(bytes(px)).hexdigest())
+        if k in by_hash:
+            canon[n] = by_hash[k]
+        else:
+            by_hash[k] = canon[n] = n
+            uniq[n] = texs[n]
+    halved = []
+    while True:
+        AW, AH, pos = pack_atlas(uniq)
+        if atlas_bytes(AW, AH) <= budget:
+            break
+        big = sorted(((w * h, n) for n, (w, h, _) in uniq.items() if w > 8 or h > 8), reverse=True)
+        if not big:
+            break
+        top = big[0][0]
+        batch = [n for a, n in big if a == top][:max(1, len(big) // 10)]
+        for n in batch:
+            w, h, px = uniq[n]
+            nw, nh, npx = halve(w, h, px)
+            if modes.get(n, "opaque") != "opaque":
+                npx[3::4] = bytes(255 if a >= 128 else 0 for a in npx[3::4])
+            uniq[n] = (nw, nh, npx)
+            halved.append(n)
+    if halved:
+        log(f"  atlas fit: {len(halved)} halvings ({len(set(halved))} images) for {budget / 1e6:.1f} MB")
+    return uniq, canon, halved, (AW, AH, pos)
 
 
 # ───────────────────────── build ─────────────────────────
@@ -714,16 +1202,23 @@ def world_surfaces(md):
 
 
 def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256, smodel_max_tris=6500,
-          sec_gain=1.6, sun_gain=0.7, log=print):
+          sec_gain=1.6, sun_gain=0.7, log=print, smodel_budget=SMODEL_BUDGET, max_pack=MAX_PACK, instancing=True, gfx=True):
     t0 = time.time()
     md = wm.MapData(ff, iwd_dir=iwd if iwd and os.path.isdir(iwd) else None, log=log)
     log(f"map decoded ({time.time() - t0:.1f} s)")
-    stats = {"map": os.path.splitext(os.path.basename(ff))[0], "converter": VERSION}
+    name = os.path.splitext(os.path.basename(ff))[0]
+    stats = {"map": name, "converter": VERSION}
+    script = map_script(md, name, log)
+    stats["script"] = {"file": script["script"], "patch_mp": script.get("patched", False), "game": script["game"], "extra_spawns": len(script["spawns"]),
+                       "script_collision": len(script["collision"]), "fog": script["fog"], "vision": script["vision"],
+                       "ambient": script["ambient"], "unified_spawning": script["unified_spawning"]}
     surfs, skipped = world_surfaces(md)
     stats["world_surfaces"] = len(surfs)
     stats["world_surfaces_skipped"] = skipped
 
-    # static model instances + their lod / material list
+    # static models: LOD per xmodel within the triangle budget, prototypes per (model, LOD)
+    lods, sm_budget_tris, lod_steps = choose_lods(md, md.smodels, smodel_max_tris, smodel_budget, log)
+    protos, proto_of = [], {}
     inst = []
     smodel_skipped = 0
     for sm in md.smodels:
@@ -731,37 +1226,36 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         if not isinstance(xm, dict):
             smodel_skipped += 1
             continue
-        lod = pick_lod(md, xm, smodel_max_tris)
-        geo = [(mi, vs, ts) for mi, vs, ts in xmodel_lod_geom(md, xm, lod) if drawable(mi)]
-        inst.append((sm, lod, geo))
+        lod = lods[sm["model"]]
+        key = (sm["model"], lod)
+        if key not in proto_of:
+            geo = [(mi, vs, ts) for mi, vs, ts in xmodel_lod_geom(md, xm, lod) if drawable(mi)]
+            proto_of[key] = len(protos)
+            protos.append({"key": key, "geo": geo})
+        inst.append((sm, proto_of[key]))
 
-    # textures
+    # textures (atlas positions are filled in after the fit: vertices keep an image id until then)
     names = {}
+    mat_of = {}                                  # colour image -> first material using it (its normal / specular maps)
     for s in surfs:
         img, mode = material_color(md.materials[s["mat"]])
         names.setdefault(img, mode)
-    for sm, lod, geo in inst:
-        for mi, _, _ in geo:
+        mat_of.setdefault(img, md.materials[s["mat"]])
+    for p in protos:
+        for mi, _, _ in p["geo"]:
             img, mode = material_color(mi)
             names.setdefault(img, mode)
+            mat_of.setdefault(img, mi)
     texs, missing = load_textures(md, names, max_tex, log)
-    AW, AH, apos = pack_atlas(texs)
-    levels = build_atlas(texs, AW, AH, apos)
-    stats["textures"] = {"count": len(texs), "missing": [n for n, _ in missing], "atlas": [AW, AH, MIPS],
-                         "atlas_bytes": sum(len(x) for x in levels), "max_tex": max_tex,
-                         "alpha_test": sum(1 for m in names.values() if m != "opaque")}
-    log(f"atlas {AW}x{AH} from {len(texs)} textures ({time.time() - t0:.1f} s)")
+    img_ids = {n: k for k, n in enumerate(sorted(texs))}
+    img_list = sorted(texs)
 
-    def rect_of(img):
-        x, y, w, h = apos[img]
-        return (x / AW, y / AH, w / AW, h / AH)
-
-    # render mesh (game units -> Unity on write)
-    pos, uv0, uv1, rect, idx = array.array("f"), array.array("f"), array.array("f"), array.array("f"), array.array("i")
+    # render mesh (game units -> Unity on write): world surfaces, then the prototypes (model space) or baked instances
+    pos, uv0, uv1, rimg, idx = array.array("f"), array.array("f"), array.array("f"), array.array("i"), array.array("i")
     flips = 0
-    vmap = {}                            # (world vertex, image) -> pack vertex (surfaces share vertex ranges)
+    vmap = {}
 
-    def wvert(vi, img, r):
+    def wvert(vi, img):
         k = (vi, img)
         j = vmap.get(k)
         if j is None:
@@ -770,12 +1264,11 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
             pos.extend(to_unity(p))
             uv0.extend(uv)
             uv1.extend(lmuv)
-            rect.extend(r)
+            rimg.append(img_ids[img])
         return j
 
     for s in surfs:
         img, _ = material_color(md.materials[s["mat"]])
-        r = rect_of(img)
         for a, b, c in md.surface_tris(s):
             A, B, C = md.verts[a][0], md.verts[b][0], md.verts[c][0]
             g = _cross(_sub(to_unity(B), to_unity(A)), _sub(to_unity(C), to_unity(A)))
@@ -783,7 +1276,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
             if _dot(g, nn) < 0:          # Unity front face: (b - a) x (c - a) along the normal
                 b, c = c, b
                 flips += 1
-            idx.extend((wvert(a, img, r), wvert(b, img, r), wvert(c, img, r)))
+            idx.extend((wvert(a, img), wvert(b, img), wvert(c, img)))
     world_tris = len(idx) // 3
     stats["world_tris"] = world_tris
     stats["world_tris_flipped_to_unity_winding"] = flips
@@ -791,7 +1284,6 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
 
     # lightmap
     lm, cov = bake_lightmap(md, surfs, lm_size, sec_gain, sun_gain)
-    # neutral-ish block for static models without a floor below: the unused bottom-right corner
     S = lm_size
     fb = 4
     used = any(cov[y * S + x] for y in range(S - fb, S) for x in range(S - fb, S))
@@ -803,43 +1295,91 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     stats["lightmap"] = [S, S]
     log(f"lightmap baked ({time.time() - t0:.1f} s)")
 
-    # static models into the world mesh
+    # static models
     ff_ = FloorFinder(md, surfs)
-    sm_tris = 0
     no_floor = 0
     lod_hist = {}
-    for sm, lod, geo in inst:
+    records = []                                   # (proto, 3x4 matrix, lm u, v) per instanced placement
+    baked = 0
+    sm_tris = 0
+    sm_tris_baked = 0
+    WV = WI = 0
+
+    def emit_geo(geo, P, N, lmuv):
+        start_i = len(idx)
+        for mi, vs, ts in geo:
+            img, _ = material_color(mi)
+            base = len(pos) // 3
+            Pv = [P(p) for p, _, _ in vs]
+            Nv = [N(n) for _, _, n in vs]
+            ii = img_ids[img]
+            for k, (p, uv, n) in enumerate(vs):
+                pos.extend(Pv[k])
+                uv0.extend(uv)
+                uv1.extend(lmuv)
+                rimg.append(ii)
+            for a, b, c in ts:
+                g = _cross(_sub(Pv[b], Pv[a]), _sub(Pv[c], Pv[a]))
+                nn = (Nv[a][0] + Nv[b][0] + Nv[c][0], Nv[a][1] + Nv[b][1] + Nv[c][1], Nv[a][2] + Nv[b][2] + Nv[c][2])
+                if _dot(g, nn) < 0:
+                    b, c = c, b
+                idx.extend((a + base, b + base, c + base))
+        return (len(idx) - start_i) // 3
+
+    # baked placements first (inside the world range): mirrored / degenerate transforms, or instancing off
+    placed = []
+    for sm, pi in inst:
         o, ax, sc = sm["origin"], sm["axis"], sm["scale"]
         lmuv = ff_.lmap_below(o)
         if lmuv is None:
             lmuv = fallback_uv
             no_floor += 1
-        lod_hist[sm["model"]] = lod
-        for mi, vs, ts in geo:
-            img, _ = material_color(mi)
-            r = rect_of(img)
-            base = len(pos) // 3
-            P = [to_unity(place(o, ax, sc, p)) for p, _, _ in vs]
-            N = [to_unity(rot(ax, n)) for _, _, n in vs]
-            for k, (p, uv, n) in enumerate(vs):
-                pos.extend(P[k])
-                uv0.extend(uv)
-                uv1.extend(lmuv)
-                rect.extend(r)
-            for a, b, c in ts:
-                g = _cross(_sub(P[b], P[a]), _sub(P[c], P[a]))
-                nn = (N[a][0] + N[b][0] + N[c][0], N[a][1] + N[b][1] + N[c][1], N[a][2] + N[b][2] + N[c][2])
-                if _dot(g, nn) < 0:
-                    b, c = c, b
-                idx.extend((a + base, b + base, c + base))
-                sm_tris += 1
+        lod_hist[sm["model"]] = protos[pi]["key"][1]
+        M = unity_matrix(o, ax, sc)
+        if instancing and det3(M) > 1e-9:
+            placed.append((pi, M, lmuv))
+            continue
+        t = emit_geo(protos[pi]["geo"], lambda p, o=o, ax=ax, sc=sc: to_unity(place(o, ax, sc, p)),
+                     lambda n, ax=ax: to_unity(rot(ax, n)), lmuv)
+        baked += 1
+        sm_tris += t
+        sm_tris_baked += t
+    WV, WI = len(pos) // 3, len(idx)
+    # prototypes (model space, Unity metres; indices relative to the prototype's first vertex)
+    ptab = []
+    used_protos = sorted(set(pi for pi, _, _ in placed))
+    remap = {}
+    for pi in used_protos:
+        fv, fi = len(pos) // 3, len(idx)
+        emit_geo(protos[pi]["geo"], lambda p: to_unity(p), lambda n: to_unity(n), (0.0, 0.0))
+        vc, ic = len(pos) // 3 - fv, len(idx) - fi
+        if vc == 0 or ic == 0:                   # nothing drawable in this LOD (tool / shadow materials only)
+            del pos[3 * fv:], uv0[2 * fv:], uv1[2 * fv:], rimg[fv:], idx[fi:]
+            continue
+        for k in range(fi, fi + ic):
+            idx[k] -= fv
+        remap[pi] = len(ptab)
+        ptab.append((fv, vc, fi, ic))
+    empty = sum(1 for pi, _, _ in placed if pi not in remap)
+    placed = [x for x in placed if x[0] in remap]
+    smin_v = smin_i = 0
+    for pi, M, lmuv in placed:
+        smin_v += ptab[remap[pi]][1]
+        smin_i += ptab[remap[pi]][3]
+    sm_tris += smin_i // 3
+    V_stored, I_stored = len(pos) // 3, len(idx)
+    V_exp, I_exp = WV + smin_v, WI + smin_i
     stats["static_models"] = {"instances": len(inst), "skipped": smodel_skipped, "tris": sm_tris,
-                              "no_floor_light": no_floor, "lod_used": lod_hist}
-    V, I = len(pos) // 3, len(idx)
-    log(f"static models {len(inst)} instances {sm_tris} tris ({time.time() - t0:.1f} s)")
+                              "no_floor_light": no_floor, "lod_used": lod_hist, "lod_budget": smodel_budget,
+                              "lod_steps": lod_steps, "baked": baked, "baked_tris": sm_tris_baked,
+                              "instanced": len(placed), "prototypes": len(ptab), "nothing_drawable": empty,
+                              "prototype_tris": sum(p[3] for p in ptab) // 3, "instanced_tris": smin_i // 3}
+    log(f"static models {len(inst)} placements: {len(placed)} instanced from {len(ptab)} prototypes "
+        f"({smin_i // 3} tris expanded, {sum(p[3] for p in ptab) // 3} stored), {baked} baked ({time.time() - t0:.1f} s)")
 
-    # collision
-    cverts, ctris, cstats = collision(md, log)
+    # collision (+ the map script's spawncollision models)
+    sc_models, sc_boxes = script_collision(md, script)
+    cverts, ctris, cstats = collision(md, log, extra=sc_models, boxes=sc_boxes)
     stats["collision"] = cstats
     log(f"collision {cstats['total_tris']} tris {cstats['verts']} verts ({time.time() - t0:.1f} s)")
 
@@ -847,26 +1387,80 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     faces = sky_faces(md, sky_side, log) if sky_side else None
     stats["sky"] = {"model": md.g["skyBoxModel"], "side": sky_side if faces else 0}
 
-    # entities
-    etext, etable = entity_text(md)
+    # entities (+ script spawns, team nations, fog, brush model bounds)
+    etext, etable = entity_text(md, script, cmodel_bounds(md))
     classes = {}
     for cn, _ in etable:
         classes[cn] = classes.get(cn, 0) + 1
     stats["entities"] = {"count": len(etable), "bytes": len(etext),
-                         "spawns": {k: v for k, v in classes.items() if "spawn" in k or k.startswith("info_player")}}
+                         "spawns": {k: v for k, v in classes.items() if "spawn" in k or k.startswith("info_player")},
+                         "objectives": objective_counts(etext)}
+
+    # killstreak data: the compass minimap + the AI pathnodes (dogs)
+    cmap, stats["minimap"] = cmap_section(md, script, name, log)
+    dnav, stats["pathnodes"] = dnav_section(md, log)
+
+    # atlas: fit into what is left of the pack budget
+    E = len(etext)
+    fixed = HEADER + V_stored * 44 + I_stored * 4 + S * S * 4 + E + 4 + 16 * 12 + len(ctris) * 13 + len(cverts) * 12 + \
+        (6 * sky_side * sky_side * 4 + 8 if faces else 0) + len(etable) * 16 + 16 * sum(len(kv) for _, kv in etable) + \
+        32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + 32
+    # gfx: the detail atlas (CDET, half resolution, 3 mips) costs about a fifth of the colour atlas: fit both
+    budget = max_pack - fixed - (4096 if gfx else 0)
+    uniq, canon, halved, (AW, AH, apos) = fit_textures(texs, names, int(budget * 0.8) if gfx else budget, log)
+    levels = build_atlas(uniq, AW, AH, apos)
+    gfx_secs = []
+    if gfx:
+        cells, n_nrm, n_spec = waw_gfx.detail_cells(md, mat_of, {n: (w, h) for n, (w, h, _) in uniq.items()}, iwi_level,
+                                                    resize_nearest, log)
+        dlev = waw_gfx.build_detail_atlas(cells, AW, AH, apos)
+        vname, vis = waw_gfx.map_vision(ff, name, log)
+        gsc = rawfiles(md).get(f"maps/mp/{name}.gsc", "")
+        sun = md.g["sunLight"]
+        gp = waw_gfx.gfx_params(sun["dir"], sun["color"], sun_gain, script["fog"], vis, waw_gfx.spec_scale(gsc))
+        gfx_secs = [(b"CDET", waw_gfx.cdet_section(dlev, AW, AH, n_nrm, n_spec), 1), (b"CGFX", waw_gfx.cgfx_section(gp), 1)]
+        stats["gfx"] = {"detail_atlas": [AW // 2, AH // 2, waw_gfx.CDET_MIPS], "detail_bytes": sum(len(x) for x in dlev),
+                        "normal_maps": n_nrm, "specular_maps": n_spec, "vision": vname,
+                        "film": {k: round(gp[i], 4) for i, k in enumerate(waw_gfx.CGFX_FIELDS) if k.startswith("film")},
+                        "fog": {k: round(gp[i], 4) for i, k in enumerate(waw_gfx.CGFX_FIELDS) if k.startswith("fog")},
+                        "spec_scale": gp[6], "sun": [round(x, 4) for x in gp[0:6]]}
+        log(f"gfx: detail atlas {AW // 2}x{AH // 2} ({stats['gfx']['detail_bytes'] / 1e6:.1f} MB), {n_nrm} normal / "
+            f"{n_spec} specular maps, vision {vname}, fog {script['fog'] and script['fog']['kind']} ({time.time() - t0:.1f} s)")
+    stats["textures"] = {"count": len(texs), "unique": len(uniq), "shared": len(texs) - len(uniq),
+                         "halved": len(set(halved)), "missing": [n for n, _ in missing], "atlas": [AW, AH, MIPS],
+                         "atlas_bytes": sum(len(x) for x in levels), "max_tex": max_tex,
+                         "alpha_test": sum(1 for m in names.values() if m != "opaque")}
+    log(f"atlas {AW}x{AH} from {len(uniq)} images ({len(texs) - len(uniq)} shared, {len(set(halved))} halved) "
+        f"({time.time() - t0:.1f} s)")
+    rects = []
+    for n in img_list:
+        x, y, w, h = apos[canon[n]]
+        rects.append((x / AW, y / AH, w / AW, h / AH))
+    rect = array.array("f")
+    for k in rimg:
+        rect.extend(rects[k])
 
     # ── write ──
-    E = len(etext)
     core = [pos.tobytes(), uv0.tobytes(), uv1.tobytes(), rect.tobytes(), idx.tobytes()] + [bytes(x) for x in levels] + \
            [bytes(lm), etext + b"\0" * (-E % 4)]
     dir_off = HEADER + sum(len(x) for x in core)
     secs = []
-    # MODL: world record (24 x 4 bytes)
-    mins = [min(pos[k::3]) / INCH for k in range(3)]
-    maxs = [max(pos[k::3]) / INCH for k in range(3)]
+    # MODL: world record (24 x 4 bytes) = the stored world range; SMIN expands it on load
+    mins = [min(pos[k:3 * WV:3]) / INCH for k in range(3)]
+    maxs = [max(pos[k:3 * WV:3]) / INCH for k in range(3)]
+    for pi, M, _ in placed:                        # bounds of the expanded mesh: the prototype box corners placed
+        fv, vc, _, _ = ptab[remap[pi]]
+        pb = proto_box(pos, fv, vc)
+        for cx in (pb[0], pb[3]):
+            for cy in (pb[1], pb[4]):
+                for cz in (pb[2], pb[5]):
+                    w = [M[r][0] * cx + M[r][1] * cy + M[r][2] * cz + M[r][3] for r in range(3)]
+                    for k in range(3):
+                        mins[k] = min(mins[k], w[k] / INCH)
+                        maxs[k] = max(maxs[k], w[k] / INCH)
     gmins = (mins[0], mins[2], mins[1])
     gmaxs = (maxs[0], maxs[2], maxs[1])
-    modl = struct.pack("<14i9fi", 0, 0, 0, V, 0, 0, I, 0, 0, 1, -1, -1, -1, -1, 0.0, 0.0, 0.0, *gmins, *gmaxs, 0)
+    modl = struct.pack("<14i9fi", 0, 0, 0, WV, 0, 0, WI, 0, 0, 1, -1, -1, -1, -1, 0.0, 0.0, 0.0, *gmins, *gmaxs, 0)
     secs.append((b"MODL", modl, 1))
     secs.append((b"PLAN", b"", 0))
     secs.append((b"HNOD", b"", 0))
@@ -886,8 +1480,18 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     secs.append((b"CSRF", cs + b"\0" * (-len(cs) % 4), len(ctris)))
     if faces:
         secs.append((b"SKY6", sky_section(faces, sky_side), 6))
-    stats["counts"] = {"V": V, "I": I, "tris": I // 3, "world_tris": world_tris, "static_model_tris": sm_tris,
-                       "clip_tris": len(ctris), "clip_verts": len(cverts)}
+    if cmap:
+        secs.append((b"CMAP", cmap, 1))
+    if dnav:
+        secs.append((b"DNAV", dnav, stats["pathnodes"]["nodes"]))
+    if placed:
+        smin = struct.pack("<8i", SMIN_VERSION, len(ptab), len(placed), V_exp, I_exp, WV, WI, 0)
+        smin += b"".join(struct.pack("<4i", *p) for p in ptab)
+        smin += b"".join(struct.pack("<i14f", remap[pi], *(M[0] + M[1] + M[2]), lmuv[0], lmuv[1]) for pi, M, lmuv in placed)
+        secs.append((b"SMIN", smin, len(placed)))
+    secs += gfx_secs
+    stats["counts"] = {"V": V_exp, "I": I_exp, "tris": I_exp // 3, "world_tris": world_tris, "static_model_tris": sm_tris,
+                       "clip_tris": len(ctris), "clip_verts": len(cverts), "V_stored": V_stored, "I_stored": I_stored}
     info = json.dumps({k: v for k, v in stats.items() if k != "static_models"} |
                       {"static_models": {k: v for k, v in stats["static_models"].items() if k != "lod_used"}},
                       sort_keys=True).encode()
@@ -898,7 +1502,8 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         assert len(data) % 4 == 0, tag
         dirb += struct.pack("<4s3i", tag, off, len(data), cnt)
         off += len(data)
-    header = struct.pack("<4s15i", b"GSV3", HEADER, V, I, 0, AW, AH, MIPS, S, S, E, 1, len(texs), V, I, dir_off)
+    header = struct.pack("<4s15i", b"GSV3", HEADER, V_stored, I_stored, 0, AW, AH, MIPS, S, S, E, 1, len(uniq), WV, WI,
+                         dir_off)
     assert len(header) == HEADER
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp = out_path + ".tmp"
@@ -912,21 +1517,53 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     os.replace(tmp, out_path)
     size = os.path.getsize(out_path)
     stats["size"] = size
-    stats["size_parts"] = {"vertices": V * 44, "indices": I * 4, "atlas": sum(len(x) for x in levels),
+    stats["texture_memory_mb"] = texture_memory(AW, AH, S, sky_side if faces else 0, gfx)
+    stats["size_parts"] = {"vertices": V_stored * 44, "indices": I_stored * 4, "atlas": sum(len(x) for x in levels),
                            "lightmap": len(lm), "entities": E, **{t.decode(): len(d) for t, d, _ in secs}}
     stats["runtime_ram_estimate"] = runtime_ram(stats)
     stats["seconds"] = round(time.time() - t0, 1)
-    if size > MAX_PACK:
-        log(f"WARNING pack {size} B > VRChat limit {MAX_PACK}")
+    if size > max_pack:
+        log(f"WARNING pack {size} B > VRChat limit {max_pack}")
     log(f"wrote {out_path}: {size / 1e6:.1f} MB ({stats['seconds']} s)")
     return stats
+
+
+def proto_box(pos, fv, vc):
+    xs, ys, zs = pos[3 * fv:3 * (fv + vc):3], pos[3 * fv + 1:3 * (fv + vc):3], pos[3 * fv + 2:3 * (fv + vc):3]
+    if not vc:
+        return (0.0,) * 6
+    return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+
+
+OBJECTIVES = ("ctf_flag_allies", "ctf_flag_axis", "ctf_flag_pickup_trig", "ctf_flag_zone_trig", "bombzone",
+              "sd_bomb_pickup_trig", "sd_bomb", "bombtrigger")
+
+
+def objective_counts(etext):
+    t = etext.decode("latin-1")
+    out = {}
+    for n in OBJECTIVES:
+        c = t.count(f'"targetname" "{n}"')
+        if c:
+            out[n] = c
+    return out
+
+
+def texture_memory(AW, AH, S, sky_side, gfx):
+    """GPU texture memory of the map in Unity (RGBA32, uncompressed: Udon cannot compress at runtime), MB."""
+    atlas = atlas_bytes(AW, AH)
+    det = waw_gfx.detail_bytes(AW, AH) if gfx else 0
+    lm = S * S * 4
+    sky = 6 * sky_side * sky_side * 4
+    return {"atlas": round(atlas / 1e6, 1), "detail": round(det / 1e6, 1), "lightmap": round(lm / 1e6, 1),
+            "sky": round(sky / 1e6, 1), "total": round((atlas + det + lm + sky) / 1e6, 1)}
 
 
 def runtime_ram(st):
     """Rough Unity-side bytes while/after loading (pack byte[] + decoded arrays + mesh + textures + colliders)."""
     c = st["counts"]
     V, I = c["V"], c["I"]
-    atlas = st["size_parts"]["atlas"]
+    atlas = st["size_parts"]["atlas"] + st["size_parts"].get("CDET", 0)
     lm = st["size_parts"]["lightmap"]
     arrays = V * (12 + 8 + 8 + 16) + I * 4                     # Vector3/2/2/4 + int[] copies of the pack data
     mesh = V * (12 + 8 + 8 + 16) + I * 4                       # Unity mesh CPU copy (GPU similar)
@@ -950,13 +1587,19 @@ def main():
     ap.add_argument("--smodel-max-tris", type=int, default=6500)
     ap.add_argument("--sec-gain", type=float, default=1.6)
     ap.add_argument("--sun-gain", type=float, default=0.7)
+    ap.add_argument("--smodel-budget", type=int, default=SMODEL_BUDGET)
+    ap.add_argument("--max-pack", type=int, default=MAX_PACK)
+    ap.add_argument("--no-instancing", action="store_true")
+    ap.add_argument("--no-gfx", action="store_true", help="no CDET / CGFX sections (colour atlas + lightmap only)")
     ap.add_argument("--json")
     a = ap.parse_args()
-    st = build(a.ff, a.out, a.iwd, a.max_tex, a.lm_size, a.sky, a.smodel_max_tris, a.sec_gain, a.sun_gain)
+    st = build(a.ff, a.out, a.iwd, a.max_tex, a.lm_size, a.sky, a.smodel_max_tris, a.sec_gain, a.sun_gain,
+               smodel_budget=a.smodel_budget, max_pack=a.max_pack, instancing=not a.no_instancing, gfx=not a.no_gfx)
     js = a.json or os.path.splitext(a.out)[0] + ".json"
     with open(js, "w") as f:
         json.dump(st, f, indent=1, sort_keys=True)
-    print(json.dumps({k: st[k] for k in ("size", "counts", "textures", "collision", "runtime_ram_estimate", "sky")},
+    print(json.dumps({k: st.get(k) for k in ("size", "counts", "textures", "collision", "runtime_ram_estimate", "sky", "gfx",
+                                            "texture_memory_mb")},
                      indent=1))
 
 

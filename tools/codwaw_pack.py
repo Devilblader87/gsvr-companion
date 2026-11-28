@@ -6,6 +6,8 @@ game is in this repo; the pack is written where --out says (the companion cache)
   codwaw_pack.py build --game-root <WaW install> [--lang auto] [--zone-dir DIR] --out pack.gsm
                        [--weapons thompson_mp,kar98k_mp,m1garand_mp] [--arms viewmodel_rus_guard_arms,...]
                        [--max-px 512] [--max-clip-s 6] [--impacts small,large|none]
+  codwaw_pack.py build ... --loadout tom.colt.frag     one loadout pack (catalogue codes, see CATALOG; replaces --weapons)
+  codwaw_pack.py catalog                 the weapon catalogue as JSON (codes, classes, families, bipod twins)
   codwaw_pack.py check pack.gsm          validate + decode every table, print a summary (exit 1 on any error)
   codwaw_pack.py info  pack.gsm --json   the decoded tables as JSON (without the big arrays)
   codwaw_pack.py --version               cache version of the converter output ("<VERSION>-r<PACK_REV>")
@@ -87,16 +89,29 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
   The boxes are the model's own XBoneInfo bounds (bone-local hit boxes the game traces bullets against, DObj trace) of every
   bone with partClassification != 0, at the dummy pose; partClassification is the hit location. A bullet takes the box it
   enters first.
+"CNS1" detail atlas (normal + specular maps, tools/waw_gfx.py): int32 hdr[8] = version 1, width, height, mips, normal maps,
+  specular maps, 0, 0 + RGBA32 mips. The colour atlas at half resolution (same normalised rects): R / G = normal X / Y
+  (tangent space, X along +u, Y along +v), B = specular intensity, A = gloss; (128, 128, 0, 0) where a texture has none.
 "CHUD" HUD images: int32 count, 0; per image int32[8] nameOff, nameLen, w, h, byteOffset (into the pixel area after the
   table), 0, 0, 0 + float[8] drawW, drawH, offsetX, offsetY (virtual 640x480 screen px), fadeSeconds, 0, 0, 0; then the
   RGBA32 pixels (top row first). damage_feedback = the MP hit marker (maps/mp/gametypes/_damagefeedback.gsc: 24x48 at
   (-12, -12) from the centre, alpha 1 -> 0 over 1 s), damage_feedback_j = the flak jacket variant.
+"CUIM" menu images + texts for the world's host panel (GSVR CoD match setup, built like the game's own createserver /
+  settings_quick_<gt> menus of ui_mp.ff): int32 version (1), images I, strings S, blobBytes; I x int32[6] nameOff, nameLen,
+  w, h, pixelOffset (into the pixel area), 0; S x int32[4] keyOff, keyLen, valueOff, valueLen; then the blob (UTF-8 names,
+  keys and values, offsets relative to its start, padded to 4) and the RGBA32 pixels (top row first). Images: the map
+  previews loadscreen_mp_<map> (box-filtered to UI_PREVIEW_PX) of UI_MAPS, the menu background
+  menu_background_mp_tank_blurred, the highlight bar menu_button_backing_highlight, ui_host. Strings (the install's own
+  language, zone/<lang>/localized_code_post_gfx_mp.ff + localized_common_mp.ff LocalizeEntry): "map/<map>" display
+  name (PATCH_<MAP> before MPUI_<MAP>: the patch renames mp_kwai -> Banzai ...), "desc/<map>" MPUI_DESC_MAP_<MAP>
+  (placeholders left out), "mode/<gt>" and "obj/<gt>" (the gametype name + its objective text, "&&1" = the score limit).
 """
 import argparse
 import glob
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
@@ -113,10 +128,11 @@ import waw_export  # noqa: E402
 import waw_weapon  # noqa: E402
 import waw_tex  # noqa: E402
 import waw_iwd  # noqa: E402
+import waw_gfx  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 2                # 2: CDUM target dummies (kind 9 meshes + hit boxes)
+PACK_REV = 7                # 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -126,25 +142,159 @@ FPS = 30.0
 TEX_W = 1024
 INCH = 0.0254
 MAX_PACK = 100 * 1024 * 1024
+MAX_WEAPONS = 63            # GsvrModelLoader.MaxWeaponId
 NUM_SLOTS = S.ENUMS["NUM_WEAP_ANIMS"]
 SLOT_NAMES = {v: k[len("WEAP_ANIM_"):].lower() for k, v in S.ENUMS.items()
               if k.startswith("WEAP_ANIM_") and v < NUM_SLOTS}
 SLOT_OF = {n: v for v, n in SLOT_NAMES.items()}
 KINDS = ("fire", "fire2", "empty", "draw", "reload1", "reload2", "reload3", "special1", "special2", "special3")
 K_P, K_W, K_V, K_SKIN_GUN, K_SKIN_ARMS, K_DUMMY = 0, 1, 2, 7, 8, 9
-# target dummies: (body xmodel, head xmodel, team 0 allies / 1 axis) from the localized MP map zones, posed at frame 0 of DUMMY_ANIM
+# target dummies / team soldiers: (body xmodel, head xmodel, team 0 allies / 1 axis) from the localized MP map zones, posed at frame 0
+# of DUMMY_ANIM. One per MP nation (_teams.gsc: russian = mptype_rus_guard, german = mptype_ger_hnrgrd (models char_ger_hnrgd_*),
+# marines = mptype_usa_raider, japanese = mptype_jap_impinf; the rifle class = game["*_model"]["SNIPER"]). The world picks the
+# soldier of a map's game["allies"] / game["axis"] by the body name (GsvrCodTdm.DummyForNation); 0 / 1 stay the range dummies.
 DEFAULT_DUMMIES = (("char_rus_guard_player_body_rifle", "char_rus_guard_player_head_rifle", 0),
-                   ("char_ger_hnrgd_player_body_rifle", "char_ger_hnrgd_player_head_rifle", 1))
+                   ("char_ger_hnrgd_player_body_rifle", "char_ger_hnrgd_player_head_rifle", 1),
+                   ("char_usa_raider_player_body_rifle", "char_usa_raider_player_head_rifle", 0),
+                   ("char_jap_impinf_player_body_rifle", "char_jap_impinf_player_head_rifle", 1))
 DUMMY_ANIM = "pb_stand_alert"
 DUMMY_MAX_PX = 256             # dummy textures: seen at 10-100 m on the range, 512 px would double the atlas
 DEFAULT_WEAPONS = ("thompson_mp", "kar98k_mp", "m1garand_mp")
 DEFAULT_ARMS = ("viewmodel_rus_guard_arms", "viewmodel_ger_waffen_rolledup_arms")
+
+# ───────────── weapon catalogue + loadout packs ─────────────
+# One pack holds ONE loadout (<= LOADOUT_MAX weapon records): every weapon costs ~13-20 MB (colour atlas 5.8-14 MB, ~8 MB of mono
+# float32 sounds, 2-5 MB view rig clips), so the 70 catalogue weapons cannot share a pack (VRChat 100 MB). Variants of the same gun
+# (bayonet / scoped / silenced ...) and the bipod twin share the sounds and most textures, so a second record of a gun costs only its
+# meshes + rig clips (about 2-5 MB). The companion builds the pack of the loadout the world asks for: `models=codwaw.<code>.<code>...`
+# (codes below, <= 64 chars), cached per loadout. `models=codwaw` = the three range starter guns (DEFAULT_WEAPONS).
+# (code, weapon file, class); class: bolt semi smg lmg shotgun pistol frag smoke
+CATALOG = (
+    ("k98", "kar98k_mp", "bolt"), ("k98s", "kar98k_scoped_mp", "bolt"), ("k98b", "kar98k_bayonet_mp", "bolt"),
+    ("spr", "springfield_mp", "bolt"), ("sprs", "springfield_scoped_mp", "bolt"), ("sprb", "springfield_bayonet_mp", "bolt"),
+    ("ari", "type99rifle_mp", "bolt"), ("aris", "type99rifle_scoped_mp", "bolt"), ("arib", "type99rifle_bayonet_mp", "bolt"),
+    ("mos", "mosinrifle_mp", "bolt"), ("moss", "mosinrifle_scoped_mp", "bolt"), ("mosb", "mosinrifle_bayonet_mp", "bolt"),
+    ("ptrs", "ptrs41_mp", "bolt"),
+    ("gar", "m1garand_mp", "semi"), ("gars", "m1garand_scoped_mp", "semi"), ("garb", "m1garand_bayonet_mp", "semi"),
+    ("garf", "m1garand_flash_mp", "semi"),
+    ("g43", "gewehr43_mp", "semi"), ("g43s", "gewehr43_telescopic_mp", "semi"), ("g43x", "gewehr43_silenced_mp", "semi"),
+    ("g43a", "gewehr43_aperture_mp", "semi"),
+    ("svt", "svt40_mp", "semi"), ("svts", "svt40_telescopic_mp", "semi"), ("svtf", "svt40_flash_mp", "semi"),
+    ("svta", "svt40_aperture_mp", "semi"),
+    ("m1c", "m1carbine_mp", "semi"), ("m1cb", "m1carbine_bayonet_mp", "semi"), ("m1cg", "m1carbine_bigammo_mp", "semi"),
+    ("m1cf", "m1carbine_flash_mp", "semi"), ("m1ca", "m1carbine_aperture_mp", "semi"),
+    ("tom", "thompson_mp", "smg"), ("tomx", "thompson_silenced_mp", "smg"), ("tomg", "thompson_bigammo_mp", "smg"),
+    ("toma", "thompson_aperture_mp", "smg"),
+    ("mp40", "mp40_mp", "smg"), ("mp40x", "mp40_silenced_mp", "smg"), ("mp40g", "mp40_bigammo_mp", "smg"),
+    ("mp40a", "mp40_aperture_mp", "smg"),
+    ("t100", "type100smg_mp", "smg"), ("t100x", "type100smg_silenced_mp", "smg"), ("t100g", "type100smg_bigammo_mp", "smg"),
+    ("t100a", "type100smg_aperture_mp", "smg"),
+    ("ppsh", "ppsh_mp", "smg"), ("ppshg", "ppsh_bigammo_mp", "smg"), ("ppsha", "ppsh_aperture_mp", "smg"),
+    ("stg", "stg44_mp", "smg"), ("stgs", "stg44_telescopic_mp", "smg"), ("stgf", "stg44_flash_mp", "smg"),
+    ("stga", "stg44_aperture_mp", "smg"),
+    ("bar", "bar_mp", "lmg"), ("t99l", "type99lmg_mp", "lmg"), ("t99lb", "type99lmg_bayonet_mp", "lmg"),
+    ("dp", "dp28_mp", "lmg"), ("mg42", "mg42_mp", "lmg"), ("fg42", "fg42_mp", "lmg"), ("fg42s", "fg42_telescopic_mp", "lmg"),
+    ("c30", "30cal_mp", "lmg"),
+    ("sg", "shotgun_mp", "shotgun"), ("sgb", "shotgun_bayonet_mp", "shotgun"), ("sgg", "shotgun_grip_mp", "shotgun"),
+    ("dbs", "doublebarreledshotgun_mp", "shotgun"), ("dbss", "doublebarreledshotgun_sawoff_mp", "shotgun"),
+    ("dbsg", "doublebarreledshotgun_grip_mp", "shotgun"),
+    ("colt", "colt_mp", "pistol"), ("wal", "walther_mp", "pistol"), ("nam", "nambu_mp", "pistol"), ("tok", "tokarev_mp", "pistol"),
+    ("m357", "357magnum_mp", "pistol"),
+    ("frag", "frag_grenade_mp", "frag"), ("stk", "sticky_grenade_mp", "frag"), ("smk", "m8_white_smoke_mp", "smoke"),
+)
+CLASSES = ("bolt", "semi", "smg", "lmg", "shotgun", "pistol", "frag", "smoke")
+# LMGs with a deployed-bipod weapon file: the loadout gets the twin as an extra record (WaW swaps the weapon when the bipod goes down)
+BIPOD_TWINS = {"bar_mp": "bar_bipod_mp", "type99lmg_mp": "type99lmg_bipod_mp", "dp28_mp": "dp28_bipod_mp", "mg42_mp": "mg42_bipod_mp",
+               "fg42_mp": "fg42_bipod_mp", "30cal_mp": "30cal_bipod_mp"}
+ATTACH_SUFFIX = (("_scoped", "scope"), ("_telescopic", "scope"), ("_bayonet", "bayonet"), ("_silenced", "silencer"),
+                 ("_bigammo", "big magazine"), ("_aperture", "aperture sight"), ("_flash", "flash hider"), ("_grip", "grip"),
+                 ("_sawoff", "sawn-off"))
+LOADOUT_MAX = 9             # weapon records of one loadout pack: primary + bipod twin + secondary + 2 grenades + spare variants
+CODE_OF = {f: c for c, f, _k in CATALOG}
+FILE_OF = {c: f for c, f, _k in CATALOG}
+CLASS_OF = {f: k for _c, f, k in CATALOG}
+
+
+def family_of(weapon):
+    """weapon file -> (family name, attachment label): "kar98k_scoped_mp" -> ("kar98k", "scope"), "thompson_mp" -> ("thompson", "")."""
+    base = weapon[:-3] if weapon.endswith("_mp") else weapon
+    for suf, label in ATTACH_SUFFIX:
+        if base.endswith(suf):
+            return base[:-len(suf)], label
+    return base, ""
+
+
+def catalog():
+    """-> [{code, weapon, class, family, attachment, bipodTwin}] in CATALOG order (the world's rack uses the same table)."""
+    out = []
+    for c, f, k in CATALOG:
+        fam, att = family_of(f)
+        out.append({"code": c, "weapon": f, "class": k, "family": fam, "attachment": att, "bipodTwin": BIPOD_TWINS.get(f, "")})
+    return out
+
+
+def loadout_weapons(spec):
+    """Loadout spec -> weapon files in pack order (the weapon id is 1 + the index). spec = catalogue codes or weapon files separated
+    by '.', '+' or ','; an LMG gets its bipod twin right after it; duplicates are dropped; at most LOADOUT_MAX records."""
+    out = []
+    for tok in re.split(r"[.+,]", spec.lower()):
+        if not tok:
+            continue
+        f = FILE_OF.get(tok) or (tok if tok.endswith("_mp") else tok + "_mp")
+        if f not in CLASS_OF and f not in BIPOD_TWINS.values() and f not in DEFAULT_WEAPONS:
+            raise ValueError(f"weapon '{tok}' is not in the catalogue")
+        for w in (f, BIPOD_TWINS.get(f)):
+            if w and w not in out:
+                out.append(w)
+    if not out:
+        raise ValueError("empty loadout")
+    if len(out) > LOADOUT_MAX:
+        raise ValueError(f"loadout has {len(out)} weapon records (max {LOADOUT_MAX})")
+    return out
+
+
+def loadout_spec(weapons):
+    """Inverse of loadout_weapons for the companion's cache key / mod name: catalogue codes joined by '.' (bipod twins left out)."""
+    twins = set(BIPOD_TWINS.values())
+    return ".".join(CODE_OF.get(w, w) for w in weapons if w not in twins)
+
 HUD_IMAGES = (("damage_feedback", 24.0, 48.0, -12.0, -12.0, 1.0), ("damage_feedback_j", 24.0, 48.0, -12.0, -12.0, 1.0))
+# CUIM (host panel): the maps of the world (= GSVR companion/codwaw.py MAPS, same order), menu images, localized texts
+UI_MAPS = ("mp_dome", "mp_makin", "mp_courtyard", "mp_asylum", "mp_castle", "mp_roundhouse", "mp_downfall", "mp_seelow",
+           "mp_airfield", "mp_hangar", "mp_suburban", "mp_subway", "mp_outskirts", "mp_kneedeep", "mp_nachtfeuer", "mp_kwai",
+           "mp_stalingrad", "mp_docks", "mp_drum", "mp_bgate", "mp_vodka", "mp_shrine", "mp_makin_day")
+UI_PREVIEW_PX = 256
+UI_IMAGES = (("menu_background_mp_tank_blurred", 256), ("menu_button_backing_highlight", 256), ("ui_host", 32))
+UI_MODES = (("tdm", ("MENU_TEAM_DEATHMATCH",), ("OBJECTIVES_TDM_SCORE", "MP_OBJ_TDM_ELIMINATE_ENEMIES_SCORE")),
+            ("dm", ("MENU_FREE_FOR_ALL", "MPUI_DEATHMATCH"), ("OBJECTIVES_DM_SCORE", "MP_OBJ_DM_ELIMINATE_OTHERS_SCORE")),
+            ("ctf", ("MENU_CAPTURE_THE_FLAG",), ("OBJECTIVES_CTF_SCORE", "MP_CTF_OBJ_TEXT", "MENU_CTF_DESC")),
+            ("sd", ("MENU_SEARCH_AND_DESTROY",), ("OBJECTIVES_SD_ATTACKER_SCORE", "MP_OBJ_ATTACKERS", "MENU_SD_DESC")))
+UI_LOC_ZONES = ("localized_code_post_gfx_mp.ff", "localized_common_mp.ff")
+UI_PLACEHOLDER = re.compile(r"(?i)(kartenbeschreibung|map description|description de la carte|descrizione mappa|descripci)")
+SCOPE_MAX_PX = 512          # scope overlay image (adsOverlayShader, 1024 px DXT5 without mips) is box-filtered down to this
+SCOPE_DRAW = 480.0          # adsOverlayWidth / Height of every scoped weapon file (virtual 640 x 480 px, centred)
+# thrown grenades (WDF1 weaponType grenade): sound aliases the world plays by name (pin, bounce, explosion); the explosion alias of a
+# frag grenade is chosen per surface by the game's scripts (grenade_explode_<surface>), the range uses the default one
+GRENADE_ALIASES = ("grenade_explode_default", "grenade_bounce_default", "grenade_pull_pin", "foley_throw", "sticky_gren_bounce",
+                   "smoke_grenade_explode", "smoke_pull_pin_plyr", "smoke_bounce")
 EXTRA_ALIASES = ("MP_hit_alert", "bullet_impact_headshot", "bullet_impact_headshot_2", "bullet_impact_headshot_helmet",
                  "melee_hit", "melee_knife_hit_body", "melee_knife_hit_other")
+# killstreaks (_hardpoints.gsc, _dogs.gsc; docs of the GSVR port: half-life docs/codwaw_streaks.md): the earned / used notify sounds,
+# the artillery shell sounds (artillery_mp projectileSound / projIgnitionSound / projExplosionSound, air_raid_audio) and the dogs'
+# barks; leader dialog = game["voice"][team] (RU_1mc_ / US_1mc_ / GE_1mc_ / JP_1mc_) + game["dialog"][...] of _hardpoints.gsc init
+STREAK_ALIASES = ("mp_killstreak_radar", "mp_killstreak_jet", "mp_killstreak_dogs", "artillery_whistle", "artillery_launch",
+                  "artillery_impact", "air_raid_a", "anml_dog_bark", "anml_dog_bark_close", "anml_dog_bark_attack_close",
+                  "anml_dog_attack_jump", "anml_dog_attack_miss", "anml_dog_growl", "anml_dog_pain", "anml_dog_death")
+STREAK_VOICES = ("RU_1mc_", "US_1mc_", "GE_1mc_", "JP_1mc_")
+STREAK_DIALOG = ("ourradaronline", "enemyradar", "friendlyartillery", "enemyartillery", "friendlydogs", "enemydogs", "radar",
+                 "artillery", "dogsupport")
+# compass icons of the killstreaks (draw sizes = cg_hudMap*Width / Height 15 of default_mp_gamesettings.cfg, virtual px)
+STREAK_HUD = (("compass_radarline", 15.0, 15.0, 0.0, 0.0, 0.0), ("compassping_player", 15.0, 15.0, -7.5, -7.5, 0.0),
+              ("compassping_enemyfiring", 15.0, 15.0, -7.5, -7.5, 0.0), ("compassping_green_mp", 15.0, 15.0, -7.5, -7.5, 0.0),
+              ("compassping_dog", 15.0, 15.0, -7.5, -7.5, 0.0), ("compassping_explosion", 15.0, 15.0, -7.5, -7.5, 0.0))
 ENUM_KEYS = ("weaponType", "weaponClass", "fireType", "penetrateType", "impactType", "inventoryType", "clipType",
              "offhandClass", "stance", "activeReticleType", "playerAnimType", "overlayReticle", "overlayInterface",
-             "guidedMissileType", "projExplosionType")
+             "guidedMissileType", "projExplosionType", "adsOverlayShader", "adsOverlayReticle")
 STAGES = {"zone": 15, "weapons": 30, "textures": 25, "sounds": 25, "write": 5}
 
 
@@ -476,8 +626,118 @@ def dec_chud(p, s):
     return o
 
 
+def enc_cuim(o, name):
+    """o = {"images": [{name, w, h, rgba}], "strings": [(key, value)]}; text is UTF-8 inside the chunk (not the ASCII names)."""
+    blob, pix, itab, stab = bytearray(), bytearray(), bytearray(), bytearray()
+
+    def put(t):
+        b = t.encode("utf-8")
+        off = len(blob)
+        blob.extend(b)
+        return off, len(b)
+    for im in o["images"]:
+        if len(im["rgba"]) != im["w"] * im["h"] * 4 or not 0 < im["w"] <= 2048 or not 0 < im["h"] <= 2048:
+            raise ValueError("CUIM image size")
+        no, nl = put(im["name"])
+        itab += struct.pack("<6i", no, nl, im["w"], im["h"], len(pix), 0)
+        pix += bytes(im["rgba"])
+    for k, v in o["strings"]:
+        ko, kl = put(k)
+        vo, vl = put(v)
+        stab += struct.pack("<4i", ko, kl, vo, vl)
+    blob.extend(b"\0" * (-len(blob) % 4))
+    return struct.pack("<4i", 1, len(o["images"]), len(o["strings"]), len(blob)) + bytes(itab + stab + blob + pix)
+
+
+def dec_cuim(p, s):
+    ver, ni, ns, nb = struct.unpack_from("<4i", p, 0)
+    if ver != 1 or not 0 <= ni <= 256 or not 0 <= ns <= 4096 or nb < 0 or nb % 4 or 16 + 24 * ni + 16 * ns + nb > len(p):
+        raise ValueError("CUIM header")
+    b0 = 16 + 24 * ni + 16 * ns
+    px0 = b0 + nb
+    blob = p[b0:px0]
+
+    def get(o, n):
+        if o < 0 or n < 0 or o + n > nb:
+            raise ValueError("CUIM text range")
+        return bytes(blob[o:o + n]).decode("utf-8")
+    o = {"images": [], "strings": []}
+    for i in range(ni):
+        no, nl, w, h, po, _z = struct.unpack_from("<6i", p, 16 + 24 * i)
+        a = px0 + po
+        if w <= 0 or h <= 0 or po < 0 or a + w * h * 4 > len(p):
+            raise ValueError("CUIM image range")
+        o["images"].append({"name": get(no, nl), "w": w, "h": h, "rgba": bytes(p[a:a + w * h * 4])})
+    for i in range(ns):
+        ko, kl, vo, vl = struct.unpack_from("<4i", p, 16 + 24 * ni + 16 * i)
+        o["strings"].append((get(ko, kl), get(vo, vl)))
+    if px0 + sum(im["w"] * im["h"] * 4 for im in o["images"]) != len(p):
+        raise ValueError("CUIM size")
+    return o
+
+
+def ui_image(b, max_px):
+    """IWI bytes -> (w, h, RGBA) with the largest side <= max_px: the stored mip of that size when the file has a full mip chain
+    (a 1024 px DXT1 loadscreen decodes 16x faster at 256 px), else the top mip box-filtered."""
+    hd = waw_iwd.iwi_header(b)
+    fmt, w0, h0 = hd["format"], hd["width"], hd["height"]
+    chain = sum(waw_iwd.mip_bytes(fmt, max(1, w0 >> k), max(1, h0 >> k)) for k in range(waw_tex.mip_count(w0, h0)))
+    lv = waw_tex.level_for(hd, max_px)
+    if lv > 0 and len(b) >= 28 + chain:
+        _, w, h, rgba = waw_tex.decode_mip(b, lv)
+        return w, h, rgba
+    _, w, h, rgba = waw_iwd.decode_iwi(b)
+    return box_down(rgba, w, h, max_px)
+
+
+def ui_fit(ui, over):
+    """CUIM over the VRChat pack limit by `over` bytes: halve the map previews (box filter) while they are larger than 64 px, then drop
+    the images (texts stay; the world shows its own panel look)."""
+    ims = [dict(im) for im in ui["images"]]
+    while over > 0:
+        big = [im for im in ims if im["name"].startswith("loadscreen_") and im["w"] > 64 and im["w"] % 2 == 0 and im["h"] % 2 == 0]
+        if not big:
+            return {"images": [], "strings": list(ui["strings"])}
+        for im in big:
+            before = len(im["rgba"])
+            im["w"], im["h"], im["rgba"] = im["w"] // 2, im["h"] // 2, bytes(half_rgba(im["w"], im["h"], im["rgba"]))
+            over -= before - len(im["rgba"])
+    return {"images": ims, "strings": list(ui["strings"])}
+
+
+def ui_strings(loc, maps=UI_MAPS):
+    """{LocalizeEntry name: text} of the install -> [(key, value)] for CUIM (missing names are simply left out)."""
+    out = []
+    for m in maps:
+        u = m[3:].upper() if m.startswith("mp_") else m.upper()
+        nm = loc.get("PATCH_" + u) or loc.get("MPUI_" + u)
+        if nm:
+            out.append(("map/" + m, nm))
+        d = loc.get("MPUI_DESC_MAP_" + u)
+        if d and not UI_PLACEHOLDER.search(d):
+            out.append(("desc/" + m, d))
+    for gt, names, objs in UI_MODES:
+        n = next((loc[k] for k in names if loc.get(k)), None)
+        if n:
+            out.append(("mode/" + gt, n))
+        t = next((loc[k] for k in objs if loc.get(k)), None)
+        if t:
+            out.append(("obj/" + gt, t))
+    return out
+
+
+def enc_cns1(o, name):
+    return waw_gfx.enc_cns1(o)
+
+
+def dec_cns1(p, s):
+    return waw_gfx.dec_cns1(p)
+
+
 CHUNKS = {"CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
-          "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum)}
+          "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
+          "CUIM": (enc_cuim, dec_cuim),
+          "CNS1": (enc_cns1, dec_cns1)}
 
 
 def encode(pk):
@@ -660,6 +920,13 @@ def chunk(pk, tag):
 
 
 # ───────────────────────────── atlas ─────────────────────────────
+def box_down(rgba, w, h, max_px):
+    """RGBA bytes w x h -> the box-filtered image with the largest side <= max_px (power of two steps)."""
+    while max(w, h) > max_px and w % 2 == 0 and h % 2 == 0:
+        w, h, rgba = (w // 2, h // 2, half_rgba(w, h, rgba))
+    return w, h, rgba
+
+
 def half_rgba(w, h, data):
     """2x2 box filter of an RGBA32 image (w, h even) with big-int bit tricks (fast in CPython): avg(a, b) per byte =
     (a & b) + (((a ^ b) >> 1) & 0x7f..)."""
@@ -809,6 +1076,8 @@ class Builder:
         self.lang = find_lang(game_root, lang) if not zone_dir else (lang if lang != "auto" else "custom")
         self.zone_dir = zone_dir or os.path.join(game_root, "zone", self.lang)
         self.weapon_names = list(weapons)
+        if len(self.weapon_names) > MAX_WEAPONS:
+            raise ValueError(f"{len(self.weapon_names)} weapons: the world's model loader has {MAX_WEAPONS} weapon ids")
         self.arms_names = list(arms)
         self.max_px = max_px
         self.max_clip_s = max_clip_s
@@ -816,6 +1085,7 @@ class Builder:
         self.dummy_names = list(dummies)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
+        self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
         self.tex_missing = set()
         self.sounds = []            # {name, rate, samples}
         self.sound_of = {}          # LoadedSound name -> index (or -1)
@@ -860,6 +1130,8 @@ class Builder:
             pu = [u_pos(p) for p in P]
             nu = [u_dir(n) for n in N]
             tk = self.tex(s["images"].get("TS_COLOR_MAP"), max_px)
+            if tk is not None:
+                self.detail_src.setdefault(tk, (s["images"].get("TS_NORMAL_MAP"), s["images"].get("TS_SPECULAR_MAP")))
             tris, fl = winding(s["tris"], pu, nu)
             flips += fl
             for a, b, c in tris:
@@ -989,6 +1261,41 @@ class Builder:
         return -1
 
     # ---- the run
+    def ui_menu(self):
+        """CUIM: map previews + menu images (main/*.iwd) and the localized names / descriptions (zone/<lang>) for the host panel.
+        Anything missing is left out (the world falls back to its own look and English names)."""
+        ui = {"images": [], "strings": []}
+        for nm, px in [("loadscreen_" + m, UI_PREVIEW_PX) for m in UI_MAPS] + list(UI_IMAGES):
+            if nm not in self.iwi:
+                log(f"menu image {nm} not found")
+                continue
+            try:
+                w, h, rgba = ui_image(waw_tex.read_iwi(self.iwi, nm), px)
+                ui["images"].append({"name": nm, "w": w, "h": h, "rgba": bytes(rgba)})
+            except Exception as ex:      # noqa: BLE001 - a broken image only costs that picture
+                log(f"menu image {nm}: {ex}")
+        loc = {}
+        dirs = [self.zone_dir]
+        try:
+            dirs.append(os.path.join(self.game_root, "zone", find_lang(self.game_root, "auto")))
+        except Exception:                # noqa: BLE001 - a --zone-dir build without an install
+            pass
+        for zf in UI_LOC_ZONES:
+            pth = next((os.path.join(d, zf) for d in dirs if os.path.isfile(os.path.join(d, zf))), None)
+            if pth is None:
+                continue
+            try:
+                w = open_walker(pth)
+            except Exception as ex:      # noqa: BLE001 - texts are optional
+                log(f"menu texts {zf}: {ex}")
+                continue
+            for (tn, nm), o in w.by_name.items():
+                if tn == "LocalizeEntry" and isinstance(o, dict) and isinstance(o.get("value"), str) and nm:
+                    loc[str(nm)] = o["value"]
+        ui["strings"] = ui_strings(loc)
+        log(f"menu: {len(ui['images'])} images, {len(ui['strings'])} texts ({len(loc)} localized strings)")
+        return ui
+
     def run(self, out):
         t0 = time.time()
         plan(**STAGES)
@@ -1001,7 +1308,7 @@ class Builder:
             if tn == "snd_alias_list_t":
                 self.alias_index.setdefault(nm.lower(), o)
         self.iwi = waw_tex.iwi_index(self.main_dir)
-        files = load_weapon_files(self.main_dir)
+        files = self.files = load_weapon_files(self.main_dir)
         if not files:
             raise FileNotFoundError(f"no weapons/mp/* weapon files in {self.main_dir}/*.iwd")
         wdf = weapon_table(files)
@@ -1017,8 +1324,11 @@ class Builder:
             progress("weapons", wi, len(self.weapon_names))
             weapons.append(self.weapon(wn, wi, wdf, arms, arms_mesh, events, csk))
         progress("weapons", len(self.weapon_names), len(self.weapon_names))
-        for nm in EXTRA_ALIASES:
+        for nm in EXTRA_ALIASES + STREAK_ALIASES:
             self.alias(nm)
+        for vo in STREAK_VOICES:
+            for dl in STREAK_DIALOG:
+                self.alias(vo + dl)
         for kind in self.impacts:
             for k in sorted(self.alias_index):
                 if k.startswith(f"bullet_{kind}_") and "_exit_" not in k:
@@ -1026,10 +1336,22 @@ class Builder:
         progress("sounds", 1, 1)
         cdum = self.dummies() if self.dummy_names else {"dummies": [], "boxes": []}
         hud = {"images": []}
-        for nm, dw, dh, ox, oy, fade in HUD_IMAGES:
+        for nm, dw, dh, ox, oy, fade in HUD_IMAGES + STREAK_HUD:
             if nm in self.iwi:
                 _, w, h, rgba = waw_iwd.decode_iwi(waw_tex.read_iwi(self.iwi, nm))
                 hud["images"].append({"name": nm, "w": w, "h": h, "draw": [dw, dh, ox, oy, fade], "rgba": bytes(rgba)})
+        for nm in sorted({files[w].get("adsOverlayShader") for w in self.weapon_names if files.get(w, {}).get("adsOverlayShader")}):
+            if nm in self.iwi:
+                try:
+                    _, w, h, rgba = waw_iwd.decode_iwi(waw_tex.read_iwi(self.iwi, nm))
+                    w, h, rgba = box_down(rgba, w, h, SCOPE_MAX_PX)
+                    hud["images"].append({"name": nm, "w": w, "h": h, "draw": [SCOPE_DRAW, SCOPE_DRAW, -SCOPE_DRAW / 2, -SCOPE_DRAW / 2, 0.0],
+                                          "rgba": bytes(rgba)})
+                except Exception as ex:      # noqa: BLE001 - a broken overlay only costs the scope picture
+                    log(f"scope overlay {nm}: {ex}")
+            else:
+                log(f"scope overlay image {nm} not found")
+        ui = self.ui_menu()
         summ = {}
         for r in wdf["rows"]:
             try:
@@ -1040,6 +1362,7 @@ class Builder:
                                   ensure_ascii=True)}
         progress("textures", 1, 2)
         aw, ah, atlas, rects = pack_atlas(self.textures)
+        cns = self.detail_atlas(rects, aw, ah)
         progress("textures", 2, 2)
         meshes = []
         for m in self.meshes:
@@ -1056,9 +1379,15 @@ class Builder:
               "meshes": meshes, "sounds": self.sounds, "events": events,
               "chunks": [("CSK1", csk), ("WDF1", wdf), ("WDJ1", wdj),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CHUD", hud)]
-              + ([("CDUM", cdum)] if cdum["dummies"] else [])}
+              + ([("CDUM", cdum)] if cdum["dummies"] else []) + ([("CUIM", ui)] if ui["images"] or ui["strings"] else [])
+              + ([("CNS1", cns)] if cns["normals"] else [])}
         progress("write", 0, 1)
         data = encode(pk)
+        if len(data) > MAX_PACK and ui["images"]:
+            ui = ui_fit(ui, len(data) - MAX_PACK)                    # the panel previews give way to the guns
+            pk["chunks"] = [c for c in pk["chunks"] if c[0] != "CUIM"] + [("CUIM", ui)]
+            log(f"menu images reduced to fit the pack: {len(ui['images'])} images, largest {max([im['w'] for im in ui['images']] or [0])} px")
+            data = encode(pk)
         validate(data)
         tmp = out + ".part"
         with open(tmp, "wb") as fh:
@@ -1077,7 +1406,8 @@ class Builder:
                       "boneTexels": len(csk["tex"]) // 4, "csk1Bytes": len(enc_csk1(csk, lambda s: (0, 0))),
                       "wdf1": [len(wdf["rows"]), len(wdf["cols"])], "wdj1Bytes": len(wdj["json"]),
                       "hud": [im["name"] for im in hud["images"]], "dummies": len(cdum["dummies"]),
-                      "dummyBoxes": len(cdum["boxes"]), "seconds": round(time.time() - t0, 1)}
+                      "dummyBoxes": len(cdum["boxes"]), "detail": [cns["w"], cns["h"], cns["normals"], cns["speculars"]],
+                      "detailBytes": sum(len(x) for x in cns["levels"]), "seconds": round(time.time() - t0, 1)}
         log(f"{out}: {len(weapons)} weapons, {len(meshes)} meshes ({self.stats['verts']} verts, "
             f"{self.stats['poseVerts']} pose verts), atlas {aw}x{ah}x{MIPS} ({len(self.textures)} textures, "
             f"{len(atlas) / 1e6:.2f} MB), {len(self.sounds)} sounds ({self.stats['soundSeconds']} s, {nsamp * 4 / 1e6:.2f} MB), "
@@ -1090,6 +1420,30 @@ class Builder:
         if self.tex_missing:
             log(f"textures not found: {', '.join(sorted(self.tex_missing))}")
         return self.stats
+
+    def detail_atlas(self, rects, aw, ah):
+        """CNS1: normal + specular maps of the atlas cells at half resolution (waw_gfx.model_detail_atlas)."""
+        def read(name, w, h):
+            k = (name or "").lower()
+            if k not in self.iwi:
+                return None
+            try:
+                b = waw_tex.read_iwi(self.iwi, k)
+                _, sw, sh, rgba = waw_tex.decode_mip(b, waw_tex.level_for(waw_iwd.iwi_header(b), max(w, h)))
+            except Exception as ex:      # noqa: BLE001 - a broken detail map only leaves that cell flat
+                log(f"detail map {name}: {ex}")
+                return None
+            if (sw, sh) != (w, h):
+                out = bytearray(w * h * 4)
+                for y in range(h):
+                    for x in range(w):
+                        q = 4 * ((y * sh // h) * sw + x * sw // w)
+                        out[4 * (y * w + x):4 * (y * w + x) + 4] = rgba[q:q + 4]
+                rgba = out
+            return rgba
+        dw, dh, levels, nn, ns = waw_gfx.model_detail_atlas(read, self.textures, rects, aw, ah, self.detail_src)
+        log(f"detail atlas {dw}x{dh}: {nn} normal / {ns} specular maps of {len(rects)} textures")
+        return {"w": dw, "h": dh, "levels": levels, "normals": nn, "speculars": ns}
 
     def find_models(self, want):
         """xmodels by name from the localized MP zones of the install (localized_mp_dome first), then common_mp ->
@@ -1205,6 +1559,13 @@ class Builder:
             return self.alias(a) if a else -1
 
         sounds_by_field = {k: self.alias(v) for k, v in info["sounds"].items()}
+        if (getattr(self, "files", {}).get(wn) or {}).get("weaponType") == "grenade":
+            for a in GRENADE_ALIASES:
+                self.alias(a)
+            for k in ("pullbackSoundPlayer", "bounceSound", "projExplosionSound", "projDudSound"):
+                v = self.files[wn].get(k)
+                if isinstance(v, str) and v:
+                    self.alias(v)
         clip_notes = {}
         for an, a in anims.items():
             notes = []
@@ -1429,19 +1790,28 @@ def main(argv=None):
     b.add_argument("--lang", default="auto")
     b.add_argument("--zone-dir", help="read the .ff files from here instead of <game-root>/zone/<lang>")
     b.add_argument("--weapons", default=",".join(DEFAULT_WEAPONS))
+    b.add_argument("--loadout", help="catalogue codes / weapon files joined by '.' ('tom.colt.frag', LMGs get their bipod twin); "
+                                     "replaces --weapons. The companion builds the loadout the world asks for (models=codwaw.<loadout>)")
     b.add_argument("--arms", default=",".join(DEFAULT_ARMS))
     b.add_argument("--max-px", type=int, default=512)
     b.add_argument("--max-clip-s", type=float, default=6.0)
     b.add_argument("--impacts", default="small,large", help="bullet impact alias sets: small,large or none")
-    b.add_argument("--dummies", default="default", help="target dummies: default (rus guard + ger honour guard rifle soldiers) or none")
+    b.add_argument("--dummies", default="default", help="target dummies: default (rus guard, ger honour guard, usa raider, jap imperial infantry rifle soldiers) or none")
     b.add_argument("--stats", help="write the build statistics as JSON here")
     b.add_argument("out")
+    sp.add_parser("catalog", help="print the weapon catalogue (codes, classes, families, bipod twins) as JSON")
     c = sp.add_parser("check")
     c.add_argument("pack")
     i = sp.add_parser("info")
     i.add_argument("pack")
     a = ap.parse_args(argv)
+    if a.cmd == "catalog":
+        print(json.dumps({"classes": list(CLASSES), "default": list(DEFAULT_WEAPONS), "loadoutMax": LOADOUT_MAX, "weapons": catalog()},
+                         indent=1))
+        return 0
     if a.cmd == "build":
+        if a.loadout:
+            a.weapons = ",".join(loadout_weapons(a.loadout))
         imp = () if a.impacts in ("", "none") else tuple(x for x in a.impacts.split(",") if x)
         bd = Builder(a.game_root, a.lang, a.zone_dir, [x for x in a.weapons.split(",") if x],
                      [x for x in a.arms.split(",") if x], a.max_px, a.max_clip_s, imp,

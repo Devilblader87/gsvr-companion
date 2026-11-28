@@ -63,7 +63,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, codwaw, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3   # noqa: E402
+import builder, buildprog, codwaw, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -824,9 +824,32 @@ class State:
                     if self.neighbors:
                         self.wake.set()
 
+    def world_key(self):
+        """worlds.WORLDS key of the world the player is in now (None: not in a GSVR world / not allowed)"""
+        w = self.world
+        for k, (wid, _n, _g) in worlds.WORLDS.items():
+            if w == wid:
+                return k
+        return None
+
+    def pause_background(self, game_world):
+        """True while the player is in a GSVR world of ANOTHER game: background prebuilds of this game (prewarm, ROSE / RO autorebuild)
+        wait, so they do not slow the PC / laptop down while the world of the other game runs (owner laptop, RO prebuilds in the CoD world).
+        Nothing is paused outside a GSVR world or in the game's own world; a real request of a world always runs."""
+        cur = self.world_key() if self.world_ok else None
+        return cur is not None and game_world is not None and cur != game_world
+
+    def rescan_for_codwaw(self):
+        """models= request for CoD while the index has no CoD install: rescan once (throttled like a missing map), converters follow in rescan()."""
+        if codwaw.MOD in self.index or time.time() - self.last_miss_rescan < RESCAN_ON_MISS_S:
+            return
+        self.last_miss_rescan = time.time()
+        log("models request for codwaw but no install in the index: rescanning")
+        self.rescan()
+
     def models_conv(self, mod):
         """the weapon pack builder of a mod: codwaw = the CoD weapon pack (codwaw.WeaponBuilder), everything else modelpack.py"""
-        return self.cwmodels if (mod or "").lower() == codwaw.MOD and self.cwmodels is not None else self.mconv
+        return self.cwmodels if codwaw.split_mod(mod)[0] == codwaw.MOD and self.cwmodels is not None else self.mconv
 
     def models_worker(self, stop):
         """Own thread for the model packs (a first build takes about a minute): map requests never wait behind it.
@@ -837,13 +860,20 @@ class State:
             self.models_wake.clear()
             with self.lock:
                 mjob, self.models_job = self.models_job, None
-                warm = self.prewarm.pop(0) if (mjob is None and self.prewarm) else None
+                warm = None
+                if mjob is None:                         # background prewarm: skip the games of other worlds while a world is open
+                    for i, m in enumerate(self.prewarm):
+                        if not self.pause_background(worlds.world_for_game(m)):
+                            warm = self.prewarm.pop(i)
+                            break
+            if mjob and codwaw.split_mod(mjob[0])[0] == codwaw.MOD:
+                self.rescan_for_codwaw()                 # install found only by a later rescan: converters exist before the pack is built
             if mjob and self.mconv is not None:
                 models.run_job(self, self.models_conv(mjob[0]), mjob, log)
             elif warm and self.mconv is not None:
                 models.prewarm(self, self.models_conv(warm), warm, log)
             with self.lock:
-                more = self.models_job is not None or bool(self.prewarm)
+                more = self.models_job is not None or any(not self.pause_background(worlds.world_for_game(m)) for m in self.prewarm)
             if more:
                 self.models_wake.set()
 
@@ -1324,12 +1354,14 @@ def ro_maps(rb):
 AUTOREBUILD_S = 15.0
 
 
-def autorebuild_loop(managers, stop, interval=None):
+def autorebuild_loop(managers, stop, interval=None, skip=None):
     """ROSE / RO: stale or missing packs rebuild by themselves while the companion runs (game patched, converter updated, first
     prebuild dropped). The on-demand request of the world still goes first (rosebuild.request); this only tops up the background queue."""
     while not stop.wait(AUTOREBUILD_S if interval is None else interval):
         for m in managers:
             try:
+                if skip is not None and skip(m):          # the player is in the world of another game: no background builds now
+                    continue
                 m.ensure_fresh()
             except Exception as e:                               # noqa: BLE001 - never kill the watchdog
                 log(f"[autorebuild] {e}")
@@ -1503,7 +1535,7 @@ def main(argv=None):
     threading.Thread(target=st.models_worker, args=(stop,), daemon=True).start()
     threading.Thread(target=st.holo_worker, args=(stop,), daemon=True).start()
     threading.Thread(target=st.log_loop, args=(stop,), daemon=True).start()
-    threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop), daemon=True).start()
+    threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop, None, lambda m: st.pause_background("rose" if m is st.rosebuild else "ro")), daemon=True).start()
     srv.RequestHandlerClass = make_handler(st)
     log(f"listening on http://127.0.0.1:{port}/  (status.json, index.json, pack/current.bin, pack/next.bin, pack/models.bin, pack/hologram.bin)")
     try:
