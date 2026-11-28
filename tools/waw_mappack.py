@@ -42,10 +42,11 @@ techsets without a layer-0 token (mc_treecanopy palm / pine leaves, wc_unlit car
 the material's lit-technique state bits alpha-test (v6; cut-out colour fill, alpha-weighted mips that keep the alpha
 coverage). Two-sided materials (state bits cullFace none) carry each triangle twice (v6). Layered materials
 (b1 / b2 blend layers): each triangle takes the dominant layer's colour map (vertex colour G = layer 1 weight, B = layer
-2, x the layer image's mean alpha for b layers; v5). Water techsets (wc_water*: their colour map is the engine
-placeholder case64blue) get a synthetic murky water colour. Lightmap: baked from the map's own lightmap sets (secondary
-A/B average + primary sun mask x sun colour x N.L, rasterised in lightmap space), --lm-size px per set, the sets stacked
-vertically (S x S*N; maps with 2 sets: courtyard, drum, makin, makin_day, outskirts, seelow, suburban, subway; v5).
+2, x the layer image's mean alpha for b layers; v5), the base unless the layer clearly dominates the whole triangle (v9).
+Water techsets (wc_water*: their colour map is the engine placeholder case64blue) get a synthetic murky water colour.
+Lightmap: baked from the map's own lightmap sets (secondary A/B average + primary sun mask x sun colour x N.L, rasterised
+in lightmap space), --lm-size px per set, the sets stacked vertically (S x S*N; maps with 2 sets: courtyard, drum, makin,
+makin_day, outskirts, seelow, suburban, subway; v5).
 
 Stdlib only; run with pypy3 (about 1 min) or CPython. BYOG: the output goes to scratch, never into the repo.
 
@@ -68,7 +69,7 @@ import waw_gfx  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_map as wm  # noqa: E402
 
-VERSION = 8      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 9      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
@@ -91,6 +92,10 @@ VERSION = 8      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map 
 #                     (destructible cars / trucks, explodable barrels, unnamed set dressing) are drawn like static models
 #                     and collide with their collision LOD. They were left out, but the map's clip brushes around them
 #                     collide: mp_hangar's 6 trucks + 4 scout cars were invisible walls (tools/waw_reach.py --invisible)
+#                  9: floorfix (u6b client shots: dark rubble triangles on mp_hangar's concrete floor; also mp_dome's arch,
+#                     mp_makin_day's sand / grass, mp_roundhouse's floors): a blend layer wins a triangle only when it dominates every vertex (weights >= LAYER_MIN, mean >=
+#                     LAYER_DOMINANT); v5's mean > 0.5 turned every painted blend seam into hard triangles of the upper layer.
+#                     Decal / near-black layers never win; a near-black base (global_black_c) keeps the v5 rule
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -105,7 +110,11 @@ VERSION_NOTE = "2: SMIN instancing, LOD budget, atlas fit + sharing, map script 
 COLORMAP = 0xA0AB1041          # MaterialTextureDef.nameHash of "colorMap" (layer 0); colorMap1/2 = 0xB60D185x
 LAYER_COLORMAPS = (COLORMAP, 0xB60D1850, 0xB60D1853)    # colour map of blend layer 0 / 1 / 2
 LAYER_WEIGHT_CH = (None, 1, 0)  # vertex colour byte (stored B, G, R, A) holding the blend weight of layer 1 / 2: at the seams
-#                                 with plain surfaces of the layer-1 image G is 255 (tests: Materials.test_layer_pick)
+#                                 with plain surfaces of the layer-1 image G is 255, at those with the base image G is ~0
+#                                 (mp_hangar floorfix check; tests: Materials.test_layer_pick)
+LAYER_MIN = 0.75                # v9: an upper blend layer wins a triangle only when every vertex weight >= LAYER_MIN
+LAYER_DOMINANT = 0.85           #     and their mean >= LAYER_DOMINANT (the game blends per pixel; the pack has one image per triangle)
+DARK_LUMA = 0.08                # mean luminance below which an image counts as near-black (global_black_c) for the layer pick
 NO_LIGHTMAP = 31                # GfxSurface.lightmapIndex of surfaces without a lightmap
 WATER_IMG = "$gsvr_water"       # synthetic colour map of the water techsets (theirs is the placeholder case64blue)
 WATER_RGB = (44, 63, 62)        # murky green-blue (the game draws water from normal maps + reflection; this is its average look)
@@ -206,17 +215,28 @@ def material_layers(mi):
     return out
 
 
-def pick_layer(base, layers, cols, alpha):
-    """Colour image of one triangle of a layered material: the highest layer whose weight (mean vertex colour channel of
-    the layer / 255, x the image's mean alpha for blended layers) is over one half, else the base image.
+def pick_layer(base, layers, cols, alpha, dark=()):
+    """Colour image of one triangle of a layered material. The game blends the layers per pixel by the vertex weights (vertex
+    colour channel of the layer / 255, x the image's mean alpha for blended layers); the pack has one image per triangle, so a
+    hard triangle edge is all it can show. v9 (floorfix): an upper layer wins only where it clearly dominates the WHOLE triangle
+    (every vertex weight >= LAYER_MIN and the mean >= LAYER_DOMINANT), so the blend seams keep the base (v5 took the layer at a
+    mean weight > 0.5: mp_hangar's concrete floor got hard triangles of dark rubble along every painted seam). Dark / decal
+    images (dark = their names: near-black like global_black_c, decal_*) never win; a dark BASE (mp_roundhouse's ash terrain
+    over global_black_c) loses to any layer at a mean weight > 0.5 (the v5 rule).
     cols = the triangle's vertex colours (4 bytes each), alpha {image: mean alpha 0..1}."""
     img = base
     for k, li, mode in sorted(layers):
+        if li in dark:
+            continue
         ch = LAYER_WEIGHT_CH[k]
-        w = sum(c[ch] for c in cols) / (255.0 * len(cols))
-        if mode == "blend":
-            w *= alpha.get(li) if alpha.get(li) is not None else 1.0
-        if w > 0.5:
+        m = alpha.get(li) if mode == "blend" and alpha.get(li) is not None else 1.0
+        ws = [c[ch] * m / 255.0 for c in cols]
+        mean = sum(ws) / len(ws)
+        if base in dark:
+            win = mean > 0.5
+        else:
+            win = min(ws) >= LAYER_MIN and mean >= LAYER_DOMINANT
+        if win:
             img = li
     return img
 
@@ -355,6 +375,35 @@ def water_pixels():
             d = ((x * 5 + y * 3) % 7) - 3
             px.extend((WATER_RGB[0] + d, WATER_RGB[1] + d, WATER_RGB[2] + d, 255))
     return px
+
+
+def near_black(md, name, cache):
+    """True for a near-black opaque placeholder like global_black_c (mean alpha >= 0.5, alpha-weighted mean luminance <
+    DARK_LUMA); cut-out images (chainlink, glass) are judged by their kept texels only."""
+    key = ("black", name)
+    if key not in cache:
+        dark = False
+        try:
+            w, h, px = iwi_level(md.read_image(name), 32)
+            a = px[3::4]
+            sa = sum(a)
+            if sa >= 0.5 * 255 * w * h:
+                lum = sum((0.299 * px[k] + 0.587 * px[k + 1] + 0.114 * px[k + 2]) * px[k + 3] for k in range(0, len(px), 4))
+                dark = lum / (255.0 * sa) < DARK_LUMA
+        except Exception:                   # noqa: BLE001
+            dark = name.lstrip(",").lower().startswith("global_black")
+        cache[key] = dark
+    return cache[key]
+
+
+def dark_layers(md, base, layers, cache):
+    """Images of a layered material that never win a whole triangle (pick_layer's dark): blend layers that are decals
+    (decal_*: stains, grime drips, scorch marks the game multiplies in at a fraction) or near-black, and a near-black base
+    (which then loses to any layer at a mean weight > 0.5)."""
+    out = {li for _, li, _ in layers if li.lstrip(",").lower().startswith("decal_") or near_black(md, li, cache)}
+    if near_black(md, base, cache):
+        out.add(base)
+    return out
 
 
 def image_alpha(md, name, cache):
@@ -1520,7 +1569,8 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         img, mode = material_color(mi)
         layers = [x for x in material_layers(mi) if image_alpha(md, x[1], alpha_cache) is not None]   # readable layers only
         if layers:
-            per = [pick_layer(img, layers, [md.verts[v][3] for v in t], alpha_cache) for t in md.surface_tris(s)]
+            dark = dark_layers(md, img, layers, alpha_cache)
+            per = [pick_layer(img, layers, [md.verts[v][3] for v in t], alpha_cache, dark) for t in md.surface_tris(s)]
             tri_img[s["index"]] = per
             layer_stats["layered_tris"] += len(per)
             layer_stats["tris_on_layer"] += sum(1 for x in per if x != img)
