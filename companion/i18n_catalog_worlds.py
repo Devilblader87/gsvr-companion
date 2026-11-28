@@ -9,6 +9,7 @@ CATALOG_WORLDS = {
     "w.name.hl": ("Half-Life family (Half-Life, Opposing Force, Blue Shift, Sven Co-op ...)", "Half-Life-Familie (Half-Life, Opposing Force, Blue Shift, Sven Co-op ...)",
                   "Half-Life ファミリー(Half-Life、Opposing Force、Blue Shift、Sven Co-op など)"),
     "w.name.war3": ("Warcraft III VR", "Warcraft III VR", "Warcraft III VR(ウォークラフト3)"),
+    "w.name.codwaw": ("Call of Duty: World at War", "Call of Duty: World at War", "Call of Duty: World at War (コール オブ デューティ)"),
     "w.name.cs": ("Counter-Strike 1.6", "Counter-Strike 1.6", "Counter-Strike 1.6"),
     "w.name.ro": ("Ragnarok Online", "Ragnarok Online", "Ragnarok Online"),
     "ws.ready": ("ready", "bereit", "準備完了"),
@@ -55,6 +56,12 @@ CATALOG_WORLDS = {
                      "3. Immer noch nichts? Drücke \"Ordner wählen\" und wähle den Warcraft-III-Ordner (mit Warcraft III.exe oder war3.mpq).",
                      "1. Warcraft III(Reforgedまたはクラシック版)をインストールし、1回起動します。\n2. 「もう一度探す」を押します。\n"
                      "3. それでも見つからない場合は「フォルダを選ぶ」で Warcraft III のフォルダ(Warcraft III.exe または war3.mpq があるフォルダ)を指定します。"),
+    "help.nf.codwaw": ("1. Install Call of Duty: World at War on Steam and start it once.\n2. Press \"Search again\".\n"
+                       "3. Still nothing? Press \"Choose folder\" and pick the folder that contains main and zone (for example steamapps\\common\\Call of Duty World at War).\n4. Help on Discord.",
+                       "1. Installiere Call of Duty: World at War auf Steam und starte es einmal.\n2. Drücke \"Erneut suchen\".\n"
+                       "3. Immer noch nichts? Drücke \"Ordner wählen\" und wähle den Ordner mit main und zone (z. B. steamapps\\common\\Call of Duty World at War).\n4. Hilfe gibt es auf Discord.",
+                       "1. SteamでCall of Duty: World at Warをインストールし、1回起動します。\n2. 「もう一度探す」を押します。\n"
+                       "3. それでも見つからない場合は「フォルダを選ぶ」で main と zone があるフォルダ(例: steamapps\\common\\Call of Duty World at War)を指定します。\n4. ヘルプはDiscordで。"),
     "help.nf.rose": ("1. Press \"Search again\".\n2. Still nothing? Press \"Choose folder\" and pick the folder of your ROSE installation - the one that contains the file data.idx (check in Explorer).\n3. Help on Discord.",
                      "1. Drücke \"Erneut suchen\".\n2. Immer noch nichts? Drücke \"Ordner wählen\" und wähle den Ordner deiner ROSE-Installation - den mit der Datei data.idx (im Explorer prüfen).\n3. Hilfe gibt es auf Discord.",
                      "1. 「もう一度探す」を押します。\n2. それでも見つからない場合は「フォルダを選ぶ」でROSEをインストールしたフォルダ(data.idx があるフォルダ、エクスプローラーで確認できます)を指定します。\n3. ヘルプはDiscordで。"),

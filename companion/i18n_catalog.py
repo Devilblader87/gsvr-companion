@@ -149,11 +149,13 @@ CATALOG = {
     "cl.wname.hl": ("Half-Life", "Half-Life", "Half-Life"),
     "cl.wname.cs": ("Counter-Strike", "Counter-Strike", "Counter-Strike"),
     "cl.wname.war3": ("Warcraft III VR", "Warcraft-III-VR", "Warcraft III VR"),
+    "cl.wname.codwaw": ("Call of Duty: World at War", "Call of Duty: World at War", "コール オブ デューティ ワールド・アット・ウォー"),
     "cl.wname.ro": ("Ragnarok Online", "Ragnarok Online", "ラグナロクオンライン"),
     "cl.short.rose": ("ROSE Online", "ROSE Online", "ROSE Online"),
     "cl.short.hl": ("Half-Life hub", "Half-Life-Hub", "Half-Lifeハブ"),
     "cl.short.cs": ("Counter-Strike", "Counter-Strike", "Counter-Strike"),
     "cl.short.war3": ("Warcraft III VR", "Warcraft III VR", "Warcraft III VR"),
+    "cl.short.codwaw": ("Call of Duty: WaW", "Call of Duty: WaW", "Call of Duty: WaW (コール オブ デューティ)"),
     "cl.short.ro": ("Ragnarok Online", "Ragnarok Online", "ラグナロクオンライン"),
     "cl.tray_hint": ("Closing this window keeps GSVR running in the tray.", "Beim Schließen läuft GSVR im Tray weiter.",
                      "閉じてもGSVRはトレイで動き続けます。"),
@@ -182,6 +184,7 @@ CATALOG = {
     "game.rose": ("ROSE Online", "ROSE Online", "ROSE Online (ローズオンライン)"),
     "game.ro": ("Ragnarok Online", "Ragnarok Online", "Ragnarok Online (ラグナロクオンライン)"),
     "game.war3": ("Warcraft III", "Warcraft III", "Warcraft III"),
+    "game.codwaw": ("CoD: World at War", "CoD: World at War", "CoD: World at War (コール オブ デューティ)"),
 
     # ---- clear error messages (what to install / which folder) ----
     "err.nf.goldsrc": ("{game} was not found. Install it from Steam (the normal game, not only a server tool), or press \"Choose folder\" "
@@ -202,6 +205,18 @@ CATALOG = {
     "err.nf.war3": ("Warcraft III was not found. Install it, or press \"Choose folder\" and pick the Warcraft III folder.",
                     "Warcraft III wurde nicht gefunden. Installiere es oder wähle mit \"Ordner wählen\" den Warcraft-III-Ordner.",
                     "Warcraft III が見つかりません。インストールするか、「フォルダを選ぶ」で Warcraft III のフォルダを指定してください。"),
+    "err.nf.codwaw": ("Call of Duty: World at War was not found. Install it on Steam and start it once, or press \"Choose folder\" and pick "
+                      "the folder that contains the main and zone folders.",
+                      "Call of Duty: World at War wurde nicht gefunden. Installiere es auf Steam und starte es einmal, oder wähle mit "
+                      "\"Ordner wählen\" den Ordner, in dem die Ordner main und zone liegen.",
+                      "Call of Duty: World at War が見つかりません。Steamでインストールして1回起動するか、"
+                      "「フォルダを選ぶ」で main と zone フォルダがあるフォルダを指定してください。"),
+    "err.bad.codwaw": ("This folder is not a usable Call of Duty: World at War install. Pick the folder that contains main and zone "
+                       "(with zone\\english\\common_mp.ff).\n({why})",
+                       "Dieser Ordner ist keine brauchbare Call-of-Duty-World-at-War-Installation. Wähle den Ordner mit main und zone "
+                       "(mit zone\\english\\common_mp.ff).\n({why})",
+                       "このフォルダは使える Call of Duty: World at War のインストールではありません。main と zone があるフォルダ"
+                       "(zone\\english\\common_mp.ff を含む)を選んでください。\n({why})"),
     "err.bad.goldsrc": ("This folder does not look like {game}. Pick the folder that contains hl.exe.\n({why})",
                         "Dieser Ordner sieht nicht nach {game} aus. Wähle den Ordner, in dem hl.exe liegt.\n({why})",
                         "このフォルダは {game} ではないようです。hl.exe があるフォルダを選んでください。\n({why})"),
@@ -214,9 +229,9 @@ CATALOG = {
     "err.bad.war3": ("This folder is not a usable Warcraft III install.\n({why})",
                      "Dieser Ordner ist keine brauchbare Warcraft-III-Installation.\n({why})",
                      "このフォルダは使える Warcraft III のインストールではありません。\n({why})"),
-    "err.nogames": ("No supported game found yet. Install one (Half-Life or Counter-Strike on Steam, or ROSE Online) or choose a folder.",
-                    "Noch kein unterstütztes Spiel gefunden. Installiere eines (Half-Life oder Counter-Strike auf Steam, oder ROSE Online) oder wähle einen Ordner.",
-                    "対応ゲームがまだ見つかりません。Steamの Half-Life / Counter-Strike または ROSE Online をインストールするか、フォルダを選んでください。"),
+    "err.nogames": ("No supported game found yet. Install one (Half-Life, Counter-Strike or Call of Duty: World at War on Steam, or ROSE Online) or choose a folder.",
+                    "Noch kein unterstütztes Spiel gefunden. Installiere eines (Half-Life, Counter-Strike oder Call of Duty: World at War auf Steam, oder ROSE Online) oder wähle einen Ordner.",
+                    "対応ゲームがまだ見つかりません。Steamの Half-Life / Counter-Strike / Call of Duty: World at War または ROSE Online をインストールするか、フォルダを選んでください。"),
     "err.helper": ("The GSVR helper could not start: {why}", "Der GSVR-Helfer konnte nicht starten: {why}",
                    "GSVRヘルパーを起動できませんでした: {why}"),
     "err.helper_timeout": ("The GSVR helper did not answer. Close other programs that use the network ports, then try again.",

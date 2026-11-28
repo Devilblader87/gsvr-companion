@@ -32,7 +32,7 @@ NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0          # CREATE_NO_WI
 STATUS_TIMEOUT_S = 3.0      # status.json poll timeout (was 1 s: a busy companion flipped the headline to "Starting")
 GIL_SWITCH_S = 0.001        # GUI process: hand the GIL back to the Tk thread quickly (see run_gui)
 STATUS_MISSES_MAX = 3       # this many failed polls in a row before the last good status is dropped ("Starting")
-DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "",
+DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "", "codwaw_root": "",
                     "relay_url": "https://w3relay.heimserver.me", "map_autodownload": "on",
                     "update_base": DEFAULT_UPDATE_BASE, "update_token": "",
                     "auto_update_check": True, "tray_hint_shown": False, "prereleases": True, "auto_start": True,
@@ -174,6 +174,9 @@ class Controller:
             v = self.settings.get(key, "").strip()
             if v:
                 a += [flag, v]
+        cw = self.settings.get("codwaw_root", "").strip()           # Call of Duty: World at War: own install folder (empty = auto-detect)
+        if cw:
+            a += ["--codwaw-root", cw]
         vlog = self.settings.get("vrchat_log_dir", "").strip()      # VRChat log folder override (Linux/Proton); empty = auto-detect
         if vlog:
             a += ["--vrchat-log-dir", vlog]
@@ -308,7 +311,7 @@ class Controller:
     @staticmethod
     def game_setting(game_id):
         """Setting behind a game's folder: war3_root for Warcraft III, hl_root (one GoldSrc folder) for everything else."""
-        return "war3_root" if game_id == "war3" else "hl_root"
+        return "war3_root" if game_id == "war3" else "codwaw_root" if game_id == "codwaw" else "hl_root"
 
     def set_game_folder(self, game_id, path):
         key = self.game_setting(game_id)
@@ -328,11 +331,12 @@ class Controller:
         locally (cached 20 s per settings)."""
         if st and st.get("games"):
             return st["games"], True
-        key = (self.settings.get("hl_root", ""), self.settings.get("war3_root", ""), self.settings.get("war3_maps", ""))
+        key = (self.settings.get("hl_root", ""), self.settings.get("war3_root", ""), self.settings.get("war3_maps", ""),
+               self.settings.get("codwaw_root", ""))
         cache = getattr(self, "_games_cache", None)
         if not cache or cache[0] != key or time.monotonic() - cache[1] > 20:
             try:
-                g = games.local_view(key[0].strip() or None, key[1].strip() or None, key[2].strip() or None)
+                g = games.local_view(key[0].strip() or None, key[1].strip() or None, key[2].strip() or None, codwaw_root=key[3].strip() or None)
             except Exception as e:                                  # noqa: BLE001 - never break the GUI poll
                 self.log("[gui] local game detection failed: %s" % e)
                 g = []

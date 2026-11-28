@@ -18,7 +18,7 @@ import ui_theme
 import worlds
 from i18n import tr
 
-DETECT_KEYS = ("hl_root", "rose_install", "ro_install", "war3_root", "war3_maps")
+DETECT_KEYS = ("hl_root", "rose_install", "ro_install", "war3_root", "war3_maps", "codwaw_root")
 DETECT_EVERY = 60.0         # s between full game scans in the simple view (status still refreshes every few seconds)
 REFRESH_S = 3.0
 
@@ -298,7 +298,7 @@ class FirstRun:
         s = dict(self.c.settings)
         for e in self.entries:                                 # folders picked this session (saved by the job)
             if e.get("picked") and e.get("found"):
-                s[{"rose": "rose_install", "ro": "ro_install", "war3": "war3_root"}.get(e["id"], "hl_root")] = e["root"]
+                s[{"rose": "rose_install", "ro": "ro_install", "war3": "war3_root", "codwaw": "codwaw_root"}.get(e["id"], "hl_root")] = e["root"]
         sig = tuple((s.get(k) or "").strip() for k in DETECT_KEYS)
         if force_detect:
             self._det = None

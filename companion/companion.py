@@ -290,10 +290,23 @@ class State:
             self.index_rev += 1
             self.seq += 1
         self.start_share_hasher(missing_keys)          # only now: the hasher writes into self.index
+        self.ensure_codwaw()
         for mod, e in own.items():
             log(f"  {mod:9s} {'ALLOWED' if e['allowed'] else 'denied '} ({e['reason']})"
                 + (f" — {len(idx[mod]['maps'])} maps" if mod in idx else "")
                 + (f", {idx[mod]['skipped']} skipped (unsafe names)" if idx.get(mod, {}).get("skipped") else ""))
+
+    def ensure_codwaw(self):
+        """CoD: WaW weapon + map converters, created as soon as the index has the game: at startup AND after a later rescan (a world-triggered
+        rescan may find the install only then; without this the map was built with the GoldSrc converter, 0.9.66-cod1 laptop log)"""
+        a = self.args
+        if a.prebuilt_dir or codwaw.MOD not in self.index or (self.cwmodels is not None and self.cwconv is not None):
+            return
+        self.cwmodels = codwaw.WeaponBuilder(a.codwaw_converter, timeout=a.build_timeout, lang=a.codwaw_lang)
+        self.cwconv = codwaw.MapConverter(a.codwaw_map_converter, timeout=a.build_timeout)
+        e = self.index[codwaw.MOD]
+        log(f"codwaw:    {e['game_root']} zone/{e['lang']}, weapons {self.cwmodels.version}, "
+            f"maps {self.cwconv.version} ({', '.join(e['maps']) or 'no map of ' + ', '.join(codwaw.MAPS)})")
 
     def add_share_keys(self, idx):
         """CS-SHARE: every non-stock cstrike map gets "share" = the 16-hex relay key (SHA-256 prefix of its .bsp) in the index, so
@@ -1468,11 +1481,7 @@ def main(argv=None):
     st.mconv = (models.PrebuiltModels(a.prebuilt_dir) if a.prebuilt_dir
                 else models.ModelBuilder(a.model_converter, a.models_cmd, timeout=a.build_timeout))
     log(f"models:    {st.mconv.converter} version={st.mconv.version}")
-    if not a.prebuilt_dir and codwaw.MOD in st.index:  # CoD: WaW found: the vendored converters (tools/codwaw_pack.py, tools/waw_mappack.py)
-        st.cwmodels = codwaw.WeaponBuilder(a.codwaw_converter, timeout=a.build_timeout, lang=a.codwaw_lang)
-        st.cwconv = codwaw.MapConverter(a.codwaw_map_converter, timeout=a.build_timeout)
-        log(f"codwaw:    {st.index[codwaw.MOD]['game_root']} zone/{st.index[codwaw.MOD]['lang']}, weapons {st.cwmodels.version}, "
-            f"maps {st.cwconv.version} ({', '.join(st.index[codwaw.MOD]['maps']) or 'no map of ' + ', '.join(codwaw.MAPS)})")
+    st.ensure_codwaw()                             # CoD: WaW found: the vendored converters (tools/codwaw_pack.py, tools/waw_mappack.py)
     st.hconv = (holo.PrebuiltHolo(a.prebuilt_dir) if a.prebuilt_dir
                 else holo.HoloBuilder(a.holo_converter, a.holo_cmd, timeout=a.build_timeout))
     log(f"hologram: {st.hconv.converter} version={st.hconv.version}")

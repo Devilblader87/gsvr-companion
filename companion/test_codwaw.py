@@ -298,3 +298,21 @@ class Live(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class LateRescan(unittest.TestCase):
+    def test_converters_created_after_a_later_rescan(self):
+        """0.9.66-cod1 laptop log: the install was found by a rescan after startup -> the map was built by the GoldSrc converter"""
+        import types
+        import companion
+        a = types.SimpleNamespace(prebuilt_dir=None, codwaw_converter=None, codwaw_map_converter=None, build_timeout=60, codwaw_lang="auto")
+        st = types.SimpleNamespace(args=a, index={}, cwmodels=None, cwconv=None)
+        companion.State.ensure_codwaw(st)
+        self.assertIsNone(st.cwconv)                                   # not installed: nothing yet
+        st.index = {codwaw.MOD: {"game_root": "/x/waw", "lang": "german", "maps": {}}}
+        companion.State.ensure_codwaw(st)                              # the rescan found it
+        self.assertIsInstance(st.cwmodels, codwaw.WeaponBuilder)
+        self.assertIsInstance(st.cwconv, codwaw.MapConverter)
+        first = st.cwconv
+        companion.State.ensure_codwaw(st)
+        self.assertIs(st.cwconv, first)

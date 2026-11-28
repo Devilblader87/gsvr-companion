@@ -19,7 +19,7 @@ import steam
 import worlds
 from i18n import tr
 
-ORDER = ("rose", "ro", "valve", "cstrike", "svencoop", "gearbox", "war3")           # first-run list order (games that have a GSVR world)
+ORDER = ("rose", "ro", "valve", "cstrike", "svencoop", "gearbox", "war3", "codwaw")           # first-run list order (games that have a GSVR world)
 GOLDSRC = ("valve", "cstrike", "svencoop", "gearbox")
 
 
@@ -48,7 +48,8 @@ def detect(settings, local_view=None, rose_find=None, ro_find=None):
     rof = ro_find or (lambda configured: rofind.find(configured=configured or None, with_reasons=True))
     hl = (settings.get("hl_root") or "").strip() or None
     try:
-        gs = {g["id"]: g for g in lv(hl, (settings.get("war3_root") or "").strip() or None, (settings.get("war3_maps") or "").strip() or None, True)}
+        gs = {g["id"]: g for g in lv(hl, (settings.get("war3_root") or "").strip() or None, (settings.get("war3_maps") or "").strip() or None, True,
+                                           codwaw_root=(settings.get("codwaw_root") or "").strip() or None)}
     except Exception:                                          # noqa: BLE001 - a broken detection must not block the first run
         gs = {}
     out = []
@@ -95,12 +96,14 @@ def how_text(how):
 
 
 def not_found_text(gid):
-    return tr("err.nf.rose" if gid == "rose" else "err.nf.ro" if gid == "ro" else "err.nf.war3" if gid == "war3" else "err.nf.goldsrc",
+    return tr("err.nf.rose" if gid == "rose" else "err.nf.ro" if gid == "ro" else "err.nf.war3" if gid == "war3"
+              else "err.nf.codwaw" if gid == "codwaw" else "err.nf.goldsrc",
               game=game_name(gid))
 
 
 def help_key_not_found(gid):
-    return "help.nf.rose" if gid == "rose" else "help.nf.ro" if gid == "ro" else "help.nf.war3" if gid == "war3" else "help.nf.goldsrc"
+    return ("help.nf.rose" if gid == "rose" else "help.nf.ro" if gid == "ro" else "help.nf.war3" if gid == "war3"
+            else "help.nf.codwaw" if gid == "codwaw" else "help.nf.goldsrc")
 
 
 def validate_folder(gid, path):
@@ -127,6 +130,12 @@ def validate_folder(gid, path):
         if e.get("allowed") and e.get("game_root"):
             return True, e["game_root"]
         return False, tr("err.nf.war3")
+    if gid == "codwaw":
+        import codwaw
+        e = codwaw.ownership([path] if path else None)["codwaw"] if path else {}
+        if e.get("allowed") and e.get("game_root"):
+            return True, e["game_root"]
+        return False, tr("err.bad.codwaw", why=e.get("reason", "") if path else "")
     d = steam.describe_root(path) if path else {"valid": False, "reason": ""}
     if not d.get("valid"):
         return False, tr("err.bad.goldsrc", game=game_name(gid), why=d.get("reason", ""))
@@ -154,6 +163,8 @@ def apply_choices(settings, entries):
             ch["ro_install"] = e["root"]
         elif e["id"] == "war3" and e.get("picked"):
             ch["war3_root"] = e["root"]
+        elif e["id"] == "codwaw" and e.get("picked"):
+            ch["codwaw_root"] = e["root"]
         elif e["id"] in GOLDSRC and e.get("picked"):
             ch["hl_root"] = e["root"]
     settings.update(ch)
@@ -435,8 +446,8 @@ def world_rows(entries, st, running):
 # No folder path, world id or other private detail is ever put into these texts (paths only on click / in the Advanced view).
 VRC_RUNNING_S = 180      # the newest VRChat output_log was written this recently -> VRChat counts as running
 ROW_KEYS = ("games", "vrchat", "version")
-SECOND_LABEL = {"rose": "cl.short.rose", "hl": "cl.short.hl", "cs": "cl.short.cs", "ro": "cl.short.ro", "war3": "cl.short.war3"}
-WORLD_LABEL = {"rose": "cl.wname.rose", "hl": "cl.wname.hl", "cs": "cl.wname.cs", "ro": "cl.wname.ro", "war3": "cl.wname.war3"}
+SECOND_LABEL = {"rose": "cl.short.rose", "hl": "cl.short.hl", "cs": "cl.short.cs", "ro": "cl.short.ro", "war3": "cl.short.war3", "codwaw": "cl.short.codwaw"}
+WORLD_LABEL = {"rose": "cl.wname.rose", "hl": "cl.wname.hl", "cs": "cl.wname.cs", "ro": "cl.wname.ro", "war3": "cl.wname.war3", "codwaw": "cl.wname.codwaw"}
 
 
 def vrchat_state(log_dir, connected=False, now=None, newest_mtime=None):

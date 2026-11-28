@@ -68,7 +68,7 @@ class Detect(Base):
     def test_detect_entries(self):
         hl = hl_install(os.path.join(self.t, "Half-Life"))
         rose = make_install(os.path.join(self.t, "ROSE"))
-        lv = lambda hl_root, w3, maps, scan: [      # noqa: E731
+        lv = lambda hl_root, w3, maps, scan, codwaw_root=None: [      # noqa: E731
             {"id": "valve", "found": True, "root": hl, "source": "steam-manifest"},
             {"id": "cstrike", "found": False, "root": "", "source": "none"}]
         ents = firstrun.detect({}, local_view=lv, rose_find=lambda cfg: [(rose, "registry", "ok")])
@@ -345,6 +345,8 @@ class Worlds(Base):
         with open(p, encoding="utf-8") as fh:
             ids = {w["worldId"]: w["name"] for w in json.load(fh)["worlds"]}
         for k, (wid, name, _g) in worlds.WORLDS.items():
+            if k == "codwaw":                                # CoD world: own branch (codwaw-range), not in gsvr_worlds.json of this tree
+                continue
             if k == "war3":                                  # W3VR lives in its own unity project; the id is referenced in GsvrWorldStats.cs
                 continue
             self.assertEqual(ids.get(wid), name, k)
@@ -358,7 +360,8 @@ class Worlds(Base):
         self.assertEqual(worlds.world_for_game("svencoop"), "hl")                    # Sven is part of the hub, no own world row
         self.assertNotIn("sven", worlds.WORLD_ORDER)
         self.assertEqual(worlds.world_for_game("war3"), "war3")
-        self.assertEqual(worlds.WORLD_ORDER[-1], "war3")
+        self.assertEqual(worlds.world_for_game("codwaw"), "codwaw")
+        self.assertIn("war3", worlds.WORLD_ORDER)
         self.assertTrue(worlds.launch_url(worlds.WORLDS["war3"][0]).startswith("vrchat://launch"))
 
 
@@ -556,3 +559,110 @@ class StaleRows(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodwawFirstRun(Base):
+    """a PC with Call of Duty: World at War (and maybe Half-Life) but no other supported game: first run finds it (0.9.66-cod2)"""
+
+    def setUp(self):
+        super().setUp()
+        import codwaw
+        self.cw = codwaw
+        self._old = (codwaw.STEAM_ROOTS, codwaw.reg_read)
+        codwaw.STEAM_ROOTS = []                                 # no real Steam / registry of this machine
+        codwaw.reg_read = lambda *_a: None
+        self.waw = os.path.join(self.t, "Call of Duty World at War")
+        os.makedirs(os.path.join(self.waw, "main"))
+        os.makedirs(os.path.join(self.waw, "zone", "english"))
+        for p in (("main", "iw_00.iwd"), ("main", "localized_english_iw00.iwd"), ("zone", "english", "common_mp.ff")):
+            open(os.path.join(self.waw, *p), "wb").close()
+
+    def tearDown(self):
+        self.cw.STEAM_ROOTS, self.cw.reg_read = self._old
+        super().tearDown()
+
+    def detect(self, **settings):
+        import games
+        orig = games.steam.ownership_from_steam
+        games.steam.ownership_from_steam = lambda _root: {}     # no GoldSrc game from the Steam of this machine
+        try:
+            return firstrun.detect(dict(settings), rose_find=lambda _c: [], ro_find=lambda _c: [])
+        finally:
+            games.steam.ownership_from_steam = orig
+
+    def test_only_waw_is_found_and_first_run_gets_ready(self):
+        es = self.detect(codwaw_root=self.waw)
+        found = [e for e in es if e["found"]]
+        self.assertEqual([e["id"] for e in found], ["codwaw"])
+        e = found[0]
+        self.assertEqual(e["name"], "CoD: World at War")
+        self.assertEqual(e["world"], "codwaw")
+        self.assertEqual(os.path.normpath(e["root"]), os.path.normpath(self.waw))
+        t = [0.0]
+        c = FakeController([])
+        job = firstrun.FirstRunJob(c, es, now=lambda: t[0])
+        self.assertEqual([x["id"] for x in job.entries], ["codwaw"])
+        job.begin()
+        self.assertEqual(c.settings["codwaw_root"], os.path.normpath(self.waw)) if e["picked"] else None
+        job.step(None)
+        t[0] = 10
+        self.assertEqual(job.step({"build": [{"mod": "codwaw", "kind": "models"}]}), "building")
+        t[0] = 20
+        self.assertEqual(job.step({"build": []}), "done")              # NOT err.nogames
+        self.assertEqual(job.worlds, ["codwaw"])
+        self.assertTrue(job.game_rows[0]["can_open"])
+
+    def test_waw_found_without_setting_via_steam_library(self):
+        lib = os.path.join(self.t, "lib")
+        os.makedirs(os.path.join(lib, "steamapps", "common"))
+        os.rename(self.waw, os.path.join(lib, "steamapps", "common", "Call of Duty World at War"))
+        self.cw.STEAM_ROOTS = [lib]
+        self.assertIn("codwaw", [e["id"] for e in self.detect() if e["found"]])
+
+    def test_hl_and_waw_both_appear(self):
+        hl = hl_install(os.path.join(self.t, "Half-Life"))
+        es = self.detect(codwaw_root=self.waw, hl_root=hl)
+        ids = [e["id"] for e in es if e["found"]]
+        self.assertIn("codwaw", ids)
+        self.assertTrue({"valve", "cstrike"} & set(ids), ids)
+        job = firstrun.FirstRunJob(FakeController([]), es, now=lambda: 0.0)
+        job.step({"build": []})
+        self.assertEqual({r["id"] for r in job.game_rows} & {"codwaw", "valve"}, {"codwaw", "valve"})
+
+    def test_nothing_found_row_and_texts(self):
+        es = self.detect()
+        self.assertFalse([e for e in es if e["found"]])
+        for lang in ("en", "de", "ja"):
+            i18n.set_lang(lang)
+            for gid in ("codwaw",):
+                self.assertIn("World at War", firstrun.not_found_text(gid))
+                self.assertNotIn("hl.exe", firstrun.not_found_text(gid))
+                self.assertIn("World at War", i18n.tr(firstrun.help_key_not_found(gid)))
+            self.assertIn("World at War", i18n.tr("err.nogames"))
+        rows = firstrun.world_rows(es, None, False)
+        r = next(x for x in rows if x["key"] == "codwaw")
+        self.assertEqual(r["light"], "red")
+        self.assertEqual(r["help"], "help.nf.codwaw")
+
+    def test_validate_folder_and_apply(self):
+        ok, msg = firstrun.validate_folder("codwaw", self.waw)
+        self.assertTrue(ok)
+        self.assertEqual(os.path.normpath(msg), os.path.normpath(self.waw))
+        ok, msg = firstrun.validate_folder("codwaw", self.t)
+        self.assertFalse(ok)
+        self.assertIn("World at War", msg)
+        s = {}
+        firstrun.apply_choices(s, [{"id": "codwaw", "found": True, "root": self.waw, "picked": True}])
+        self.assertEqual(s["codwaw_root"], self.waw)
+
+    def test_world_row_ready_and_open(self):
+        es = [{"id": "codwaw", "found": True, "root": self.waw}]
+        rows = firstrun.world_rows(es, {"build": []}, True)
+        r = next(x for x in rows if x["key"] == "codwaw")
+        self.assertEqual((r["light"], r["can_open"]), ("green", True))
+        self.assertIn("wrld_171e8c2c-31dd-4d30-9748-b5e163fdc33e", r["url"])
+        self.assertEqual(worlds.WORLDS["codwaw"][1], "GSVR - CoD")
+
+    def test_gui_argv_and_setting(self):
+        import gui
+        self.assertEqual(gui.Controller.game_setting("codwaw"), "codwaw_root") if hasattr(gui, "Controller") else None
