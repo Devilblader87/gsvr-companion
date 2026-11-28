@@ -78,6 +78,38 @@ def kstr(x):
     return x if isinstance(x, str) else None
 
 
+# Material render state (GfxStateBits loadBits[0], IW3/T4 layout = OpenAssetTools GfxStateBitsLoadBitsStructured): alphaTestDisabled
+# bit 11, alphaTest bits 12-13 (1 GT_0, 2 LT_128, 3 GE_128), cullFace bits 14-15 (1 none = two-sided, 2 back, 3 front). The table
+# entry of the drawn technique: TECHNIQUE_LIT (8), LIT_SUN (10), LIT_INSTANCED (36, the static models), LIT_INSTANCED_SUN (37),
+# EMISSIVE (5), EMISSIVE_SHADOW (6), UNLIT (4) - the first one the material has (stateBitsEntry[t] = 0xFF / -1: not drawn there).
+STATE_TECHNIQUES = (8, 10, 36, 37, 5, 6, 4)
+CULL_NONE, CULL_BACK, CULL_FRONT = 1, 2, 3
+
+
+def material_state(m):
+    """{'cull': 0..3 (0 = unknown), 'alpha_test': 0..3 (0 = off)} of a loaded Material from its lit technique's state bits."""
+    out = {"cull": 0, "alpha_test": 0}
+    ent = m.get("stateBitsEntry") if isinstance(m, dict) else None
+    tab = items(m.get("stateBitsTable")) if isinstance(m, dict) else []
+    if ent is None or not tab:
+        return out
+    ent = [ord(c) for c in ent] if isinstance(ent, str) else list(ent)
+    for t in STATE_TECHNIQUES:
+        k = ent[t] if t < len(ent) else -1
+        if k < 0 or k >= 255 or k >= len(tab):
+            continue
+        lb = tab[k].get("loadBits") if isinstance(tab[k], dict) else None
+        raw = lb.get("raw") if isinstance(lb, dict) else lb
+        if isinstance(raw, (list, tuple)) and raw:
+            raw = raw[0]
+        if not isinstance(raw, int):
+            return out
+        out["cull"] = (raw >> 14) & 3
+        out["alpha_test"] = 0 if (raw >> 11) & 1 else (raw >> 12) & 3
+        return out
+    return out
+
+
 def unpack_unit_vec(v):
     x, y, z, w = v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF
     s = (w + 192.0) / 32385.0
@@ -204,6 +236,7 @@ class MapData:
         self.g, self.c, self.com = got["GfxWorld"], got["clipMap_t"], got.get("ComWorld")
         self.raws = raws
         self.iwd_dir = iwd_dir
+        self.cache = cache
         self._iwd_index = None
         self._decode_world()
         self._decode_materials()
@@ -296,6 +329,7 @@ class MapData:
         r = {"name": kstr(info["name"]), "techset": kstr(ts["name"]) if isinstance(ts, dict) else None,
              "surfaceTypeBits": info["surfaceTypeBits"], "gameFlags": info["gameFlags"], "sortKey": info["sortKey"],
              "textures": texs}
+        r.update(material_state(m))
         self._mat_cache[key] = r
         return r
 
@@ -495,11 +529,15 @@ class MapData:
 
     # -- textures / iwd
     def iwd_index(self):
+        """{images/<name>.iwi (lower case): iwd file name} of the player's iwds. Kept as <cache>/iwd_index.json only where a
+        zone cache exists (dev Mac / CODWAW_ZONE_CACHE); without one (the companion on a player's PC) it is built in memory
+        every run (u6: os.path.join(None, ...) raised, every map lost all its textures)."""
         if self._iwd_index is None:
             idx = {}
             if self.iwd_dir and os.path.isdir(self.iwd_dir):
-                cp = os.path.join(CACHE, "iwd_index.json")
-                if os.path.exists(cp):
+                cdir = self.cache
+                cp = os.path.join(cdir, "iwd_index.json") if cdir else None
+                if cp and os.path.exists(cp):
                     with open(cp) as f:
                         idx = json.load(f)
                 else:
@@ -509,9 +547,13 @@ class MapData:
                         for n in zipfile.ZipFile(os.path.join(self.iwd_dir, fn)).namelist():
                             if n.lower().endswith(".iwi"):
                                 idx[n.lower()] = fn          # later (higher) iwd wins
-                    os.makedirs(CACHE, exist_ok=True)
-                    with open(cp, "w") as f:
-                        json.dump(idx, f)
+                    if cp:
+                        try:
+                            os.makedirs(cdir, exist_ok=True)
+                            with open(cp, "w") as f:
+                                json.dump(idx, f)
+                        except OSError:
+                            pass                             # read-only cache dir: the in-memory index is enough
             self._iwd_index = idx
         return self._iwd_index
 
@@ -986,7 +1028,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["info", "export", "preview", "all"])
     ap.add_argument("ff")
-    ap.add_argument("--out", default=os.path.join(CACHE, "out"))
+    ap.add_argument("--out", default=os.path.join(CACHE or ".", "out"))
     ap.add_argument("--json")
     ap.add_argument("--iwd", default=IWD_DIR)
     ap.add_argument("--cache", default=CACHE)

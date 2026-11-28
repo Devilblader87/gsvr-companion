@@ -21,13 +21,15 @@ Cells without a normal map hold (128, 128, 0, 0) = flat, no specular.
 
   CDET  int32 hdr[8] = version 1, width, height, mips, cells with a normal map, cells with a specular map, 0, 0
         + the mip chain (RGBA32, level 0 first)
-  CGFX  int32 hdr[4] = version 1, float count (CGFX_FLOATS), flags (bit0 sun visibility in the lightmap alpha), 0
+  CGFX  int32 hdr[4] = version 1, float count (CGFX_FLOATS), flags (bit0 sun visibility in the lightmap alpha, bit1 static
+        model vertices flagged by a negative rect height, see vertex_rects), 0
         + float[CGFX_FLOATS] (layout: CGFX_FIELDS; directions / positions in Unity axes, distances in metres)
 
 Shader model (GoldSrcVR/CodWorld, mirrored by shade() below for the offline preview): the lightmap keeps its baked
 colour (secondary average + sun x N.L of the vertex normal); its alpha holds the sun visibility v (primary lightmap).
 The per-pixel normal n' replaces the baked sun term:  L' = L + v * sun * (max(0, n'.s) - max(0, n.s))  (n = the mesh
-normal; static model instances carry the floor's lightmap texel, their baked sun term is the floor's: max(0, up.s)),
+normal; static model instances carry the floor's lightmap texel, their baked sun term is the floor's: max(0, up.s); the
+converter marks their vertices by a negative rect height, vertex_rects, CGFX flags bit 1),
 the ambient part is shaded by  0.82 + 0.18 * n'.n  (cavities darker), specular: Blinn-Phong with the gloss power
 2^(1 + 9 gloss) x (power + 2) / 8, masked by v, x the map's r_specularcolorscale; plus an ambient reflection term
 (specular x Schlick fresnel x ambient). Fog and the film tweak (below) come after, in that order.
@@ -41,6 +43,7 @@ Film tweak (r_filmEnable 1 in the vision file): c = saturate((c - 0.5) * contras
 
 Stdlib only (pypy3 / CPython 3.9+).
 """
+import array
 import math
 import os
 import re
@@ -54,6 +57,8 @@ DGUTTER = 4
 CDET_MIPS = 3
 CDET_VERSION = 1
 CGFX_VERSION = 1
+CGFX_SUN_ALPHA = 1          # CGFX flags bit0: sun visibility in the lightmap alpha
+CGFX_MODEL_FLAG = 2         # CGFX flags bit1: static model vertices carry a negative rect height (vertex_rects)
 FLAT = (128, 128, 0, 0)
 LUMA = (0.299, 0.587, 0.114)
 
@@ -309,9 +314,32 @@ def gfx_params(sun_dir, sun_color, sun_gain, fog, vision, spec=1.0):
     return v
 
 
-def cgfx_section(vals, sun_in_alpha=True):
+def cgfx_section(vals, sun_in_alpha=True, model_flag=False):
     assert len(vals) == CGFX_FLOATS
-    return struct.pack("<4i", CGFX_VERSION, CGFX_FLOATS, 1 if sun_in_alpha else 0, 0) + struct.pack(f"<{CGFX_FLOATS}f", *vals)
+    flags = (CGFX_SUN_ALPHA if sun_in_alpha else 0) | (CGFX_MODEL_FLAG if model_flag else 0)
+    return struct.pack("<4i", CGFX_VERSION, CGFX_FLOATS, flags, 0) + struct.pack(f"<{CGFX_FLOATS}f", *vals)
+
+
+# Static model vertices (xmodel instances baked into the world mesh, SMIN prototypes) carry ONE lightmap texel (the floor below):
+# uv1 is the same on all three corners. GoldSrcVR/CodWorld used to detect them from screen-space derivatives of uv1 (sum < 1e-7),
+# but the GPU's perspective-correct fp32 interpolation of a constant is not exact: uv1 jitters by 1-2 ulp (6e-8 at 0.5..1) per
+# pixel, so 20-80 % of the pixels of a model whose floor texel lies at uv1 >= 0.5 flipped to the world branch (sun term of the
+# wrong normal, cut by max(0, ...)) -> the black / bright speckle and stripes on crates, scaffolds and foliage (Stefan
+# 2026-11-28, "Rauschen"). The converter therefore marks them explicitly: rect height < 0 (the shader uses abs(h)); the CGFX flag
+# bit tells the shader that the pack carries the mark (older packs keep the derivative test).
+def vertex_rects(rects, rimg, flag_models):
+    """Per-vertex atlas rects (x, y, w, h) as float32 array: rimg[k] = image id, ~id (< 0) for a static model vertex; with
+    flag_models the model vertices get -h (CodWorld: model = rect.w < 0), else the plain rect."""
+    out = array.array("f")
+    for k in rimg:
+        x, y, w, h = rects[~k if k < 0 else k]
+        out.extend((x, y, w, -h if (k < 0 and flag_models) else h))
+    return out
+
+
+def rect_model(h):
+    """CodWorld's test on the vertex rect height: a static model vertex (lit by its floor's lightmap texel)."""
+    return h < 0.0
 
 
 def read_cgfx(data):

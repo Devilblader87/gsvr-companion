@@ -117,6 +117,13 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
   language, zone/<lang>/localized_code_post_gfx_mp.ff + localized_common_mp.ff LocalizeEntry): "map/<map>" display
   name (PATCH_<MAP> before MPUI_<MAP>: the patch renames mp_kwai -> Banzai ...), "desc/<map>" MPUI_DESC_MAP_<MAP>
   (placeholders left out), "mode/<gt>" and "obj/<gt>" (the gametype name + its objective text, "&&1" = the score limit).
+  Team status + class menus (GSVR docs/codwaw_teams.md, PACK_REV 9): the icons of the player's files, resolved through their 2d
+  Materials (code_post_gfx_mp.ff + localized_common_mp.ff) and the StringTables of code_post_gfx_mp.ff: every rank icon of
+  mp/rankIconTable.csv (rank_pvt1 .. rank_comm1, rank_prestige1 .. 10; "mat/<material>" = its image, many share one),
+  the weapon + perk images of mp/statsTable.csv (column 6 material; "icon/<ref>" = image, "name/<ref>" = the localized column 3
+  name, ref = column 4), the team flags mpflag_<nation> ("mat/mpflag_*"), menu_lobby_ready / menu_lobby_not_ready; texts
+  "nation/<nation>" (MP_<NATION>_NAME, GAME_MARINES) and "ui/<KEY>" for the localized strings of UI_TEXT_KEYS (team menu,
+  lobby, spectator, class menu, auto-balance).
 """
 import argparse
 import glob
@@ -144,7 +151,7 @@ import waw_gfx  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 8                # 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 9                # 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -288,6 +295,21 @@ UI_MODES = (("tdm", ("MENU_TEAM_DEATHMATCH",), ("OBJECTIVES_TDM_SCORE", "MP_OBJ_
             ("ctf", ("MENU_CAPTURE_THE_FLAG",), ("OBJECTIVES_CTF_SCORE", "MP_CTF_OBJ_TEXT", "MENU_CTF_DESC")),
             ("sd", ("MENU_SEARCH_AND_DESTROY",), ("OBJECTIVES_SD_ATTACKER_SCORE", "MP_OBJ_ATTACKERS", "MENU_SD_DESC")))
 UI_LOC_ZONES = ("localized_code_post_gfx_mp.ff", "localized_common_mp.ff")
+# team status + class menus (PACK_REV 9): icon materials + string tables, sizes of the stored icons, localized UI strings
+UI_ICON_ZONES = ("code_post_gfx_mp.ff", "localized_common_mp.ff")
+UI_RANK_PX, UI_WEAPON_PX, UI_PERK_PX, UI_FLAG_PX = 64, 128, 64, 256
+UI_MAX_IMAGES = 256          # the world's CUIM reader (GsvrCodPack.ParseUi) takes at most 256 images
+UI_FLAGS = ("mpflag_russian", "mpflag_german", "mpflag_japanese", "mpflag_american", "mpflag_spectator")
+UI_EXTRA_IMAGES = (("menu_lobby_ready", 32), ("menu_lobby_not_ready", 32))
+UI_NATIONS = (("russian", ("MP_RUSSIAN_NAME", "MPUI_RUSSIAN_SHORT")), ("german", ("MP_GERMAN_NAME", "MPUI_GERMAN_SHORT")),
+              ("japanese", ("MP_JAPANESE_NAME", "MPUI_JAPANESE_SHORT")), ("marines", ("GAME_MARINES", "MP_UPTEAM")))
+UI_TEXT_KEYS = ("MPUI_CHOOSE_TEAM", "MPUI_AUTOASSIGN", "MPUI_SPECTATE", "MPUI_SPECTATOR", "MPUI_CHANGE_TEAM", "MPUI_CHOOSE_CLASS", "MPUI_TEAM",
+                "MENU_BACK", "MENU_FREE_LOOK", "MENU_HOST_NAME", "MENU_LOBBYPLAYERCOUNT", "MENU_AUTOBALANCE_TEAMS", "MPUI_PRIVATE_MATCH_LOBBY",
+                "EXE_READY", "CGAME_SPECTATORS", "CGAME_FOLLOWING", "PLATFORM_FOLLOWNEXTPLAYER", "PLATFORM_FOLLOWPREVIOUSPLAYER",
+                "PLATFORM_FOLLOWSTOP", "MP_CANTJOINTEAM", "MP_CHANGE_CLASS_NEXT_SPAWN", "MP_AUTOBALANCE_NOW", "MP_AUTOBALANCE_SECONDS",
+                "MP_AUTOBALANCE_NEXT_ROUND", "MP_TEAMBALANCE_NOTIFICATION_RUSSIAN", "MP_TEAMBALANCE_NOTIFICATION_GERMAN",
+                "MP_TEAMBALANCE_NOTIFICATION_JAPANESE", "MP_TEAMBALANCE_NOTIFICATION_MARINE", "MP_JOINED_RUSSIAN", "MP_JOINED_GERMAN",
+                "MP_JOINED_JAPANESE", "MP_JOINED_MARINE", "MPUI_ALREADY_SELECTED")
 UI_PLACEHOLDER = re.compile(r"(?i)(kartenbeschreibung|map description|description de la carte|descrizione mappa|descripci)")
 SCOPE_MAX_PX = 512          # scope overlay image (adsOverlayShader, 1024 px DXT5 without mips) is box-filtered down to this
 SCOPE_DRAW = 480.0          # adsOverlayWidth / Height of every scoped weapon file (virtual 640 x 480 px, centred)
@@ -723,8 +745,56 @@ def ui_fit(ui, over):
     return {"images": ims, "strings": list(ui["strings"])}
 
 
-def ui_strings(loc, maps=UI_MAPS):
-    """{LocalizeEntry name: text} of the install -> [(key, value)] for CUIM (missing names are simply left out)."""
+def ui_table(st):
+    """A StringTable asset ({columnCount, rowCount, values}) -> rows (lists of str); [] when it is not one."""
+    if not isinstance(st, dict):
+        return []
+    try:
+        nc, nr, v = int(st["columnCount"]), int(st["rowCount"]), st["values"]
+    except (KeyError, TypeError, ValueError):
+        return []
+    if nc <= 0 or nr <= 0 or not isinstance(v, list) or len(v) < nc * nr:
+        return []
+    return [[str(x) if x is not None else "" for x in v[r * nc:(r + 1) * nc]] for r in range(nr)]
+
+
+def ui_icon_plan(stats, rankicons, mat_image):
+    """Team / class menu icons: stats = mp/statsTable.csv rows, rankicons = mp/rankIconTable.csv rows, mat_image(material) -> its image
+    name (None = no such material / image). -> (images [(image, max_px)] deduplicated with the largest size asked for, strings
+    [(key, value)]): "mat/<material>" for the rank icons + team flags, "icon/<ref>" for the weapons / perks."""
+    want, strs = {}, []
+
+    def add(img, px):
+        want[img] = max(px, want.get(img, 0))
+    for row in rankicons:
+        if not row or not row[0].isdigit():                    # header (a0 ...) and the maxprestige row
+            continue
+        for mat in row[1:]:
+            img = mat_image(mat) if mat else None
+            if img:
+                if ("mat/" + mat, img) not in strs:
+                    strs.append(("mat/" + mat, img))
+                add(img, UI_RANK_PX)
+    for row in stats:
+        if len(row) < 7 or not row[0].isdigit() or not row[4] or not row[6]:
+            continue
+        img = mat_image(row[6])
+        if img:
+            strs.append(("icon/" + row[4], img))
+            add(img, UI_WEAPON_PX if row[2].startswith("weapon_") else UI_PERK_PX)
+    for mat in UI_FLAGS:
+        img = mat_image(mat)
+        if img:
+            strs.append(("mat/" + mat, img))
+            add(img, UI_FLAG_PX)
+    for nm, px in UI_EXTRA_IMAGES:
+        add(nm, px)
+    return sorted(want.items()), strs
+
+
+def ui_strings(loc, maps=UI_MAPS, stats=()):
+    """{LocalizeEntry name: text} of the install -> [(key, value)] for CUIM (missing names are simply left out). stats = the
+    mp/statsTable.csv rows (the weapon / perk names "name/<ref>" of column 3)."""
     out = []
     for m in maps:
         u = m[3:].upper() if m.startswith("mp_") else m.upper()
@@ -741,6 +811,20 @@ def ui_strings(loc, maps=UI_MAPS):
         t = next((loc[k] for k in objs if loc.get(k)), None)
         if t:
             out.append(("obj/" + gt, t))
+    for nation, keys in UI_NATIONS:
+        n = next((loc[k] for k in keys if loc.get(k)), None)
+        if n:
+            out.append(("nation/" + nation, n))
+    for k in UI_TEXT_KEYS:
+        if loc.get(k):
+            out.append(("ui/" + k, loc[k]))
+    seen = set()
+    for row in stats:
+        if len(row) < 5 or not row[0].isdigit() or not row[4] or not row[3] or row[4] in seen:
+            continue
+        if loc.get(row[3]):
+            seen.add(row[4])
+            out.append(("name/" + row[4], loc[row[3]]))
     return out
 
 
@@ -1354,7 +1438,30 @@ class Builder:
         """CUIM: map previews + menu images (main/*.iwd) and the localized names / descriptions (zone/<lang>) for the host panel.
         Anything missing is left out (the world falls back to its own look and English names)."""
         ui = {"images": [], "strings": []}
-        for nm, px in [("loadscreen_" + m, UI_PREVIEW_PX) for m in UI_MAPS] + list(UI_IMAGES):
+        # team / class menu icons (PACK_REV 9): the StringTables + 2d materials of the install's zones -> image names
+        tabs, mats = {}, {}
+        for zf in UI_ICON_ZONES:
+            pth = os.path.join(self.zone_dir, zf)
+            if not os.path.isfile(pth):
+                continue
+            try:
+                w = open_walker(pth)
+            except Exception as ex:      # noqa: BLE001 - icons are optional
+                log(f"menu icons {zf}: {ex}")
+                continue
+            for (tn, nm), o in w.by_name.items():
+                if tn == "StringTable":
+                    tabs[str(nm).lower()] = ui_table(o)
+                elif tn == "Material" and isinstance(o, dict):
+                    ims = X.material_info(o)["images"]
+                    if ims:
+                        mats.setdefault(str(nm).lstrip(","), next(iter(ims.values())))
+        stats = tabs.get("mp/statstable.csv", [])
+        icons, icon_strs = ui_icon_plan(stats, tabs.get("mp/rankicontable.csv", []),
+                                        lambda m: mats.get(m) if mats.get(m) in self.iwi else None)
+        for nm, px in [("loadscreen_" + m, UI_PREVIEW_PX) for m in UI_MAPS] + list(UI_IMAGES) + icons:
+            if any(im["name"] == nm for im in ui["images"]) or len(ui["images"]) >= UI_MAX_IMAGES:
+                continue
             if nm not in self.iwi:
                 log(f"menu image {nm} not found")
                 continue
@@ -1381,8 +1488,9 @@ class Builder:
             for (tn, nm), o in w.by_name.items():
                 if tn == "LocalizeEntry" and isinstance(o, dict) and isinstance(o.get("value"), str) and nm:
                     loc[str(nm)] = o["value"]
-        ui["strings"] = ui_strings(loc)
-        log(f"menu: {len(ui['images'])} images, {len(ui['strings'])} texts ({len(loc)} localized strings)")
+        have = {im["name"] for im in ui["images"]}
+        ui["strings"] = ui_strings(loc, stats=stats) + [(k, v) for k, v in icon_strs if v in have]
+        log(f"menu: {len(ui['images'])} images ({len(icons)} team / class icons), {len(ui['strings'])} texts ({len(loc)} localized strings)")
         return ui
 
     def run(self, out):

@@ -7,7 +7,8 @@ one RGBA32 lightmap, the entity text, and these sections:
 
   MODL  1 record (the world; no brush entities yet), PLAN/HNOD empty (no GoldSrc hull: every headnode = -1 empty)
   ENTS / EKVS  keyvalue table over the entity text (all map ents, worldspawn first, + info_player_deathmatch aliases)
-  CLIP  collision mesh: world clipMap brushes (solid | playerclip; not the brush entities' brushes) + collision triangles + static model collision LODs,
+  CLIP  collision mesh: world clipMap brushes (solid | playerclip; not the brush entities' brushes) + collision triangles + static model collision LODs
+        + the map props' collision LODs (v6, map_props: destructible vehicles, explodable barrels, unnamed script_models),
         welded, internal brush faces removed. Unity metres. The loader appends it to the map collider and chunks it.
   SKY6  6 RGBA faces rendered from the map's skybox xmodel (GoldSrc face order rt bk lf ft up dn)
   CSRF  (CoD extension, older loaders skip it) uint8 per CLIP triangle = WaW SURF_TYPE_* index (footsteps/impacts)
@@ -33,11 +34,18 @@ as entities; spawncollision() boxes in CLIP. Brush entities ("model" "*N": CTF f
 gsvr_mins / gsvr_maxs (clipMap cmodel bounds). Fit: static model LODs step down above --smodel-budget placed triangles;
 identical images share one atlas cell; the largest images are halved until the pack fits --max-pack.
 
-Render geometry: the world surfaces (lit range, no sky / tool / decal surfaces) + every static model instance
-baked into the world mesh (LOD chosen by --smodel-max-tris). S = 0: no render triangle collides; collision is CLIP.
+Render geometry: the world surfaces (lit range, no sky / tool / decal surfaces) + every static model instance + the map props
+(v6: persistent script_models that are not gametype objects) baked into the world mesh (LOD chosen by --smodel-max-tris). S = 0: no render triangle collides; collision is CLIP.
 Textures: layer-0 colour map (nameHash colorMap) of each material, <= --max-tex px, alpha kept for alpha-test (t) and
-blend (b) techsets (cut out at 0.5 by the shader), opaque otherwise. Lightmap: baked from the map's own lightmap
-set (secondary A/B average + primary sun mask x sun colour x N.L, rasterised in lightmap space), --lm-size px.
+blend (b) techsets (cut out at 0.5 by the shader), opaque for replace (r) techsets, decided by the image's alpha for
+techsets without a layer-0 token (mc_treecanopy palm / pine leaves, wc_unlit cards: cut-outs, v5), and cut out whenever
+the material's lit-technique state bits alpha-test (v6; cut-out colour fill, alpha-weighted mips that keep the alpha
+coverage). Two-sided materials (state bits cullFace none) carry each triangle twice (v6). Layered materials
+(b1 / b2 blend layers): each triangle takes the dominant layer's colour map (vertex colour G = layer 1 weight, B = layer
+2, x the layer image's mean alpha for b layers; v5). Water techsets (wc_water*: their colour map is the engine
+placeholder case64blue) get a synthetic murky water colour. Lightmap: baked from the map's own lightmap sets (secondary
+A/B average + primary sun mask x sun colour x N.L, rasterised in lightmap space), --lm-size px per set, the sets stacked
+vertically (S x S*N; maps with 2 sets: courtyard, drum, makin, makin_day, outskirts, seelow, suburban, subway; v5).
 
 Stdlib only; run with pypy3 (about 1 min) or CPython. BYOG: the output goes to scratch, never into the repo.
 
@@ -60,12 +68,29 @@ import waw_gfx  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_map as wm  # noqa: E402
 
-VERSION = 4      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 8      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
 #                  4: CLIP = world brushes only: the brush entities' (triggers, script_brushmodels) local-space brushes around the
 #                     map origin were invisible walls (mp_dome 9 / 33 TDM spawns reachable -> 33 / 33; tools/waw_reach.py)
+#                  5: map look (live 5 "maps look broken"): every lightmap set (surfaces of set 1 were dropped: 14-38 % of
+#                     the world triangles of 8 maps, mp_makin_day had no ground), lightmap S x S*sets; water surfaces
+#                     (also the lightmap-less ones) with a water colour instead of case64blue; mc_treecanopy / unlit cards
+#                     cut out by their alpha (were opaque quads = black blobs); layered materials per triangle from the
+#                     dominant blend layer (mp_roundhouse's ash terrain had global_black_c as layer 0)
+#                  6: live 5 owner test (fixes6): the material's own render state (waw_map.material_state: the lit technique's
+#                     GfxStateBits): cullFace none = two-sided (each triangle twice, the reversed copy on its own vertices:
+#                     foliage cards, tree canopies, fences, water), state-bit alpha test = cut-out; an image shared by an
+#                     opaque and a cut-out material keeps its alpha; cut-out texels take the kept texels' mean colour (no
+#                     black fringes: pine_large_gobo), alpha-weighted mips + per-cell alpha coverage kept in every mip
+#                  7: static model vertices marked (noise): rect height < 0 on every baked / two-sided / SMIN prototype
+#                     vertex + CGFX flags bit1 (waw_gfx.vertex_rects); the shader uses abs(h), no uv1 derivative test
+#                  8: map props (branch codwaw-walls2, called v6 there; owner "invisible walls" on mp_hangar after v4 / v5): the
+#                     map's own persistent script_models
+#                     (destructible cars / trucks, explodable barrels, unnamed set dressing) are drawn like static models
+#                     and collide with their collision LOD. They were left out, but the map's clip brushes around them
+#                     collide: mp_hangar's 6 trucks + 4 scout cars were invisible walls (tools/waw_reach.py --invisible)
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -78,8 +103,17 @@ MAX_PACK = 100 * 1024 * 1024
 SMODEL_BUDGET = 700000           # placed static model triangles per map (the LOD choice steps down above it)
 VERSION_NOTE = "2: SMIN instancing, LOD budget, atlas fit + sharing, map script (teams, spawns, collision, fog), brush model bounds"
 COLORMAP = 0xA0AB1041          # MaterialTextureDef.nameHash of "colorMap" (layer 0); colorMap1/2 = 0xB60D185x
+LAYER_COLORMAPS = (COLORMAP, 0xB60D1850, 0xB60D1853)    # colour map of blend layer 0 / 1 / 2
+LAYER_WEIGHT_CH = (None, 1, 0)  # vertex colour byte (stored B, G, R, A) holding the blend weight of layer 1 / 2: at the seams
+#                                 with plain surfaces of the layer-1 image G is 255 (tests: Materials.test_layer_pick)
+NO_LIGHTMAP = 31                # GfxSurface.lightmapIndex of surfaces without a lightmap
+WATER_IMG = "$gsvr_water"       # synthetic colour map of the water techsets (theirs is the placeholder case64blue)
+WATER_RGB = (44, 63, 62)        # murky green-blue (the game draws water from normal maps + reflection; this is its average look)
+AUTO_ALPHA = 0.05               # techsets without a layer-0 token: cut-out when this share of the colour map has alpha < 128
 SKIP_TECHSETS = ("wc_sky", "wc_shadowcaster", "wc_default", "wc_unlit_distfalloff", "shadowcaster", "default")
-SKIP_MATERIAL_PARTS = ("hdrportal", "$default", "shadowcaster", "caulk", "clip", "portal_nodraw", "nodraw")
+SKIP_MATERIAL_PARTS = ("hdrportal", "$default", "shadowcaster", "caulk", "clip", "portal_nodraw", "nodraw", "_gobo")
+#                       _gobo (v6): the trees' sun-shadow cards (mtl_pine_large_gobo: an all-black silhouette image) - drawn, they
+#                       were the black jagged blotches in the pines (live 5)
 SURF_TYPES = ("default", "bark", "brick", "carpet", "cloth", "concrete", "dirt", "flesh", "foliage", "glass", "grass",
               "gravel", "ice", "metal", "mud", "paper", "plaster", "rock", "sand", "snow", "water", "wood", "asphalt",
               "ceramic", "plastic", "rubber", "cushion", "fruit", "paintedmetal", "player", "tallgrass")
@@ -108,23 +142,83 @@ def _norm(a):
 
 # ───────────────────────── materials / textures ─────────────────────────
 
+def is_water(mi):
+    ts = (mi.get("techset") or "").lstrip(",").lower()
+    return "water" in ts.split("_") or ts.startswith("wc_water") or ts.startswith("mc_water")
+
+
 def material_color(mi):
-    """(image name, alpha mode 'opaque' | 'test' | 'blend') of the layer-0 colour map, or (None, None)."""
+    """(image name, alpha mode 'opaque' | 'test' | 'blend' | 'auto') of the layer-0 colour map, or (None, None).
+    'auto' (no layer-0 token in the techset, e.g. mc_treecanopy, wc_unlit): load_textures decides by the image's alpha.
+    Water techsets -> (WATER_IMG, 'opaque')."""
     if mi is None:
         return None, None
     cols = [t for t in mi["textures"] if t["semantic"] == 2 and t["image"]]
     if not cols:
         return None, None
+    if is_water(mi):
+        return WATER_IMG, "opaque"
     c0 = next((t for t in cols if t["nameHash"] == COLORMAP), cols[0])
     ts = (mi["techset"] or "").lstrip(",")
-    mode = "opaque"
+    mode = "auto"
     for part in ts.split("_"):
         if len(part) >= 2 and part[0] in "rtb" and part[1] == "0":
             mode = {"r": "opaque", "t": "test", "b": "blend"}[part[0]]
             break
-    if "foliage" in ts or "_t0" in ts:
+    if "foliage" in ts or "_t0" in ts or "canopy" in ts:
         mode = "test"
+    if mode in ("opaque", "auto") and mi.get("alpha_test"):
+        mode = "test"                    # v6: the lit technique's state bits alpha-test it (GT_0 / LT_128 / GE_128)
     return c0["image"], mode
+
+
+def two_sided(mi):
+    """True when the game draws the material without back-face culling (lit technique cullFace = none: foliage cards, tree
+    canopies, fences, water); the pack then carries each of its triangles twice, the second one reversed (v6)."""
+    return mi is not None and mi.get("cull") == wm.CULL_NONE
+
+
+MODE_RANK = {"opaque": 0, "auto": 1, "test": 2, "blend": 2}
+
+
+def add_mode(names, img, mode):
+    """names[img] = the strongest alpha mode of all materials sharing the image (a cut-out user keeps its alpha; v6: the
+    first user used to win, so a leaf image first seen on an opaque surface lost its alpha everywhere)."""
+    old = names.get(img)
+    if old is None or MODE_RANK.get(mode, 0) > MODE_RANK.get(old, 0):
+        names[img] = mode
+
+
+def material_layers(mi):
+    """[(layer, image, mode)] of a layered material's blend layers 1 / 2 (techset tokens b1 / r1 / t1 + the colorMap1 / 2
+    image); [] for a one-layer material. mode 'blend' = the layer is blended by its alpha in the game."""
+    if mi is None or is_water(mi):
+        return []
+    ts = (mi["techset"] or "").lstrip(",")
+    cols = {t["nameHash"]: t["image"] for t in mi["textures"] if t["semantic"] == 2 and t["image"]}
+    out = []
+    for part in ts.split("_"):
+        if len(part) >= 2 and part[0] in "rtb" and part[1] in "12":
+            k = int(part[1])
+            img = cols.get(LAYER_COLORMAPS[k])
+            if img and all(k != x[0] for x in out):
+                out.append((k, img, {"r": "opaque", "t": "test", "b": "blend"}[part[0]]))
+    return out
+
+
+def pick_layer(base, layers, cols, alpha):
+    """Colour image of one triangle of a layered material: the highest layer whose weight (mean vertex colour channel of
+    the layer / 255, x the image's mean alpha for blended layers) is over one half, else the base image.
+    cols = the triangle's vertex colours (4 bytes each), alpha {image: mean alpha 0..1}."""
+    img = base
+    for k, li, mode in sorted(layers):
+        ch = LAYER_WEIGHT_CH[k]
+        w = sum(c[ch] for c in cols) / (255.0 * len(cols))
+        if mode == "blend":
+            w *= alpha.get(li) if alpha.get(li) is not None else 1.0
+        if w > 0.5:
+            img = li
+    return img
 
 
 def drawable(mi):
@@ -205,6 +299,9 @@ def load_textures(md, names, cap, log):
     out = {}
     missing = []
     for name, mode in sorted(names.items()):
+        if name == WATER_IMG:
+            out[name] = (8, 8, water_pixels())
+            continue
         try:
             b = md.read_image(name)
             if b is None:
@@ -218,14 +315,57 @@ def load_textures(md, names, cap, log):
         if (nw, nh) != (w, h):
             px = resize_nearest(w, h, px, nw, nh)
             w, h = nw, nh
+        if mode == "auto":
+            mode = names[name] = "test" if sum(1 for a in px[3::4] if a < 128) > AUTO_ALPHA * w * h else "opaque"
         if mode == "opaque":
             px[3::4] = b"\xff" * (w * h)
         else:
             px[3::4] = bytes(255 if a >= 128 else 0 for a in px[3::4])
+            fill_clear(px)
         out[name] = (w, h, px)
     if missing:
         log(f"  textures missing/undecodable: {len(missing)}: " + ", ".join(n for n, _ in missing[:8]))
     return out, missing
+
+
+def fill_clear(px):
+    """Cut-out images: the colour of the cut-away texels (often black: pine_large_gobo, ivy) becomes the mean colour of the
+    kept ones, so bilinear filtering and the mips do not draw dark fringes / blotches around leaves (v6)."""
+    n = 0
+    sr = sg = sb = 0
+    for k in range(0, len(px), 4):
+        if px[k + 3]:
+            sr += px[k]
+            sg += px[k + 1]
+            sb += px[k + 2]
+            n += 1
+    if n == 0 or n * 4 == len(px):
+        return
+    fill = bytes((sr // n, sg // n, sb // n))
+    for k in range(0, len(px), 4):
+        if not px[k + 3]:
+            px[k:k + 3] = fill
+
+
+def water_pixels():
+    """8 x 8 RGBA of WATER_RGB with a faint fixed ripple (the CDET normal map of the water material adds the waves)."""
+    px = bytearray()
+    for y in range(8):
+        for x in range(8):
+            d = ((x * 5 + y * 3) % 7) - 3
+            px.extend((WATER_RGB[0] + d, WATER_RGB[1] + d, WATER_RGB[2] + d, 255))
+    return px
+
+
+def image_alpha(md, name, cache):
+    """Mean alpha (0..1) of an image at <= 32 px, None when it cannot be read (not in the player's iwds)."""
+    if name not in cache:
+        try:
+            w, h, px = iwi_level(md.read_image(name), 32)
+            cache[name] = sum(px[3::4]) / (255.0 * w * h)
+        except Exception:                   # noqa: BLE001
+            cache[name] = None
+    return cache[name]
 
 
 def pack_atlas(texs):
@@ -262,7 +402,10 @@ def pack_atlas(texs):
     return best[2], best[3], best[4]
 
 
-def build_atlas(texs, AW, AH, pos):
+def build_atlas(texs, AW, AH, pos, cut=()):
+    """Atlas level 0 + MIPS - 1 box-filtered mips. Colour is averaged weighted by alpha (cut-away texels do not darken the
+    kept ones); the cells in `cut` (alpha-tested images) keep their level-0 alpha coverage at 0.5 in every mip (alpha scaled
+    per cell, the 'mip alpha scaling' of alpha-to-coverage foliage: distant trees stay as dense as near ones; v6)."""
     lvl0 = bytearray(AW * AH * 4)
     for name, (x0, y0, w, h) in pos.items():
         _, _, px = texs[name]
@@ -287,19 +430,61 @@ def build_atlas(texs, AW, AH, pos):
             for x in range(nw):
                 a = r0 + 8 * x
                 b = r1 + 8 * x
-                for c in range(4):
-                    dst[o + c] = (src[a + c] + src[a + 4 + c] + src[b + c] + src[b + 4 + c] + 2) >> 2
+                a0, a1, a2, a3 = src[a + 3], src[a + 7], src[b + 3], src[b + 7]
+                sa = a0 + a1 + a2 + a3
+                if 0 < sa < 1020:
+                    for c in range(3):
+                        dst[o + c] = (src[a + c] * a0 + src[a + 4 + c] * a1 + src[b + c] * a2 + src[b + 4 + c] * a3 + sa // 2) // sa
+                else:
+                    for c in range(3):
+                        dst[o + c] = (src[a + c] + src[a + 4 + c] + src[b + c] + src[b + 4 + c] + 2) >> 2
+                dst[o + 3] = (sa + 2) >> 2
                 o += 4
         levels.append(dst)
         w, h = nw, nh
+    for name in cut:
+        if name in pos:
+            keep_coverage(levels, AW, pos[name], texs[name])
     return levels
+
+
+def keep_coverage(levels, AW, rect, tex):
+    """Scales the alpha of one cell in mips 1.. so that the share of texels >= 128 equals the level-0 image's share."""
+    x0, y0, w, h = rect
+    px = tex[2]
+    n0 = w * h
+    cov = sum(1 for a in px[3::4] if a >= 128) / float(n0)
+    if cov <= 0.0 or cov >= 1.0:
+        return
+    for m in range(1, len(levels)):
+        lw = AW >> m
+        lv = levels[m]
+        cx0, cy0, cx1, cy1 = x0 >> m, y0 >> m, max((x0 >> m) + 1, (x0 + w) >> m), max((y0 >> m) + 1, (y0 + h) >> m)
+        al = sorted((lv[4 * (y * lw + x) + 3] for y in range(cy0, cy1) for x in range(cx0, cx1)), reverse=True)
+        k = max(1, min(len(al), int(round(cov * len(al)))))
+        t = al[k - 1]
+        if t <= 0:
+            continue
+        sc = 127.5 / t if t < 128 else 1.0          # only lift (box filtering thins the coverage; it never grows it)
+        if sc <= 1.0:
+            continue
+        g = GUTTER >> m
+        for y in range(max(0, cy0 - g), min(len(lv) // (4 * lw), cy1 + g)):
+            r = 4 * y * lw
+            for x in range(max(0, cx0 - g), min(lw, cx1 + g)):
+                q = r + 4 * x + 3
+                lv[q] = min(255, int(lv[q] * sc + 0.5))
 
 
 # ───────────────────────── lightmap ─────────────────────────
 
-def lightmap_planes(md):
-    """(primary L8 bytes, pw, ph, secondary BGRA bytes, sw, sh) of lightmap set 0."""
-    x = wm.items(md.g["lightmaps"])[0]
+def lightmap_sets(md):
+    return len(wm.items(md.g["lightmaps"]))
+
+
+def lightmap_planes(md, lmset=0):
+    """(primary L8 bytes, pw, ph, secondary BGRA bytes, sw, sh) of lightmap set `lmset`."""
+    x = wm.items(md.g["lightmaps"])[lmset]
     out = []
     for k in ("primary", "secondary"):
         im = wm.deref(x[k])
@@ -347,11 +532,11 @@ def raster_lightmap_normals(tris, S):
     return nrm, cov
 
 
-def bake_lightmap(md, surfaces, S, sec_gain=1.6, sun_gain=0.7):
+def bake_lightmap(md, surfaces, S, sec_gain=1.6, sun_gain=0.7, lmset=0):
     """S x S RGBA lightmap (128 = 1.0 after the shader's x2): secondary (A + B) / 2 x sec_gain + primary sun mask x
     sun colour x max(0, N.L) x sun_gain, N rasterised in lightmap space from the vertex normals. Alpha = the primary
     sun mask (sun visibility 0..255; GoldSrcVR/CodWorld re-lights the sun term with the normal map, waw_gfx)."""
-    (pri, pw, ph, _), (sec, sw, sh, _) = lightmap_planes(md)
+    (pri, pw, ph, _), (sec, sw, sh, _) = lightmap_planes(md, lmset)
     half = sh // 2
     sun = md.g["sunLight"]
     scol = sun["color"]
@@ -359,6 +544,8 @@ def bake_lightmap(md, surfaces, S, sec_gain=1.6, sun_gain=0.7):
     tris = []
     V = md.verts
     for s in surfaces:
+        if s["lightmap"] != lmset:
+            continue
         for a, b, c in md.surface_tris(s):
             tris.append((V[a][2], V[b][2], V[c][2], V[a][4], V[b][4], V[c][4]))
     nrm, cov = raster_lightmap_normals(tris, S)
@@ -432,11 +619,14 @@ class FloorFinder:
     """Highest up-facing world render triangle below a point -> its interpolated lightmap coordinate."""
     CELL = 128.0
 
-    def __init__(self, md, surfaces):
+    def __init__(self, md, surfaces, nsets=1):
         self.md = md
         self.grid = {}
+        self.nsets = nsets
         V = md.verts
         for s in surfaces:
+            if not 0 <= s["lightmap"] < nsets:
+                continue                         # water / unlit surfaces: no lightmap of their own
             for t in md.surface_tris(s):
                 A, B, C = V[t[0]][0], V[t[1]][0], V[t[2]][0]
                 n = _cross(_sub(B, A), _sub(C, A))
@@ -447,12 +637,12 @@ class FloorFinder:
                 y0, y1 = min(A[1], B[1], C[1]), max(A[1], B[1], C[1])
                 for gx in range(int(math.floor(x0 / self.CELL)), int(math.floor(x1 / self.CELL)) + 1):
                     for gy in range(int(math.floor(y0 / self.CELL)), int(math.floor(y1 / self.CELL)) + 1):
-                        self.grid.setdefault((gx, gy), []).append(t)
+                        self.grid.setdefault((gx, gy), []).append((t, s["lightmap"]))
 
     def lmap_below(self, p, up=24.0):
         V = self.md.verts
         best = None
-        for t in self.grid.get((int(math.floor(p[0] / self.CELL)), int(math.floor(p[1] / self.CELL))), ()):
+        for t, k in self.grid.get((int(math.floor(p[0] / self.CELL)), int(math.floor(p[1] / self.CELL))), ()):
             A, B, C = V[t[0]][0], V[t[1]][0], V[t[2]][0]
             den = (B[1] - C[1]) * (A[0] - C[0]) + (C[0] - B[0]) * (A[1] - C[1])
             if abs(den) < 1e-9:
@@ -466,8 +656,13 @@ class FloorFinder:
             if z > p[2] + up or (best is not None and z <= best[0]):
                 continue
             la, lb, lc = V[t[0]][2], V[t[1]][2], V[t[2]][2]
-            best = (z, (w0 * la[0] + w1 * lb[0] + w2 * lc[0], w0 * la[1] + w1 * lb[1] + w2 * lc[1]))
+            best = (z, lm_stack((w0 * la[0] + w1 * lb[0] + w2 * lc[0], w0 * la[1] + w1 * lb[1] + w2 * lc[1]), k, self.nsets))
         return best[1] if best else None
+
+
+def lm_stack(uv, k, nsets):
+    """Lightmap coordinate of set k in the stacked S x S*nsets lightmap (set k = rows k*S .. (k+1)*S - 1)."""
+    return uv if nsets <= 1 else (uv[0], (uv[1] + k) / nsets)
 
 
 def place(o, ax, sc, p):
@@ -1063,6 +1258,64 @@ def script_collision(md, script):
     return out, boxes
 
 
+# script_models that are not gametype objects: the gametype scripts delete / move those (HQ radios + war_hq_obj prefabs "pfN_auto1",
+# S&D / sab bombs, CTF flags, sab / bombzone supply crates), exploder models swap in when their exploder fires
+PROP_SKIP_TARGETNAMES = ("exploder", "hq_hardpoint", "sd_bomb", "sab_bomb")
+PROP_MODES = ("tdm", "dm")              # a script_gameobjectname list must name one of these (mp_nachtfeuer's wreck: "tdm twar ctf hq dom dm")
+
+
+def map_props(md):
+    """The map's persistent script_models -> static-model-like dicts {model, xm, origin, axis, scale, prop: targetname} for the
+    render (choose_lods / instancing) and prop_collision(). Kept: destructible vehicles (targetname "destructible" + destructibledef:
+    _destructible.gsc swaps damaged parts, the car stays), explodable barrels, unnamed props; only xmodels the map zone has (the
+    destructible windows of mp_suburban are not in it). Skipped: gametype objects (script_gameobjectname without tdm / dm,
+    targetnames of PROP_SKIP_TARGETNAMES, ctf_flag_*, prefab names pfN_auto*)."""
+    byname = xmodels_by_name(md)
+    out = []
+    for e in md.ents:
+        if e.get("classname") != "script_model" or "origin" not in e:
+            continue
+        tn = e.get("targetname") or ""
+        if tn in PROP_SKIP_TARGETNAMES or tn.startswith("ctf_flag") or re.match(r"pf\d+_auto\d+$", tn):
+            continue
+        go = (e.get("script_gameobjectname") or "").split()
+        if go and not any(m in go for m in PROP_MODES):
+            continue
+        xm = byname.get(e.get("model"))
+        if not isinstance(xm, dict) or xm.get("numLods", 0) <= 0:
+            continue
+        try:
+            o = tuple(float(v) for v in e["origin"].split())
+            ang = tuple(float(v) for v in e.get("angles", "0 0 0").split())
+            sc = float(e.get("modelscale", "1") or 1)
+        except ValueError:
+            continue
+        if len(o) != 3 or len(ang) != 3 or sc <= 0:
+            continue
+        out.append({"model": e["model"], "xm": xm, "origin": o, "axis": angles_axis(*ang), "scale": sc, "prop": tn or "-"})
+    return out
+
+
+def prop_collision(props):
+    """[(xmodel, origin, scaled axis)] for collision(extra=...): the props whose xmodel collides with players (solid | playerclip
+    contents and a collision LOD, like the static models)."""
+    out = []
+    for p in props:
+        xm = p["xm"]
+        if xm.get("contents", 0) & wm.PLAYER_SOLID and xm.get("collLod", -1) >= 0:
+            sc = p["scale"]
+            out.append((xm, p["origin"], [[v * sc for v in row] for row in p["axis"]]))
+    return out
+
+
+def collision_inputs(md, script):
+    """(extra models, boxes, prop count) for collision(): the map script's spawncollision + the map props (one place for build() and
+    tools/waw_reach.py)."""
+    sc_models, sc_boxes = script_collision(md, script)
+    props = prop_collision(map_props(md))
+    return sc_models + props, sc_boxes, len(props)
+
+
 def cmodel_bounds(md):
     try:
         return [(tuple(c["mins"]), tuple(c["maxs"])) for c in wm.items(md.c["cmodels"])]
@@ -1180,9 +1433,18 @@ def fit_textures(texs, modes, budget, log):
 
 # ───────────────────────── build ─────────────────────────
 
+def no_lightmap_drawn(mi):
+    """Surfaces without a lightmap that are drawn anyway (fallback light): water and plain unlit cards (tree lines)."""
+    if mi is None:
+        return False
+    ts = (mi["techset"] or "").lstrip(",").lower()
+    return is_water(mi) or (ts.startswith("wc_unlit") and "add" not in ts and "falloff" not in ts)
+
+
 def world_surfaces(md):
     out = []
     lo, hi = md.lit
+    nsets = lightmap_sets(md)
     skipped = {"sky": 0, "no_lightmap": 0, "not_drawable": 0, "decal": 0, "brushmodel": 0}
     for s in md.surfaces:
         i = s["index"]
@@ -1198,7 +1460,7 @@ def world_surfaces(md):
         if not lo <= i < hi:
             skipped["not_drawable"] += 1
             continue
-        if s["lightmap"] != 0:
+        if not 0 <= s["lightmap"] < nsets and not no_lightmap_drawn(md.materials.get(s["mat"])):
             skipped["no_lightmap"] += 1
             continue
         if not drawable(md.materials.get(s["mat"])):
@@ -1224,11 +1486,16 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     stats["world_surfaces_skipped"] = skipped
 
     # static models: LOD per xmodel within the triangle budget, prototypes per (model, LOD)
-    lods, sm_budget_tris, lod_steps = choose_lods(md, md.smodels, smodel_max_tris, smodel_budget, log)
+    props = map_props(md)
+    smodels = md.smodels + props
+    stats["props"] = {}
+    for p in props:
+        stats["props"][p["model"]] = stats["props"].get(p["model"], 0) + 1
+    lods, sm_budget_tris, lod_steps = choose_lods(md, smodels, smodel_max_tris, smodel_budget, log)
     protos, proto_of = [], {}
     inst = []
     smodel_skipped = 0
-    for sm in md.smodels:
+    for sm in smodels:
         xm = sm["xm"]
         if not isinstance(xm, dict):
             smodel_skipped += 1
@@ -1241,19 +1508,35 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
             protos.append({"key": key, "geo": geo})
         inst.append((sm, proto_of[key]))
 
-    # textures (atlas positions are filled in after the fit: vertices keep an image id until then)
+    # layered materials: the colour image per triangle (dominant blend layer)
+    nsets = lightmap_sets(md)
+    alpha_cache = {}
+    tri_img = {}                                 # surface index -> [image per triangle] (layered materials only)
+    layer_stats = {"layered_tris": 0, "tris_on_layer": 0}
     names = {}
     mat_of = {}                                  # colour image -> first material using it (its normal / specular maps)
     for s in surfs:
-        img, mode = material_color(md.materials[s["mat"]])
-        names.setdefault(img, mode)
-        mat_of.setdefault(img, md.materials[s["mat"]])
+        mi = md.materials[s["mat"]]
+        img, mode = material_color(mi)
+        layers = [x for x in material_layers(mi) if image_alpha(md, x[1], alpha_cache) is not None]   # readable layers only
+        if layers:
+            per = [pick_layer(img, layers, [md.verts[v][3] for v in t], alpha_cache) for t in md.surface_tris(s)]
+            tri_img[s["index"]] = per
+            layer_stats["layered_tris"] += len(per)
+            layer_stats["tris_on_layer"] += sum(1 for x in per if x != img)
+            for li in set(per) - {img}:
+                add_mode(names, li, "opaque")   # a dominant upper layer is drawn as the ground itself
+        add_mode(names, img, mode)
+        mat_of.setdefault(img, mi)
     for p in protos:
         for mi, _, _ in p["geo"]:
             img, mode = material_color(mi)
-            names.setdefault(img, mode)
+            add_mode(names, img, mode)
             mat_of.setdefault(img, mi)
     texs, missing = load_textures(md, names, max_tex, log)
+    stats["layers"] = layer_stats
+    stats["water_surfaces"] = sum(1 for s in surfs if is_water(md.materials[s["mat"]]))
+    stats["lightmap_sets"] = nsets
     img_ids = {n: k for k, n in enumerate(sorted(texs))}
     img_list = sorted(texs)
 
@@ -1262,48 +1545,65 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     flips = 0
     vmap = {}
 
-    def wvert(vi, img):
-        k = (vi, img)
+    # lightmap: S x S per set, sets stacked (S x S*nsets); the fallback block (models without a floor, water and unlit
+    # surfaces) in the bottom-right corner of the last set
+    S = lm_size
+    LH = S * nsets
+    fb = 4
+    fallback_uv = ((S - fb / 2) / S, (LH - fb / 2) / LH)
+
+    def wvert(vi, img, lk, back=False):
+        k = (vi, img, lk, back)          # the back side of a two-sided surface gets its own vertices (own normals on load)
         j = vmap.get(k)
         if j is None:
             j = vmap[k] = len(pos) // 3
             p, uv, lmuv, _col, _n = md.verts[vi]
             pos.extend(to_unity(p))
             uv0.extend(uv)
-            uv1.extend(lmuv)
+            uv1.extend(lm_stack(lmuv, lk, nsets) if 0 <= lk < nsets else fallback_uv)
             rimg.append(img_ids[img])
         return j
 
+    two_sided_tris = 0
     for s in surfs:
-        img, _ = material_color(md.materials[s["mat"]])
-        for a, b, c in md.surface_tris(s):
+        mi = md.materials[s["mat"]]
+        img, _ = material_color(mi)
+        both = two_sided(mi)
+        per = tri_img.get(s["index"])
+        lk = s["lightmap"]
+        for ti, (a, b, c) in enumerate(md.surface_tris(s)):
+            ti_img = per[ti] if per else img
             A, B, C = md.verts[a][0], md.verts[b][0], md.verts[c][0]
             g = _cross(_sub(to_unity(B), to_unity(A)), _sub(to_unity(C), to_unity(A)))
             nn = to_unity(md.verts[a][4])
             if _dot(g, nn) < 0:          # Unity front face: (b - a) x (c - a) along the normal
                 b, c = c, b
                 flips += 1
-            idx.extend((wvert(a, img), wvert(b, img), wvert(c, img)))
+            idx.extend((wvert(a, ti_img, lk), wvert(b, ti_img, lk), wvert(c, ti_img, lk)))
+            if both:
+                idx.extend((wvert(a, ti_img, lk, True), wvert(c, ti_img, lk, True), wvert(b, ti_img, lk, True)))
+                two_sided_tris += 1
     world_tris = len(idx) // 3
     stats["world_tris"] = world_tris
     stats["world_tris_flipped_to_unity_winding"] = flips
+    stats["world_tris_two_sided"] = two_sided_tris
     log(f"world mesh {len(pos) // 3} verts {world_tris} tris ({time.time() - t0:.1f} s)")
 
-    # lightmap
-    lm, cov = bake_lightmap(md, surfs, lm_size, sec_gain, sun_gain)
-    S = lm_size
-    fb = 4
-    used = any(cov[y * S + x] for y in range(S - fb, S) for x in range(S - fb, S))
-    fallback_uv = ((S - fb / 2) / S, (S - fb / 2) / S)
-    if not used:
-        for y in range(S - fb, S):
-            for x in range(S - fb, S):
-                lm[4 * (y * S + x):4 * (y * S + x) + 4] = bytes((110, 110, 115, 255))
-    stats["lightmap"] = [S, S]
+    lm = bytearray()
+    for k in range(nsets):
+        part, cov = bake_lightmap(md, surfs, S, sec_gain, sun_gain, k)
+        lm += part
+    used = any(cov[y * S + x] for y in range(S - fb, S) for x in range(S - fb, S))       # cov of the last set
+    if used:
+        log("  WARNING lightmap fallback corner is used by the map's own lightmap")
+    for y in range(LH - fb, LH):
+        for x in range(S - fb, S):
+            lm[4 * (y * S + x):4 * (y * S + x) + 4] = bytes((110, 110, 115, 255))
+    stats["lightmap"] = [S, LH, nsets]
     log(f"lightmap baked ({time.time() - t0:.1f} s)")
 
     # static models
-    ff_ = FloorFinder(md, surfs)
+    ff_ = FloorFinder(md, surfs, nsets)
     no_floor = 0
     lod_hist = {}
     records = []                                   # (proto, 3x4 matrix, lm u, v) per instanced placement
@@ -1316,21 +1616,25 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         start_i = len(idx)
         for mi, vs, ts in geo:
             img, _ = material_color(mi)
-            base = len(pos) // 3
             Pv = [P(p) for p, _, _ in vs]
             Nv = [N(n) for _, _, n in vs]
             ii = img_ids[img]
-            for k, (p, uv, n) in enumerate(vs):
-                pos.extend(Pv[k])
-                uv0.extend(uv)
-                uv1.extend(lmuv)
-                rimg.append(ii)
+            tris = []
             for a, b, c in ts:
                 g = _cross(_sub(Pv[b], Pv[a]), _sub(Pv[c], Pv[a]))
                 nn = (Nv[a][0] + Nv[b][0] + Nv[c][0], Nv[a][1] + Nv[b][1] + Nv[c][1], Nv[a][2] + Nv[b][2] + Nv[c][2])
                 if _dot(g, nn) < 0:
                     b, c = c, b
-                idx.extend((a + base, b + base, c + base))
+                tris.append((a, b, c))
+            for side in ((0, 1) if two_sided(mi) else (0,)):     # side 1: the reversed copy on its own vertices
+                base = len(pos) // 3
+                for k, (p, uv, n) in enumerate(vs):
+                    pos.extend(Pv[k])
+                    uv0.extend(uv)
+                    uv1.extend(lmuv)
+                    rimg.append(~ii)             # static model vertex, both sides + SMIN prototypes (waw_gfx.vertex_rects: rect h < 0 with gfx)
+                for a, b, c in tris:
+                    idx.extend((a + base, b + base, c + base) if side == 0 else (a + base, c + base, b + base))
         return (len(idx) - start_i) // 3
 
     # baked placements first (inside the world range): mirrored / degenerate transforms, or instancing off
@@ -1384,9 +1688,10 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     log(f"static models {len(inst)} placements: {len(placed)} instanced from {len(ptab)} prototypes "
         f"({smin_i // 3} tris expanded, {sum(p[3] for p in ptab) // 3} stored), {baked} baked ({time.time() - t0:.1f} s)")
 
-    # collision (+ the map script's spawncollision models)
-    sc_models, sc_boxes = script_collision(md, script)
+    # collision (+ the map script's spawncollision models + the map props)
+    sc_models, sc_boxes, n_prop_coll = collision_inputs(md, script)
     cverts, ctris, cstats = collision(md, log, extra=sc_models, boxes=sc_boxes)
+    cstats["props_colliding"] = n_prop_coll
     stats["collision"] = cstats
     log(f"collision {cstats['total_tris']} tris {cstats['verts']} verts ({time.time() - t0:.1f} s)")
 
@@ -1409,13 +1714,13 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
 
     # atlas: fit into what is left of the pack budget
     E = len(etext)
-    fixed = HEADER + V_stored * 44 + I_stored * 4 + S * S * 4 + E + 4 + 16 * 12 + len(ctris) * 13 + len(cverts) * 12 + \
+    fixed = HEADER + V_stored * 44 + I_stored * 4 + S * LH * 4 + E + 4 + 16 * 12 + len(ctris) * 13 + len(cverts) * 12 + \
         (6 * sky_side * sky_side * 4 + 8 if faces else 0) + len(etable) * 16 + 16 * sum(len(kv) for _, kv in etable) + \
         32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + 32
     # gfx: the detail atlas (CDET, half resolution, 3 mips) costs about a fifth of the colour atlas: fit both
     budget = max_pack - fixed - (4096 if gfx else 0)
     uniq, canon, halved, (AW, AH, apos) = fit_textures(texs, names, int(budget * 0.8) if gfx else budget, log)
-    levels = build_atlas(uniq, AW, AH, apos)
+    levels = build_atlas(uniq, AW, AH, apos, cut=[n for n in uniq if names.get(n, "opaque") != "opaque"])
     gfx_secs = []
     if gfx:
         cells, n_nrm, n_spec = waw_gfx.detail_cells(md, mat_of, {n: (w, h) for n, (w, h, _) in uniq.items()}, iwi_level,
@@ -1425,7 +1730,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         gsc = rawfiles(md).get(f"maps/mp/{name}.gsc", "")
         sun = md.g["sunLight"]
         gp = waw_gfx.gfx_params(sun["dir"], sun["color"], sun_gain, script["fog"], vis, waw_gfx.spec_scale(gsc))
-        gfx_secs = [(b"CDET", waw_gfx.cdet_section(dlev, AW, AH, n_nrm, n_spec), 1), (b"CGFX", waw_gfx.cgfx_section(gp), 1)]
+        gfx_secs = [(b"CDET", waw_gfx.cdet_section(dlev, AW, AH, n_nrm, n_spec), 1), (b"CGFX", waw_gfx.cgfx_section(gp, model_flag=True), 1)]
         stats["gfx"] = {"detail_atlas": [AW // 2, AH // 2, waw_gfx.CDET_MIPS], "detail_bytes": sum(len(x) for x in dlev),
                         "normal_maps": n_nrm, "specular_maps": n_spec, "vision": vname,
                         "film": {k: round(gp[i], 4) for i, k in enumerate(waw_gfx.CGFX_FIELDS) if k.startswith("film")},
@@ -1443,9 +1748,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     for n in img_list:
         x, y, w, h = apos[canon[n]]
         rects.append((x / AW, y / AH, w / AW, h / AH))
-    rect = array.array("f")
-    for k in rimg:
-        rect.extend(rects[k])
+    rect = waw_gfx.vertex_rects(rects, rimg, gfx)
 
     # ── write ──
     core = [pos.tobytes(), uv0.tobytes(), uv1.tobytes(), rect.tobytes(), idx.tobytes()] + [bytes(x) for x in levels] + \
@@ -1509,7 +1812,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         assert len(data) % 4 == 0, tag
         dirb += struct.pack("<4s3i", tag, off, len(data), cnt)
         off += len(data)
-    header = struct.pack("<4s15i", b"GSV3", HEADER, V_stored, I_stored, 0, AW, AH, MIPS, S, S, E, 1, len(uniq), WV, WI,
+    header = struct.pack("<4s15i", b"GSV3", HEADER, V_stored, I_stored, 0, AW, AH, MIPS, S, LH, E, 1, len(uniq), WV, WI,
                          dir_off)
     assert len(header) == HEADER
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -1524,7 +1827,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     os.replace(tmp, out_path)
     size = os.path.getsize(out_path)
     stats["size"] = size
-    stats["texture_memory_mb"] = texture_memory(AW, AH, S, sky_side if faces else 0, gfx)
+    stats["texture_memory_mb"] = texture_memory(AW, AH, S, sky_side if faces else 0, gfx, LH)
     stats["size_parts"] = {"vertices": V_stored * 44, "indices": I_stored * 4, "atlas": sum(len(x) for x in levels),
                            "lightmap": len(lm), "entities": E, **{t.decode(): len(d) for t, d, _ in secs}}
     stats["runtime_ram_estimate"] = runtime_ram(stats)
@@ -1556,11 +1859,11 @@ def objective_counts(etext):
     return out
 
 
-def texture_memory(AW, AH, S, sky_side, gfx):
+def texture_memory(AW, AH, S, sky_side, gfx, LH=None):
     """GPU texture memory of the map in Unity (RGBA32, uncompressed: Udon cannot compress at runtime), MB."""
     atlas = atlas_bytes(AW, AH)
     det = waw_gfx.detail_bytes(AW, AH) if gfx else 0
-    lm = S * S * 4
+    lm = S * (LH or S) * 4
     sky = 6 * sky_side * sky_side * 4
     return {"atlas": round(atlas / 1e6, 1), "detail": round(det / 1e6, 1), "lightmap": round(lm / 1e6, 1),
             "sky": round(sky / 1e6, 1), "total": round((atlas + det + lm + sky) / 1e6, 1)}

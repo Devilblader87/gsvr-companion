@@ -38,7 +38,9 @@ import zlib
 
 MAGIC = b"IWffu100"
 VERSION_WAW_PC = 0x183
-DEFAULT_CACHE = "/Volumes/Daten/codwaw_scratch/ff"
+# decompressed zone cache: the dev Mac's scratch disk or CODWAW_ZONE_CACHE; None elsewhere (a player's PC: no cache file, it
+# would create /Volumes/Daten/... on the current drive)
+DEFAULT_CACHE = os.environ.get("CODWAW_FF_CACHE") or ("/Volumes/Daten/codwaw_scratch/ff" if os.path.isdir("/Volumes/Daten/codwaw_scratch") else None)
 
 # WaW PC XAssetType (confirmed against content: 4 = xanim, 5 = xmodel, 6 = material, 7 = techset,
 # 9 = sound alias list, 12 = clipmap_pvs, 13 = comworld, 15 = gameworld_mp, 17 = gfxworld, 24 = weapon,

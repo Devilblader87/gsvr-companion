@@ -329,12 +329,13 @@ class MapConverter(builder.Converter):
 
 def weapon_input_files(root, lang):
     """Files the weapon converter reads (cache key): zone/<lang>/common_mp.ff + localized_mp_*.ff + the localized UI texts of the host panel
-    (localized_code_post_gfx_mp.ff, localized_common_mp.ff: CUIM) + the tank maps (CVEH: mp_roundhouse, mp_downfall, mp_seelow, mp_outskirts),
+    (localized_code_post_gfx_mp.ff, localized_common_mp.ff: CUIM; code_post_gfx_mp.ff: the string tables + icon materials of the team /
+    class menus, CUIM PACK_REV 9) + the tank maps (CVEH: mp_roundhouse, mp_downfall, mp_seelow, mp_outskirts),
     main/*.iwd -> [(rel, size, mtime)]."""
     out = []
     zd = os.path.join(root, "zone", lang)
     tank_maps = ("mp_roundhouse.ff", "mp_downfall.ff", "mp_seelow.ff", "mp_outskirts.ff")
-    ui = ("common_mp.ff", "localized_code_post_gfx_mp.ff", "localized_common_mp.ff")
+    ui = ("common_mp.ff", "localized_code_post_gfx_mp.ff", "localized_common_mp.ff", "code_post_gfx_mp.ff")
     for d, test in ((zd, lambda n: n in ui or n in tank_maps or (n.startswith("localized_mp_") and n.endswith(".ff"))),
                     (os.path.join(root, "main"), lambda n: n.endswith(".iwd"))):
         try:
