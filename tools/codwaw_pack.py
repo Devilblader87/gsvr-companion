@@ -7,7 +7,7 @@ game is in this repo; the pack is written where --out says (the companion cache)
                        [--weapons thompson_mp,kar98k_mp,m1garand_mp] [--arms viewmodel_rus_guard_arms,...]
                        [--max-px 512] [--max-clip-s 6] [--impacts small,large|none]
   codwaw_pack.py build ... --loadout tom.colt.frag     one loadout pack (catalogue codes, see CATALOG; replaces --weapons)
-  codwaw_pack.py build ... --audio russian           the NATION pack of one nation (PACK_REV 11, docs/nation_pack.md; or --loadout
+  codwaw_pack.py build ... --audio russian           the NATION pack of one nation (PACK_REV 11 + CMPH 12, docs/nation_pack.md; or --loadout
                                                       snd_<nation>, the companion's models=codwaw.snd_<nation>): audio (footsteps per
                                                       surface, leader dialog, battle chatter, music stingers, pain / death foley,
                                                       AUDIO_NATIONS) + CXAN body anims + CFX1 effects; no weapons, see below
@@ -156,6 +156,15 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
   name, ref = column 4), the team flags mpflag_<nation> ("mat/mpflag_*"), menu_lobby_ready / menu_lobby_not_ready; texts
   "nation/<nation>" (MP_<NATION>_NAME, GAME_MARINES) and "ui/<KEY>" for the localized strings of UI_TEXT_KEYS (team menu,
   lobby, spectator, class menu, auto-balance).
+"CMPH" the original MP HUD pieces (PACK_REV 12, codwaw-mphud, docs/codwaw_mphud.md; ONLY in the nation pack): the CUIM payload layout
+  (enc_cuim / dec_cuim). Images (RGBA32, top row first): every MP WeaponDef's killIcon image (<= MPHUD_KILL_PX), the obituary materials
+  MPHUD_SPECIAL (killiconheadshot, killiconsuicide, killiconmelee, killiconcrush, ...), the hardpoint images of radar_mp / artillery_mp /
+  dogs_mp. Strings: "kill/<weapon file>" = "<image>|<killIconRatio 0 1:1, 1 2:1, 2 4:1>|<flipKillIcon 0/1>", "kmat/<material>" = image,
+  "hp/<hardpoint weapon>" = image, "rank/<id>" = the localized full rank name of the rank-up notify (rankTable column 16 + RANK_ROMANI..),
+  "loc/<KEY>" = the localized texts of MPHUD_TEXT_KEYS (RANK_PROMOTED, MP_PLUS, MP_CHALLENGE_COMPLETED, MP_KILLSTREAK_N, MP_EARNED_*, ...),
+  "ch/<ref>" = one challenge row of mp/challengeTable_tier1..12.csv: "tier|stateid|statid|maxval|minval|levels|level|reward|unlockRank|
+  base|name|desc" (names / descriptions localized; unlockRank from rankTable column 10, -1 = never). The sounds mp_level_up /
+  mp_challenge_complete are added to the nation pack's SAL1 (MPHUD_ALIASES, from the localized map zone). --mphud none leaves it out.
 """
 import argparse
 import glob
@@ -186,7 +195,7 @@ import waw_zombies  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 11               # 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 13               # 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -459,6 +468,99 @@ def zombie_of_loadout(spec):
     if m.group(1) not in ZOMBIE_PACK_MAPS:
         raise ValueError(f"unknown zombie map '{m.group(1)}' (one of {', '.join(ZOMBIE_PACK_MAPS)})")
     return ZOMBIE_PACK_MAPS[m.group(1)]
+
+
+# ── codwaw-zweap: the zombie pack's weapons (docs/zombie_pack.md "Weapons") ──
+ZOMBIE_TEDDY_WID = 10          # the box's teddy bear (zombie_teddybear, the joker that moves the box): world model only
+ZOMBIE_WEAPON_WID0 = 11        # first zombie weapon record: the FULL records (no MP twin), then one box model per other box weapon
+ZOMBIE_FULL_MAX = 6            # full records (view rig + P / W / V meshes) per zombie pack
+ZOMBIE_ARMS = ("viewmodel_usa_marine_arms",)    # the zombie map's player arms (one rig per full weapon)
+BOX_MAX_PX = 128               # box model textures: the model floats in the box, a metre away (22 models on Verrückt: 1.4 MB, 256 px
+                               # would cost 6 MB of the 100 MB cap)
+ZOMBIE_SOUND_VARIANTS = 2      # variants per alias of the zombie weapons' sounds (the panzerschrek explosion layers have 6-8 each: 7 MB)
+SP_PREFIX = "weapons/sp/"
+WEAPTYPES = ("bullet", "grenade", "projectile", "binoculars", "gas", "bomb", "mine")     # t4 weapType_t
+# the map zone's WeaponDef numbers win over the SP weapon file (the zone is what the game loads; panzerschrek_zombie has no file):
+# (WeaponDef field, WEAPONFILE key, scale)
+ZONE_WEAPON_FIELDS = (("damage", "damage", 1.0), ("minDamage", "minDamage", 1.0), ("iMeleeDamage", "meleeDamage", 1.0),
+                      ("iFireTime", "fireTime", 0.001), ("iFireDelay", "fireDelay", 0.001), ("iMeleeTime", "meleeTime", 0.001),
+                      ("iReloadTime", "reloadTime", 0.001), ("iReloadEmptyTime", "reloadEmptyTime", 0.001),
+                      ("iReloadAddTime", "reloadAddTime", 0.001), ("iRaiseTime", "raiseTime", 0.001), ("iDropTime", "dropTime", 0.001),
+                      ("iAdsTransInTime", "adsTransInTime", 0.001), ("iAdsTransOutTime", "adsTransOutTime", 0.001),
+                      ("iClipSize", "clipSize", 1.0), ("iMaxAmmo", "maxAmmo", 1.0), ("iStartAmmo", "startAmmo", 1.0),
+                      ("iExplosionRadius", "explosionRadius", 1.0), ("iExplosionInnerDamage", "explosionInnerDamage", 1.0),
+                      ("iExplosionOuterDamage", "explosionOuterDamage", 1.0), ("iProjectileSpeed", "projectileSpeed", 1.0),
+                      ("iProjectileSpeedUp", "projectileSpeedUp", 1.0), ("projLifetime", "projectileLifetime", 1.0),
+                      ("bProjImpactExplode", "projImpactExplode", 1.0), ("fMaxDamageRange", "maxDamageRange", 1.0),
+                      ("fMinDamageRange", "minDamageRange", 1.0), ("moveSpeedScale", "moveSpeedScale", 1.0),
+                      ("bNoPartialReload", "noPartialReload", 1.0), ("iReloadAmmoAdd", "reloadAmmoAdd", 1.0),
+                      ("damageDuration", "damageDuration", 1.0), ("damageInterval", "damageInterval", 1.0))
+# weapon sounds of the full records besides weapon() (projectile flight / explosion, the flamethrower's loops)
+ZOMBIE_WEAPON_SOUND_KEYS = ("projExplosionSound", "projectileSound", "flameIgniteSoundPlayer", "flameOnLoopSoundPlayer",
+                            "flameCooldownSoundPlayer", "flameOffLoopSoundPlayer")
+# string keys of the zombie weapons' WDF1 as enum columns (the world reads the names: GsvrCodPack.WdEnum): sounds + effects by name
+ZOMBIE_ENUM_KEYS = ("projExplosionSound", "projectileSound", "projExplosionEffect", "projTrailEffect", "viewFlashEffect",
+                    "worldFlashEffect", "flameIgniteSoundPlayer", "flameOnLoopSoundPlayer", "flameCooldownSoundPlayer",
+                    "flameOffLoopSoundPlayer")
+# effects of the zombie zone the world plays by name besides the weapons' own (CFX1 weapon rows: flash / projExplosion)
+ZOMBIE_FX_ROOTS = ("misc/fx_exp_raygun_impact", "misc/fx_trail_raygun_ring_emit", "misc/fx_trail_raygun_geotrail",
+                   "weapon/muzzleflashes/fx_raygun_world", "weapon/rocket/fx_trail_panzerfaust_geotrail",
+                   "weapon/muzzleflashes/fx_flamethrower_world", "explosions/fx_flamethrower_char_explosion")
+
+
+def load_sp_weapon_files(main_dir):
+    """weapons/sp/<name> WEAPONFILEs of every iwd (later iwds override earlier ones), names lower case."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(main_dir, "*.iwd"))):
+        try:
+            z = zipfile.ZipFile(f)
+        except (OSError, zipfile.BadZipFile):
+            continue
+        for n in z.namelist():
+            if n.lower().startswith(SP_PREFIX) and not n.endswith("/"):
+                try:
+                    out[n[len(SP_PREFIX):].lower()] = waw_weapon.parse_weaponfile(z.read(n))
+                except ValueError:
+                    pass
+    return out
+
+
+def zombie_weapon_file(name, sp_files, wd=None):
+    """The WDF1 row source of a zombie weapon: its SP weapon file (else the file without the _zombie suffix, panzerschrek_zombie ->
+    panzerschrek), the zone WeaponDef's numbers over it (ZONE_WEAPON_FIELDS), weaponType from weapType when the file has none.
+    -> dict (empty when there is neither a file nor a WeaponDef)."""
+    base = sp_files.get(name)
+    if base is None and name.endswith("_zombie"):
+        base = sp_files.get(name[:-len("_zombie")])
+    out = dict(base or {})
+    if isinstance(wd, dict):
+        for fld, key, scale in ZONE_WEAPON_FIELDS:
+            v = wd.get(fld)
+            if isinstance(v, bool):
+                v = int(v)
+            if isinstance(v, (int, float)):
+                x = float(v) * scale
+                out[key] = int(x) if scale == 1.0 and float(x).is_integer() and not isinstance(v, float) else round(x, 6)
+        t = wd.get("weapType")
+        if not out.get("weaponType") and isinstance(t, int) and 0 <= t < len(WEAPTYPES):
+            out["weaponType"] = WEAPTYPES[t]
+    return out
+
+
+def zombie_weapon_plan(rules, zone_has):
+    """level.zombie_weapons rows (waw_zombies.weapon_rules) -> (full, box): full = box weapons without an MP twin that are no grenade
+    (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie on Verrückt: the zombie pack holds their whole record), at most ZOMBIE_FULL_MAX;
+    box = every other box weapon (a world model only, for the floating model in the box). zone_has(name) = the map zone has its
+    WeaponDef."""
+    full, box = [], []
+    for r in rules:
+        if not r.get("box") or not zone_has(r["name"]):
+            continue
+        if not r.get("mp") and not r.get("grenade") and len(full) < ZOMBIE_FULL_MAX:
+            full.append(r["name"])
+        else:
+            box.append(r["name"])
+    return full, box
 
 
 def audio_nation(nation):
@@ -1035,6 +1137,135 @@ def ui_strings(loc, maps=UI_MAPS, stats=()):
     return out
 
 
+# ───────────── CMPH: the original MP HUD pieces (PACK_REV 12, codwaw-mphud; ONLY in the nation pack, docs/codwaw_mphud.md) ─────────────
+# The obituary kill icons (every WeaponDef's killIcon material + its killIconRatio / flipKillIcon, the engine's killicon* materials), the
+# killstreak (hardpoint) HUD images, the rank names + rank-up / score popup / killstreak texts of _rank.gsc / _hud_message.gsc /
+# _hardpoints.gsc and the challenge tables of _missions.gsc (mp/challengeTable_tier<N>.csv), localized from the install's string tables.
+# Same payload layout as CUIM (enc_cuim / dec_cuim); its own tag so a reader knows what it holds.
+MPHUD_WEAPON_ZONES = ("common_mp.ff", "localized_common_mp.ff")      # every MP WeaponDef (tank weapons + the bomb in localized_common_mp)
+MPHUD_MAT_ZONES = ("common_mp.ff", "localized_common_mp.ff", "code_post_gfx_mp.ff")
+MPHUD_KILL_PX, MPHUD_SPECIAL_PX, MPHUD_HP_PX = 128, 64, 64
+# the engine's own obituary materials (localized_common_mp.ff): headshot is drawn after the weapon icon, the others stand for a cause
+MPHUD_SPECIAL = ("killiconheadshot", "killiconsuicide", "killiconmelee", "killiconcrush", "killiconfalling", "killicondied", "killiconimpact",
+                 "killiconcar")
+# _hardpoints.gsc: the three hardpoint items (giveHardpointItemForStreak); the HUD image = the item's killIcon (hud_icon_spyplane,
+# hud_icon_artillery, compass_objpoint_dogs = hud_dogkill), else its hudIcon
+MPHUD_HARDPOINTS = ("radar_mp", "artillery_mp", "dogs_mp")
+MPHUD_TEXT_KEYS = ("RANK_PROMOTED", "RANK_ROMANI", "RANK_ROMANII", "RANK_ROMANIII", "RANK_PLAYER_WAS_PROMOTED", "RANK_PLAYER_WAS_PROMOTED_N",
+                   "MP_PLUS", "MP_CHALLENGE_COMPLETED", "MP_KILLSTREAK_N", "RANK_KILL_STREAK_N", "MP_EARNED_RADAR", "MP_EARNED_ARTILLERY",
+                   "MP_EARNED_DOGS", "MP_RADAR_NOT_AVAILABLE", "MP_ARTILLERY_NOT_AVAILABLE", "MP_DOGS_NOT_AVAILABLE", "MENU_CHALLENGES",
+                   "MPUI_CHALLENGES")
+MPHUD_TIERS = 12                    # _rank.gsc init: level.numChallengeTiers = 12 (tiers 13.. are not read by the game)
+# the sounds of rank-up / challenge-complete (notifyData.sound) live in the localized map zone the nation pack reads its voices from
+MPHUD_ALIASES = ("mp_level_up", "mp_challenge_complete")
+
+
+def mphud_clean(s):
+    """A text for the '|' separated CMPH values: no separators, no line breaks."""
+    return (s or "").replace("|", "/").replace("\r", " ").replace("\n", " ")
+
+
+def mphud_kill_rows(weapons, mat_image):
+    """weapons = [(weapon file, killIcon material, killIconRatio, flipKillIcon)], mat_image(material) -> image or None.
+    -> ([("kill/<weapon file>", "<image>|<ratio>|<flip>")], {image: max_px}). Ratio = the WeaponDef enum (0 = 1:1, 1 = 2:1, 2 = 4:1)."""
+    strs, want = [], {}
+    for wf, mat, ratio, flip in weapons:
+        img = mat_image(mat) if mat else None
+        if not img:
+            continue
+        r = int(ratio) if isinstance(ratio, (int, float)) and 0 <= int(ratio) <= 2 else 0
+        strs.append(("kill/" + wf, f"{img}|{r}|{1 if flip else 0}"))
+        want[img] = max(want.get(img, 0), MPHUD_KILL_PX)
+    return strs, want
+
+
+def mphud_rank_names(ranks, loc):
+    """mp/rankTable.csv rows -> [("rank/<id>", full localized name)]: updateRankAnnounceHUD's notify text = column 16 (RANK_*_FULL /
+    RANK_*_FULL_N), the sub rank (last character of column 1) 2 / 3 / 4 fills its &&1 with RANK_ROMANI / II / III."""
+    out = []
+    roman = {2: loc.get("RANK_ROMANI", "I"), 3: loc.get("RANK_ROMANII", "II"), 4: loc.get("RANK_ROMANIII", "III")}
+    for row in ranks:
+        if len(row) < 17 or not row[0].isdigit():
+            continue
+        txt = loc.get(row[16]) or loc.get(row[5])
+        if not txt:
+            continue
+        code = row[1]
+        sub = int(code[-1]) if code and code[-1].isdigit() else 1
+        if "&&1" in txt:
+            txt = txt.replace("&&1", roman.get(sub, ""))
+        out.append(("rank/" + row[0], mphud_clean(txt.strip())))
+    return out
+
+
+def mphud_unlock_ranks(ranks, tiers):
+    """rankTable column 10 (unlockChallenge) -> {first-level ref: lowest rank that unlocks it}: "ch_x" = that challenge, "tier_<n>[_<group>]"
+    = every first-level challenge of tier n (of that group). tiers = {tier: rows of mp/challengetable_tier<n>.csv}."""
+    out = {}
+
+    def put(ref, rk):
+        if ref not in out or rk < out[ref]:
+            out[ref] = rk
+    for row in ranks:
+        if len(row) < 11 or not row[0].isdigit() or not row[10]:
+            continue
+        rk = int(row[0])
+        for tok in row[10].split(";"):
+            tok = tok.strip()
+            if tok.startswith("ch_"):
+                put(tok, rk)
+            elif tok.startswith("tier_"):
+                p = tok.split("_")
+                if len(p) < 2 or not p[1].isdigit():
+                    continue
+                g = p[2] if len(p) > 2 else ""
+                for r in tiers.get(int(p[1]), []):
+                    if len(r) > 14 and r[0].isdigit() and r[2] and (not g or r[14] == g):
+                        put(r[7], rk)
+    return out
+
+
+def mphud_challenges(tiers, ranks, loc):
+    """buildChallegeInfo: every challenge row of tiers 1..MPHUD_TIERS -> [("ch/<ref>", "tier|stateid|statid|maxval|minval|levels|level|
+    reward|unlockRank|base|name|desc")]. A row without a state id is the next level of the row before (same state id / stat id; maxval
+    counts on from the earlier level). base = the processChallenge name ("ch_marksman_thompson_" for ch_marksman_thompson_1..3, the ref
+    itself for a one-level challenge); unlockRank = the rank that unlocks the first level (-1: no rank does)."""
+    unlock = mphud_unlock_ranks(ranks, tiers)
+    out = []
+    for t in range(1, MPHUD_TIERS + 1):
+        first, state, rows = "", 0, []
+        for r in tiers.get(t, []):
+            if len(r) < 11 or not r[0].isdigit() or not r[7]:
+                continue
+            try:
+                statid, maxval, minval, reward = int(r[3] or 0), int(r[4] or 0), int(r[5] or 0), int(r[10] or 0)
+            except ValueError:
+                continue
+            if r[2]:
+                first, state, level = r[7], int(r[2]), 1
+            elif not first:
+                continue                                             # a level row before any first level: not a challenge the game builds
+            else:
+                level = rows[-1]["level"] + 1
+            rows.append({"ref": r[7], "first": first, "state": state, "statid": statid, "max": maxval, "min": minval, "level": level,
+                         "reward": reward, "name": loc.get(r[8], r[8]), "desc": loc.get(r[9], r[9])})
+        nlev = {}
+        for e in rows:
+            nlev[e["first"]] = max(nlev.get(e["first"], 0), e["level"])
+        for e in rows:
+            n = nlev[e["first"]]
+            base = e["first"][:-1] if n > 1 and e["first"].endswith("1") else e["first"]
+            out.append(("ch/" + e["ref"], "|".join(str(x) for x in (
+                t, e["state"], e["statid"], e["max"], e["min"], n, e["level"], e["reward"], unlock.get(e["first"], -1), base,
+                mphud_clean(e["name"]), mphud_clean(e["desc"])))))
+    return out
+
+
+def mphud_texts(loc):
+    """The localized texts of MPHUD_TEXT_KEYS -> [("loc/<KEY>", text)] (missing keys left out)."""
+    return [("loc/" + k, loc[k]) for k in MPHUD_TEXT_KEYS if loc.get(k)]
+
+
 def enc_cns1(o, name):
     return waw_gfx.enc_cns1(o)
 
@@ -1135,7 +1366,7 @@ def dec_caud(p, s):
 
 CHUNKS = {"CFX1": (enc_cfx1, dec_cfx1), "CVEH": (enc_cveh, dec_cveh), "CAUD": (enc_caud, dec_caud), "CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
           "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
-          "CUIM": (enc_cuim, dec_cuim),
+          "CUIM": (enc_cuim, dec_cuim), "CMPH": (enc_cuim, dec_cuim),
           "CNS1": (enc_cns1, dec_cns1), "CXAN": (waw_body.enc_cxan, waw_body.dec_cxan),
           "CZAN": (waw_body.enc_cxan, waw_body.dec_cxan)}
 
@@ -1436,14 +1667,14 @@ def load_weapon_files(main_dir):
     return out
 
 
-def weapon_table(files):
+def weapon_table(files, enum_keys=ENUM_KEYS):
     rows = sorted(files)
     keys, seen = [], set()
     for r in rows:
         for k, v in files[r].items():
             if k in seen:
                 continue
-            if k in ENUM_KEYS or isinstance(v, (int, float)) and not isinstance(v, bool):
+            if k in enum_keys or isinstance(v, (int, float)) and not isinstance(v, bool):
                 seen.add(k)
                 keys.append(k)
     # a column is numeric only if every set value of it is a number (else it is an enum when listed, or dropped)
@@ -1451,7 +1682,7 @@ def weapon_table(files):
     for k in keys:
         vals = [files[r].get(k) for r in rows]
         strs = sorted({v for v in vals if isinstance(v, str) and v != ""})
-        if k in ENUM_KEYS:
+        if k in enum_keys:
             cols.append({"name": k, "enum": strs})
         elif not strs:
             cols.append({"name": k, "enum": []})
@@ -1515,6 +1746,8 @@ class Builder:
         self.fx_zone = None           # FX subset of the vehicle map zone (tank explosions), nation pack (run_audio)
         self.mesh_tex = True          # False: add_mesh skips the textures (nation pack: CXAN only needs the dummies' vertices)
         self.equip_on = True          # nation / zombie pack: the equipment world models (EQUIP_WEAPONS, codwaw-u8)
+        self.zombie_weapons_on = True  # zombie pack: the zombie weapons (codwaw-zweap: full records, box models, teddy bear, WDF1)
+        self.mphud_on = True          # nation pack: CMPH, the original MP HUD pieces (PACK_REV 12, codwaw-mphud)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
@@ -1682,6 +1915,7 @@ class Builder:
         if al is None:
             self.alias_rows[k] = -1
             return -1
+        cap = getattr(self, "alias_max_var", None)      # codwaw-zweap: the zombie weapons keep ZOMBIE_SOUND_VARIANTS variants
         row = len(self.aliases)
         self.alias_rows[k] = row
         ent = {"name": al["aliasName"], "varFirst": len(self.variants), "varCount": 0, "secondary": -1, "chain": -1}
@@ -1690,6 +1924,8 @@ class Builder:
         for v in (al.get("head") or []):
             if not isinstance(v, dict):
                 continue
+            if cap is not None and ent["varCount"] >= cap:
+                break
             sf = v.get("soundFile") or {}
             si, fn = -1, ""
             if isinstance(sf, dict) and sf.get("type") == 1:
@@ -2041,12 +2277,97 @@ class Builder:
                 if os.path.isfile(pth):
                     self.fx_zone = fx_subset(open_walker(pth))     # the map zone's own effects (tank explosions)
                     break
+            self.fx_more = [fx_subset(open_walker(p)) for p in getattr(self, "fx_extra_zones", ()) if os.path.isfile(p)]
             cfx = self.effects()
             if cfx is not None and not cfx["effects"]:
                 cfx = None
         progress("body", 2, 2)
         self.zw = None
         return cxan, cfx, dums
+
+    def mphud(self):
+        """CMPH (PACK_REV 12, docs/codwaw_mphud.md): kill icons, hardpoint images, rank names, popup / notify texts, challenge tables of the
+        install. Anything missing is left out (the world keeps its fallbacks: class menu pictures, English labels, no challenges)."""
+        iwi = getattr(self, "iwi", None) or (waw_tex.iwi_index(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {})
+        mats, weapons, hp_mats, tabs, loc = {}, [], {}, {}, {}
+
+        def mname(v):
+            if isinstance(v, dict):
+                n = v.get("info", {}).get("name") if isinstance(v.get("info"), dict) else v.get("name")
+                return n.lstrip(",") if isinstance(n, str) else None
+            return None
+        dirs = [self.zone_dir]
+        try:
+            dirs.append(os.path.join(self.game_root, "zone", find_lang(self.game_root, "auto")))
+        except Exception:                # noqa: BLE001 - a --zone-dir build without an install
+            pass
+        zones, seen = [], set()
+        for zf in MPHUD_MAT_ZONES + ("localized_code_post_gfx_mp.ff",):
+            if zf not in zones:
+                zones.append(zf)
+        for zf in zones:
+            pth = next((os.path.join(d, zf) for d in dirs if os.path.isfile(os.path.join(d, zf))), None)
+            if pth is None:
+                log(f"mp hud: {zf} not found")
+                continue
+            try:
+                w = open_walker(pth)
+            except Exception as ex:      # noqa: BLE001 - the MP HUD pieces are optional
+                log(f"mp hud {zf}: {ex}")
+                continue
+            for (tn, nm), o in w.by_name.items():
+                if tn == "Material" and isinstance(o, dict) and zf in MPHUD_MAT_ZONES:
+                    ims = X.material_info(o)["images"]
+                    if ims:
+                        mats.setdefault(str(nm).lstrip(","), next(iter(ims.values())))
+                elif tn == "WeaponDef" and isinstance(o, dict) and zf in MPHUD_WEAPON_ZONES and str(nm) not in seen:
+                    seen.add(str(nm))
+                    weapons.append((str(nm), mname(o.get("killIcon")), o.get("killIconRatio"), o.get("flipKillIcon")))
+                    if str(nm) in MPHUD_HARDPOINTS:
+                        hp_mats[str(nm)] = (mname(o.get("killIcon")), mname(o.get("hudIcon")))
+                elif tn == "StringTable" and zf == "code_post_gfx_mp.ff":
+                    tabs[str(nm).lower()] = ui_table(o)
+                elif tn == "LocalizeEntry" and isinstance(o, dict) and isinstance(o.get("value"), str) and nm:
+                    loc[str(nm)] = o["value"]
+            del w
+
+        def img_of(mat):
+            im = mats.get(mat) if mat else None
+            return im if im and im in iwi else None
+        strs, want = mphud_kill_rows(weapons, img_of)
+        for m in MPHUD_SPECIAL:
+            im = img_of(m)
+            if im:
+                strs.append(("kmat/" + m, im))
+                want[im] = max(want.get(im, 0), MPHUD_SPECIAL_PX)
+        for hp in MPHUD_HARDPOINTS:
+            ki, hi = hp_mats.get(hp, (None, None))
+            im = img_of(ki) or img_of(hi)
+            if im:
+                strs.append(("hp/" + hp, im))
+                want[im] = max(want.get(im, 0), MPHUD_HP_PX)
+        ranks = tabs.get("mp/ranktable.csv", [])
+        tiers = {t: tabs.get(f"mp/challengetable_tier{t}.csv", []) for t in range(1, MPHUD_TIERS + 1)}
+        strs += mphud_texts(loc) + mphud_rank_names(ranks, loc) + mphud_challenges(tiers, ranks, loc)
+        images = []
+        for nm, px in sorted(want.items()):
+            if len(images) >= UI_MAX_IMAGES:
+                log(f"mp hud: more than {UI_MAX_IMAGES} images, {nm} left out")
+                continue
+            try:
+                w_, h_, rgba = ui_image(waw_tex.read_iwi(iwi, nm), px)
+                images.append({"name": nm, "w": w_, "h": h_, "rgba": bytes(rgba)})
+            except Exception as ex:      # noqa: BLE001 - a broken image only costs that icon
+                log(f"mp hud image {nm}: {ex}")
+        have = {im["name"] for im in images}
+        strs = [(k, v) for k, v in strs if not (k.startswith(("kill/", "kmat/", "hp/")) and v.split("|")[0] not in have)]
+        nch = len([k for k, _ in strs if k.startswith("ch/")])
+        self.stats_mphud = {"images": len(images), "kills": len([k for k, _ in strs if k.startswith("kill/")]), "challenges": nch,
+                            "ranks": len([k for k, _ in strs if k.startswith("rank/")]), "strings": len(strs),
+                            "bytes": len(enc_cuim({"images": images, "strings": strs}, None))}
+        log(f"mp hud: {len(images)} images, {self.stats_mphud['kills']} kill icons, {nch} challenges, {len(strs)} texts "
+            f"({self.stats_mphud['bytes'] / 1e6:.2f} MB)")
+        return {"images": images, "strings": strs}
 
     def run_audio(self, out, nation, voices=AUDIO_VOICES):
         """The NATION pack of one nation (PACK_REV 11, docs/nation_pack.md; was the PACK_REV 10 audio pack): SAL1 + the sounds of
@@ -2076,7 +2397,7 @@ class Builder:
         if zone is None:
             raise FileNotFoundError(f"no localized map zone of {', '.join(zones)} with the {nation} voices in {self.zone_dir}")
         progress("zone", 2, 3)
-        want_voice = audio_voice_aliases(nation, voices)
+        want_voice = audio_voice_aliases(nation, voices) + (list(MPHUD_ALIASES) if self.mphud_on else [])   # codwaw-mphud: rank-up + challenge sounds
         for nm in want_voice:
             if self.alias(nm) < 0:
                 self.alias_missing.append(nm)
@@ -2084,6 +2405,9 @@ class Builder:
         progress("zone", 3, 3)
         progress("sounds", 1, 1)
         cxan, cfx, dums = self.nation_extras()
+        mph = self.mphud() if self.mphud_on else None
+        if mph is not None and not (mph["images"] or mph["strings"]):
+            mph = None
         w = {"id": 1, "name": "gsvr_audio_" + nation, "meshP": 0, "meshW": -1, "meshV": -1, "sounds": [-1] * 10, "ev0": 0, "nev": 0,
              "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0), "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0,
              "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0)}
@@ -2096,13 +2420,13 @@ class Builder:
                "tex": _f([])}
         caud = {"version": 1, "nation": nation, "voices": min(voices, nvo), "rateDiv": self.rate_div, "zone": zone,
                 "surfaces": list(AUDIO_SURFACES), "pack": "nation", "packRev": PACK_REV,
-                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CFX1"] if cfx else []), "dummies": dums,
+                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CFX1"] if cfx else []) + (["CMPH"] if mph else []), "dummies": dums,
                 "equipment": eq_list}
         pk = {"flags": 1, "atlas": atlas_pk, "weapons": [w] + eq_recs, "meshes": meshes,
               "sounds": self.sounds, "events": [],
               "chunks": [("CSK1", csk), ("WDF1", {"rows": [], "cols": [], "val": _f([])}),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
-              + ([("CXAN", cxan)] if cxan else []) + ([("CFX1", cfx)] if cfx else [])}
+              + ([("CXAN", cxan)] if cxan else []) + ([("CFX1", cfx)] if cfx else []) + ([("CMPH", mph)] if mph else [])}
         progress("write", 0, 1)
         data = encode(pk)
         for fh_ in (512, 256):
@@ -2131,6 +2455,7 @@ class Builder:
                       "cxanBytes": len(waw_body.enc_cxan(cxan, lambda s: (0, 0))) if cxan else 0,
                       "fx": dict(getattr(self, "stats_fx", {}) or {}, bytes=len(waw_fx.enc_cfx1(cfx)) if cfx else 0),
                       "equipment": eq_list, "atlas": [atlas_pk["w"], atlas_pk["h"]], "atlasBytes": len(atlas_pk["data"]),
+                      "mphud": dict(getattr(self, "stats_mphud", {}) or {}) if mph else {},
                       "seconds": round(time.time() - t0, 1)}
         log(f"{out}: nation pack {nation}: CXAN {self.stats['cxanBytes'] / 1e6:.2f} MB ({self.stats['bodyClips']} clips), "
             f"CFX1 {self.stats['fx']['bytes'] / 1e6:.2f} MB; audio (voices of {zone}, {caud['voices']} chatter voices): {len(self.aliases)} aliases / "
@@ -2215,6 +2540,8 @@ class Builder:
         progress("zone", 0, 3)
         # effects + common sounds from common_mp (same as the nation pack)
         self.dummy_names = ()
+        self.fx_extra_zones = [zpath]                  # codwaw-zweap: the zombie weapons' own effects (ray gun flash / impact ...)
+        self.fx_roots = ZOMBIE_FX_ROOTS
         _cx, cfx, _d = self.nation_extras() if self.fx_on else (None, None, [])
         self.use_zone(os.path.join(self.zone_dir, "common_mp.ff"))
         eq_recs, eq_meshes = self.equipment()          # codwaw-u8: the gear's world models (EQUIP_WEAPONS)
@@ -2278,6 +2605,22 @@ class Builder:
                 log(f"zombie body anims: CZAN left out ({type(ex).__name__}: {ex})")
                 czan = None
         progress("body", 2, 2)
+        # codwaw-zweap: the zombie weapons (full records of the zombie-only box weapons, the box models, the teddy bear, WDF1)
+        events = []
+        csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]), "vweight": _f([]),
+               "tex": _f([])}
+        zw_recs, zwdf, zw_list = [], {"rows": [], "cols": [], "val": _f([])}, []
+        if self.zombie_weapons_on:
+            try:
+                self.alias_max_var = ZOMBIE_SOUND_VARIANTS
+                zw_recs, zwdf, zw_list = self.zombie_weapons(w, raw, zmap, events, csk)
+            except Exception as ex:      # noqa: BLE001 - a failure only costs the zombie weapons (the world keeps the MP twins)
+                log(f"zombie weapons left out ({type(ex).__name__}: {ex})")
+                zw_recs, zwdf, zw_list, events = [], {"rows": [], "cols": [], "val": _f([])}, [], []
+                csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]),
+                       "vweight": _f([]), "tex": _f([])}
+            finally:
+                self.alias_max_var = None
         self.zw, self.alias_index, self.ls_data = None, {}, {}
         eq_recs, eq_list = self.add_equipment(eq_recs, eq_meshes)
         aw, ah, atlas, rects = pack_atlas(self.textures)
@@ -2295,16 +2638,14 @@ class Builder:
         wpn = {"id": 1, "name": "gsvr_zombies_" + zmap, "meshP": 0, "meshW": -1, "meshV": -1, "sounds": [-1] * 10, "ev0": 0, "nev": 0,
                "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0), "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0,
                "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0)}
-        csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]), "vweight": _f([]),
-               "tex": _f([])}
         caud = {"version": 1, "pack": "zombies", "map": zmap, "packRev": PACK_REV, "rateDiv": self.rate_div,
                 "surfaces": list(AUDIO_SURFACES), "variants": variants,
                 "sections": ["SAL1"] + (["CZAN"] if czan else []) + (["CFX1"] if cfx else []),
                 "aliases": [a["name"] for a in self.aliases if a["name"].lower() in {x.lower() for x in waw_zombies.SOUND_ALIASES}],
-                "equipment": eq_list}
-        pk = {"flags": 1, "atlas": {"w": aw, "h": ah, "mips": MIPS, "data": atlas}, "weapons": [wpn] + eq_recs, "meshes": meshes,
-              "sounds": self.sounds, "events": [],
-              "chunks": [("CSK1", csk), ("WDF1", {"rows": [], "cols": [], "val": _f([])}),
+                "equipment": eq_list, "weapons": zw_list}
+        pk = {"flags": 1, "atlas": {"w": aw, "h": ah, "mips": MIPS, "data": atlas}, "weapons": [wpn] + eq_recs + zw_recs, "meshes": meshes,
+              "sounds": self.sounds, "events": events,
+              "chunks": [("CSK1", csk), ("WDF1", zwdf),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
               + ([("CZAN", czan)] if czan else []) + ([("CFX1", cfx)] if cfx else [])}
         progress("write", 0, 1)
@@ -2336,12 +2677,124 @@ class Builder:
                       "bodyBones": len(czan["bones"]) if czan else 0,
                       "czanBytes": len(waw_body.enc_cxan(czan, lambda s_: (0, 0))) if czan else 0,
                       "speeds": {c["name"]: round(c["speed"], 3) for c in czan["clips"] if c["frames"]} if czan else {},
-                      "fxBytes": len(waw_fx.enc_cfx1(cfx)) if cfx else 0, "equipment": eq_list, "seconds": round(time.time() - t0, 1)}
+                      "fxBytes": len(waw_fx.enc_cfx1(cfx)) if cfx else 0, "equipment": eq_list, "weapons": zw_list,
+                      "rigs": len(csk["rigs"]), "csk1Bytes": len(enc_csk1(csk, lambda s_: (0, 0))), "wdf1": [len(zwdf["rows"]), len(zwdf["cols"])],
+                      "seconds": round(time.time() - t0, 1)}
         log(f"{out}: zombie pack {zmap}: {len(variants)} zombies, CZAN {self.stats['czanBytes'] / 1e6:.2f} MB "
             f"({self.stats['bodyClips']} clips), {len(caud['aliases'])} zombie aliases ({len(self.stats['missingZombie'])} missing), "
             f"{len(self.sounds)} sounds ({nsamp * 4 / 1e6:.2f} MB), atlas {aw}x{ah}, {len(data)} bytes ({len(data) / 1e6:.2f} MB) "
             f"in {self.stats['seconds']} s")
         return self.stats
+
+    def zombie_weapons(self, w, raw, zmap, events, csk):
+        """codwaw-zweap (docs/zombie_pack.md "Weapons"): the weapons of the zombie map zone walker w for the zombie pack ->
+        (weapon records, WDF1, CAUD list).
+          WDF1     one row per level.zombie_weapons weapon (waw_zombies.weapon_rules over the zone + <map>_patch.ff scripts): its SP
+                   weapon file with the zone WeaponDef's numbers over it (zombie_weapon_file); the world reads the zombie weapons'
+                   numbers there (damage, clip, explosion radius / inner / outer, projectile speed ...)
+          full     the box weapons without an MP twin (zombie_weapon_plan: ray_gun, m2_flamethrower_zombie, panzerschrek_zombie): the
+                   whole record like a weapon pack's (weapon(): CSK1 view rig on ZOMBIE_ARMS, P / W / V meshes, sounds + notetracks),
+                   ids ZOMBIE_WEAPON_WID0.., + the projectile / flame sounds (ZOMBIE_WEAPON_SOUND_KEYS)
+          box      every other box weapon: its world model only (meshW, BOX_MAX_PX) for the model floating in the box
+          teddy    zombie_teddybear (the joker) at ZOMBIE_TEDDY_WID
+        The world maps a record to its zombie weapon by the record's WDF1 row name (= the CZOM weapon name)."""
+        patch = os.path.join(self.zone_dir, zmap + "_patch.ff")
+        if os.path.isfile(patch):
+            try:
+                pw = open_walker(patch)
+                raw = dict(raw)
+                raw.update(waw_zombies.rawfiles_of(pw.u, pw))
+                pw = None
+            except Exception as ex:      # noqa: BLE001 - the map zone's own scripts are used then
+                log(f"{zmap}_patch.ff unreadable ({ex})")
+        zdefs = {k[1]: o for k, o in w.by_name.items() if k[0] == "WeaponDef" and isinstance(o, dict)}
+        rules = waw_zombies.weapon_rules(raw, zmap, [], waw_zombies.weapon_defs(w))
+        full, box = zombie_weapon_plan(rules, lambda n: n in zdefs)
+        sp = load_sp_weapon_files(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {}
+        files = {}
+        for r in rules:
+            f = zombie_weapon_file(r["name"], sp, zdefs.get(r["name"]))
+            if f:
+                files[r["name"]] = f
+        self.files = files
+        wdf = weapon_table(files, ENUM_KEYS + ZOMBIE_ENUM_KEYS) if files else {"rows": [], "cols": [], "val": _f([])}
+        recs, lst = [], []
+        # the teddy bear
+        have = lambda n: ("XModel", n) in w.by_name or ("XModel", "," + n) in w.by_name    # noqa: E731
+        if have("zombie_teddybear"):
+            try:
+                tm = X.model_from_zone(w, "zombie_teddybear")
+                mi = self.add_mesh(K_W, ZOMBIE_TEDDY_WID, [(s_, s_["pos"], s_["nrm"]) for s_ in tm["lods"][0]["surfs"]], BOX_MAX_PX)
+                if mi >= 0:
+                    recs.append(self.model_record(ZOMBIE_TEDDY_WID, "zombie_teddybear", mi, -1))
+                    lst.append({"id": ZOMBIE_TEDDY_WID, "weapon": "zombie_teddybear", "kind": "teddy", "row": -1, "mesh": mi})
+            except Exception as ex:      # noqa: BLE001
+                log(f"zombie_teddybear: {type(ex).__name__}: {ex}")
+        # full records
+        arms = []
+        for an in ZOMBIE_ARMS:
+            if have(an):
+                try:
+                    arms = [X.model_from_zone(w, an)]
+                    break
+                except (KeyError, ValueError) as ex:
+                    log(f"zombie arms {an}: {ex}")
+        nid = ZOMBIE_WEAPON_WID0
+        arms_mesh = [None] * len(arms)
+        for wn in full if arms else []:
+            if nid > MAX_WEAPONS:
+                break
+            n_ev, n_rig = len(events), len(csk["rigs"])
+            try:
+                rec = self.weapon(wn, nid - 1, wdf, arms, arms_mesh, events, csk)
+            except Exception as ex:      # noqa: BLE001 - one broken weapon only costs its record (the box leaves it out)
+                log(f"zombie weapon {wn}: {type(ex).__name__}: {ex}")
+                del events[n_ev:]
+                if len(csk["rigs"]) > n_rig:
+                    raise                # a half-written rig would break CSK1: the caller leaves every zombie weapon out
+                continue
+            for k in ZOMBIE_WEAPON_SOUND_KEYS:
+                v = files.get(wn, {}).get(k)
+                if isinstance(v, str) and v:
+                    self.alias(v)
+            recs.append(rec)
+            lst.append({"id": nid, "weapon": wn, "kind": "full", "row": rec["wdfRow"], "mesh": rec["meshW"],
+                        "type": files.get(wn, {}).get("weaponType", "")})
+            nid += 1
+        if full and not arms:
+            log(f"zombie weapons: no arms model ({', '.join(ZOMBIE_ARMS)}) in {zmap}: {', '.join(full)} left out")
+        # box models
+        done = {x["weapon"] for x in lst}
+        for wn in full + box:
+            if wn in done or nid > MAX_WEAPONS:
+                continue
+            try:
+                info = waw_export.weapon_info(w, zdefs[wn])
+                if not info["worldModel"]:
+                    continue
+                world = X.model_from_zone(w, info["worldModel"])
+                hid = set(waw_export.hidden_surfaces(world, set(info["hideTags"])))
+                mi = self.add_mesh(K_W, nid, [(s_, s_["pos"], s_["nrm"]) for i, s_ in enumerate(world["lods"][0]["surfs"]) if i not in hid],
+                                   BOX_MAX_PX)
+            except Exception as ex:      # noqa: BLE001 - one broken model only costs its box picture (the world shows the name)
+                log(f"box model {wn}: {type(ex).__name__}: {ex}")
+                continue
+            if mi < 0:
+                continue
+            row = wdf["rows"].index(wn) if wn in wdf["rows"] else -1
+            recs.append(self.model_record(nid, wn, mi, row))
+            lst.append({"id": nid, "weapon": wn, "kind": "box", "row": row, "mesh": mi})
+            nid += 1
+        log(f"zombie weapons: WDF1 {len(wdf['rows'])} rows, full {', '.join(x['weapon'] for x in lst if x['kind'] == 'full') or 'none'}, "
+            f"{sum(1 for x in lst if x['kind'] == 'box')} box models{', teddy' if any(x['kind'] == 'teddy' for x in lst) else ''}")
+        return recs, wdf, lst
+
+    @staticmethod
+    def model_record(wid, name, mesh_w, row):
+        """a world-model-only weapon record (box model / teddy bear / equipment)"""
+        return {"id": wid, "name": name, "meshP": -1, "meshW": mesh_w, "meshV": -1, "sounds": [-1] * 10, "ev0": 0, "nev": 0, "flags": 0,
+                "animClass": 0, "wdfRow": row, "muzzleP": (0.0, 0.0, 0.0), "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0, "draw_s": 0.0,
+                "grip": (0.0, 0.0, 0.0, 1.0)}
 
     def dummies(self):
         """CDUM: the MP soldier models (body + head) posed at frame 0 of DUMMY_ANIM as kind-9 meshes + their hit boxes
@@ -2409,10 +2862,11 @@ class Builder:
                     ws.insert(0 if z.startswith("localized_code") else len(ws), fx_subset(open_walker(pth)))
             if self.fx_zone is not None:
                 ws.append(self.fx_zone)
+            ws += list(getattr(self, "fx_more", ()))           # codwaw-zweap: the zombie map zone (its weapons' flashes / explosions)
             b = waw_fx.FxBuilder(ws, self.iwi, log=log, blood_images=self.fx_blood_images, atlas_max_h=atlas_max_h)
             table = next((o for w in ws for (tn, _n), o in w.by_name.items() if tn == "FxImpactTable" and isinstance(o, dict)), None)
             weapons = [o for w in ws for (tn, _n), o in w.by_name.items() if tn == "WeaponDef" and isinstance(o, dict)]
-            obj = b.build(table, weapons)
+            obj = b.build(table, weapons, extra=tuple(waw_fx.EXTRA_ROOTS) + tuple(getattr(self, "fx_roots", ())))
             self.stats_fx = b.stats
             log(f"effects: {b.stats['effects']} effects, {b.stats['elems']} elems ({b.stats['particleElems']} particle), "
                 f"{b.stats['materials']} materials, atlas {b.stats['atlas'][0]}x{b.stats['atlas'][1]}, skipped {b.stats['skipped']}")
@@ -2734,6 +3188,13 @@ def summarize(pk):
     if cxan:
         out["body"] = {"soldiers": [[sd["dummy"], sd["mesh"], sd["vertCount"]] for sd in cxan["soldiers"]], "bones": len(cxan["bones"]),
                        "clips": len([c for c in cxan["clips"] if c["frames"]]), "texels": len(cxan["tex"]) // 4}
+    cmph = chunk(pk, "CMPH")
+    if cmph:
+        ks = [k for k, _ in cmph["strings"]]
+        out["mphud"] = {"images": len(cmph["images"]), "kills": len([k for k in ks if k.startswith("kill/")]),
+                        "special": [k[5:] for k in ks if k.startswith("kmat/")], "hardpoints": [k[3:] for k in ks if k.startswith("hp/")],
+                        "ranks": len([k for k in ks if k.startswith("rank/")]), "challenges": len([k for k in ks if k.startswith("ch/")]),
+                        "texts": [k[4:] for k in ks if k.startswith("loc/")]}
     cveh = chunk(pk, "CVEH")
     if cveh:
         out["vehicles"] = [{"type": v["type"], "model": v["model"], "meshes": [v["hull"], v["turret"], v["barrel"]], "tags": v["tagCount"],
@@ -2802,6 +3263,8 @@ def main(argv=None):
                         "its own name instead (default off: the install's look)")
     b.add_argument("--equipment", default="all", help="nation / zombie pack: the offhand gear's world models (EQUIP_WEAPONS at the "
                                                        "fixed ids 2..9): all or none")
+    b.add_argument("--mphud", default="all", help="nation pack: CMPH, the original MP HUD pieces (kill icons, hardpoint images, rank names, "
+                                                 "score popup / rank-up / killstreak texts, challenge tables): all or none")
     b.add_argument("--stats", help="write the build statistics as JSON here")
     b.add_argument("out")
     sp.add_parser("catalog", help="print the weapon catalogue (codes, classes, families, bipod twins) as JSON")
@@ -2830,6 +3293,7 @@ def main(argv=None):
             bd = nation_builder(a.game_root, a.lang, a.zone_dir, body_anims=a.body_anims != "none" and a.dummies != "none",
                                 fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
             bd.equip_on = a.equipment != "none"
+            bd.mphud_on = a.mphud != "none"
             st = bd.run_audio(a.out, nation, a.voices)
             if a.stats:
                 with open(a.stats, "w") as fh:
