@@ -70,9 +70,9 @@ class Plan(unittest.TestCase):
         self.assertEqual([n for _k, n in it[6:10]], ["codwaw.snd_" + n for n in CP.NATIONS])
         self.assertEqual(it[10], ("map", "mp_dome"))
         self.assertEqual([n for k, n in it if k == "map"][:23], list(codwaw.MAPS))
-        self.assertEqual(it[-4:], [("models", "codwaw.zm_asylum"), ("map", "nazi_zombie_asylum"),
-                                   ("models", "codwaw.zm_sumpf"), ("map", "nazi_zombie_sumpf")])     # cod10: Shi No Numa (hellhounds)
-        self.assertEqual(len(it), 1 + 5 + 4 + 23 + 4)
+        self.assertEqual(it[-6:], [("models", "codwaw.zm_asylum"), ("models", "codwaw.zmw_asylum"), ("map", "nazi_zombie_asylum"),
+                                   ("models", "codwaw.zm_sumpf"), ("models", "codwaw.zmw_sumpf"), ("map", "nazi_zombie_sumpf")])   # cod10: Shi No Numa; cod11: zmw_<map> next to zm_
+        self.assertEqual(len(it), 1 + 5 + 4 + 23 + 6)
         self.assertNotIn(("map", "nazi_zombie_prototype"), it)                     # Nacht der Untoten: on demand only (zone not in every install)
         self.assertEqual(len(it), len(set(it)))
 
@@ -86,8 +86,19 @@ class Plan(unittest.TestCase):
         for c in CP.DEFAULT_CLASSES:
             self.assertEqual(codwaw.loadout_codes(c), c.split("."))
         self.assertEqual(CP.zombie_code("nazi_zombie_asylum"), "zm_asylum")
+        self.assertEqual(CP.zombie_weapons_code("nazi_zombie_asylum"), "zmw_asylum")
+        self.assertEqual(codwaw.loadout_codes("zmw_prototype"), ["zmw_prototype"])          # cod11: LOADOUT_CODE {1,16}
+        with self.assertRaises(RuntimeError):
+            codwaw.loadout_codes("a" * 17)
         self.assertEqual(CP.pinned_specs(CP.plan(entry())),
-                         frozenset(CP.DEFAULT_CLASSES) | {"snd_" + n for n in CP.NATIONS} | {"zm_asylum", "zm_sumpf"})
+                         frozenset(CP.DEFAULT_CLASSES) | {"snd_" + n for n in CP.NATIONS} | {"zm_asylum", "zm_sumpf", "zmw_asylum", "zmw_sumpf"})
+
+    def test_zmw_matches_the_world(self):
+        """cod11: the world's GsvrCodZombies.ZmwMod asks for codwaw.zmw_<map> (zm_ code with the zmw_ prefix)"""
+        z = os.path.join(os.environ.get("GSVR_WORLD_REPO") or REPO, "unity", "Assets", "GoldSrcVR", "Scripts", "GsvrCodZombies.cs")
+        if not os.path.isfile(z) or "ZmwMod" not in open(z, encoding="utf-8").read():
+            self.skipTest("world source with ZmwMod not in this tree")
+        self.assertIn('GsvrCodClass.StarterMod + ".zmw_" + c.Substring(3)', open(z, encoding="utf-8").read())
 
     def test_default_classes_match_the_world(self):
         """GsvrCodCac.DefaultText -> WeaponFile -> GsvrCodClass.CatalogText code, in LoadoutModOf order (primary, secondary, lethal,
@@ -144,7 +155,7 @@ class Queue(unittest.TestCase):
         p = pb.public()
         self.assertTrue(p["done"] and p["enabled"])
         self.assertEqual((p["ready"], p["total"], p["failed"], p["current"]), (n, n, 0, None))
-        self.assertEqual(p["bytes"], 12 * (70 << 20) + 25 * (90 << 20))      # cod10: + zm_sumpf, + nazi_zombie_sumpf
+        self.assertEqual(p["bytes"], 14 * (70 << 20) + 25 * (90 << 20))      # cod10: + zm_sumpf, + nazi_zombie_sumpf; cod11: + zmw_asylum, zmw_sumpf
         self.assertEqual(wb.pinned, CP.pinned_specs(CP.plan(entry())))
 
     def test_off_and_no_install(self):
@@ -349,6 +360,50 @@ class StatusAndGui(unittest.TestCase):
         self.assertEqual(pr(), "live")
         st.jobs["next"], st.models["state"] = None, "building"
         self.assertEqual(pr(), "live")
+
+
+class CustomClasses(unittest.TestCase):
+    """codwaw-clsp: the world's '[GSVR-REQ] codclasses=' line -> the custom classes' packs first in the queue, pinned."""
+    def setUp(self):
+        self.cache = tempfile.mkdtemp(prefix="codpre_")
+
+    def tearDown(self):
+        shutil.rmtree(self.cache, ignore_errors=True)
+
+    def test_class_specs_filter(self):
+        self.assertEqual(CP.class_specs("ppsh.tok.frag,mg42.colt.frag"), ["ppsh.tok.frag", "mg42.colt.frag"])
+        self.assertEqual(CP.class_specs("PPSH.tok.frag, ppsh.tok.frag,svt.colt.frag"), ["ppsh.tok.frag"])     # case, duplicate, default class
+        self.assertEqual(CP.class_specs("snd_german,zm_asylum,a/b,a..b,x.x,a b"), [])
+        self.assertEqual(CP.class_specs(",".join("w%d.colt" % i for i in range(30))), ["w%d.colt" % i for i in range(CP.MAX_CLASSES)])
+        self.assertEqual(CP.class_specs(""), [])
+        self.assertEqual(CP.class_specs(None), [])
+
+    def test_plan_puts_custom_classes_first(self):
+        it = CP.plan(entry(), ["ppsh.tok.frag", "svt.colt.frag"])
+        self.assertEqual(it[0], ("models", "codwaw"))
+        self.assertEqual(it[1], ("models", "codwaw.ppsh.tok.frag"))
+        self.assertEqual([n for _k, n in it[2:7]], ["codwaw." + c for c in CP.DEFAULT_CLASSES])   # a default class is not doubled
+        self.assertEqual(len(it), len(CP.plan(entry())) + 1)
+        self.assertIn("ppsh.tok.frag", CP.pinned_specs(it))
+
+    def test_want_classes_next_and_pinned(self):
+        pb, wb, mc = mk(self.cache)
+        self.assertEqual(pb.step(), "built")                                      # the default weapon pack
+        self.assertEqual(pb.want_classes("ppsh.tok.frag,bogus code,mg42.colt.frag"), ["ppsh.tok.frag", "mg42.colt.frag"])
+        pb.step(); pb.step()
+        self.assertEqual(wb.calls[1:3], ["codwaw.ppsh.tok.frag", "codwaw.mg42.colt.frag"])
+        self.assertIn("mg42.colt.frag", wb.pinned)
+        self.assertEqual(pb.public()["total"], len(CP.plan(entry())) + 2)
+
+    def test_companion_routes_the_line(self):
+        import companion, logwatch
+        kind, cmd = logwatch.parse_line("2026.11.29 20:49:01 Debug      -  [GSVR-REQ] codclasses=ppsh.tok.frag,mg42.colt.frag")
+        self.assertEqual((kind, cmd), ("cmd", {"codclasses": "ppsh.tok.frag,mg42.colt.frag"}))
+        got = []
+        st = types.SimpleNamespace(world_ok=True, codpre=types.SimpleNamespace(want_classes=got.append))
+        src = open(os.path.join(HERE, "companion.py"), encoding="utf-8").read()
+        self.assertIn('if "codclasses" in cmd and self.codpre is not None:', src)
+        self.assertIn('self.codpre.want_classes(cmd["codclasses"][:400])', src)
 
 
 if __name__ == "__main__":

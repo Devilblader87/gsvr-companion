@@ -202,7 +202,7 @@ class Converters(unittest.TestCase):
         self.assertEqual(codwaw.split_mod("cstrike"), ("cstrike", ""))
         self.assertEqual(codwaw.loadout_codes(""), [])
         self.assertEqual(codwaw.loadout_codes("sprs.dp.colt.frag.smk"), ["sprs", "dp", "colt", "frag", "smk"])
-        for bad in ("sprs.", ".sprs", "sprs..dp", "sp rs", "sprs.dp.colt.frag.smk.k98.mos", "sprs.sprs", "a" * 13, "../x", "sprs;dp"):
+        for bad in ("sprs.", ".sprs", "sprs..dp", "sp rs", "sprs.dp.colt.frag.smk.k98.mos", "sprs.sprs", "a" * 17, "../x", "sprs;dp"):
             with self.assertRaises(RuntimeError, msg=bad):
                 codwaw.loadout_codes(bad)
 
@@ -267,6 +267,22 @@ class Converters(unittest.TestCase):
         self.assertFalse(os.path.isfile(rz["path"]))                # the oldest zombie pack goes beyond ZOMBIE_KEEP ...
         self.assertTrue(os.path.isfile(ra["path"]))                 # ... the nation pack stays
         self.assertEqual(len([f for f in os.listdir(cache) if "-l-zm_" in f and f.endswith(".gsm")]), codwaw.ZOMBIE_KEEP)
+        # cod11: the zombie WEAPONS packs (zmw_<map>, codwaw-zwd) are a prune group of their own (ZOMBIE_KEEP), no blood-image args
+        rw = w.build(cache, "codwaw.zmw_asylum", root, log=lambda *_: None)
+        self.assertIn("-l-zmw_asylum-", rw["key"])
+        self.assertNotIn("--fx-blood-images", open(os.path.join(self.d, "argv.log")).read().splitlines()[-1])
+        os.utime(rw["path"], (12, 12))
+        for i, code in enumerate(("svt", "kar", "m1g")):
+            r = w.build(cache, "codwaw." + code, root, log=lambda *_: None)
+            os.utime(r["path"], (5000 + i, 5000 + i))
+        self.assertTrue(os.path.isfile(rw["path"]))                 # loadouts never prune a zombie weapons pack
+        zm_left = len([f for f in os.listdir(cache) if "-l-zm_" in f and f.endswith(".gsm")])
+        for i, z in enumerate(("zmw_sumpf", "zmw_prototype")):
+            r = w.build(cache, "codwaw." + z, root, log=lambda *_: None)
+            os.utime(r["path"], (6000 + i, 6000 + i))
+        self.assertFalse(os.path.isfile(rw["path"]))                # the oldest zmw pack goes beyond ZOMBIE_KEEP ...
+        self.assertEqual(len([f for f in os.listdir(cache) if "-l-zmw_" in f and f.endswith(".gsm")]), codwaw.ZOMBIE_KEEP)
+        self.assertEqual(len([f for f in os.listdir(cache) if "-l-zm_" in f and f.endswith(".gsm")]), zm_left)     # ... the zm_ packs untouched
 
     def test_validate_weapons(self):
         good = os.path.join(self.d, "good.gsm")

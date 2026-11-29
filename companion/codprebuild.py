@@ -10,15 +10,15 @@ Stdlib only. Same rules as the RO / ROSE background prebuild (rosebuild.py) and 
   * ORDER (plan): the default weapon pack (with CUIM: host panel / class menu / loadscreen images), the 5 default class loadouts
     (classTable.csv: Assault, Spec Ops, Heavy Gunner, Demolitions, Sniper as the world's GsvrCodClass.LoadoutModOf requests them),
     the 4 nation packs (snd_<nation>), then the 23 MP maps in the TDM board order (mp_dome first), then Nazi Zombies (zm_asylum + the
-    Verrueckt map, cod10: zm_sumpf + the Shi No Numa map with the hellhounds; Nacht der Untoten only on demand, the German retail
-    install has no zone for it);
+    Verrueckt map, cod10: zm_sumpf + the Shi No Numa map with the hellhounds; cod11: the zombie WEAPONS pack zmw_<map> next to each
+    zm_<map>, so a wall buy / box weapon is no pack build; Nacht der Untoten only on demand, the German retail install has no zone for it);
   * PINNED: the pre-built loadout / nation / zombie packs are never dropped by WeaponBuilder.prune_loadouts (WeaponBuilder.pinned);
     the map packs were never pruned by count. Packs of OLDER converter versions (an update re-synced the converter) are deleted once
     the new converters exist (prune_stale), so a companion update does not leave 3-4 GB of dead CoD packs behind;
   * OFF: GUI setting "codwaw_prebuild" (Settings tab) -> companion --no-codwaw-prebuild; the world's own requests still build on demand.
 
 status.json "codwaw_prebuild" = public(): {enabled, ready, total, bytes, current, paused, failed, done}; the GUI's Status tab shows
-"CoD: 12 of 37 ready (1.4 GB)". Disk when all are ready: about 3.5 GB (23 maps 60-100 MB, 6 weapon packs ~70-100 MB, 4 nation packs
+"CoD: 12 of 39 ready (1.4 GB)". Disk when all are ready: about 3.5 GB (23 maps 60-100 MB, 6 weapon packs ~70-100 MB, 4 nation packs
 ~73 MB, zombie packs zm_asylum ~94 MB + zm_sumpf ~101 MB, Verrueckt ~103 MB + Shi No Numa map)."""
 import os, re, threading, time
 
@@ -41,16 +41,46 @@ def zombie_code(mapname):
     return "zm_" + mapname[len("nazi_zombie_"):]
 
 
-def plan(entry):
-    """index entry of codwaw -> [(kind, name)] in build order; kind "models" (name = the models= mod) or "map" (name = the map)."""
+def zombie_weapons_code(mapname):
+    """cod11: nazi_zombie_asylum -> zmw_asylum (the world's GsvrCodZombies.ZmwMod: every MP-twin weapon of the map in one pack, codwaw-zwd)"""
+    return "zmw_" + mapname[len("nazi_zombie_"):]
+
+
+MAX_CLASSES = 10                                # codwaw-clsp: custom classes of the player (5, 10 from prestige 1)
+
+
+def class_specs(value):
+    """codwaw-clsp: '[GSVR-REQ] codclasses=ppsh.tok.frag,mg42.colt.frag' value -> the valid loadout specs (codwaw.loadout_codes), in order,
+    without duplicates / default classes / the starter pack, at most MAX_CLASSES. Junk is dropped silently (the world log is untrusted)."""
+    out = []
+    for spec in (value or "").lower().split(",")[:MAX_CLASSES * 2]:
+        spec = spec.strip()
+        if not spec or spec in DEFAULT_CLASSES or spec in out:
+            continue
+        try:
+            if not codwaw.loadout_codes(spec) or codwaw.AUDIO_LOADOUT.match(spec):
+                continue
+        except RuntimeError:
+            continue
+        out.append(spec)
+        if len(out) >= MAX_CLASSES:
+            break
+    return out
+
+
+def plan(entry, classes=()):
+    """index entry of codwaw -> [(kind, name)] in build order; kind "models" (name = the models= mod) or "map" (name = the map).
+    classes = the player's custom class specs (codwaw-clsp, world line codclasses=): right after the default weapon pack, before the
+    default classes - the classes the player made himself are the ones he picks."""
     maps = (entry or {}).get("maps") or {}
     items = [("models", codwaw.MOD)]
+    items += [("models", codwaw.MOD + "." + c) for c in classes if c not in DEFAULT_CLASSES]
     items += [("models", codwaw.MOD + "." + c) for c in DEFAULT_CLASSES]
     items += [("models", codwaw.MOD + ".snd_" + n) for n in NATIONS]
     items += [("map", m) for m in codwaw.MAPS if m in maps]
     for z in ZOMBIE_PREBUILD:
         if z in maps:
-            items += [("models", codwaw.MOD + "." + zombie_code(z)), ("map", z)]
+            items += [("models", codwaw.MOD + "." + zombie_code(z)), ("models", codwaw.MOD + "." + zombie_weapons_code(z)), ("map", z)]
     return items
 
 
@@ -109,6 +139,18 @@ class Prebuilder:
         self.current = None         # (kind, name) building now
         self.paused = None
         self.pruned_for = None      # (map version, weapon version) prune_stale ran for
+        self.classes = []           # codwaw-clsp: the player's custom class specs (want_classes), first in the plan, pinned
+
+    def want_classes(self, value):
+        """codwaw-clsp: the world's '[GSVR-REQ] codclasses=' line (restore + every saved class change): the custom classes' packs are
+        built next (after the item running now) and pinned. -> the accepted specs."""
+        specs = class_specs(value)
+        with self.cond:
+            if specs != self.classes:
+                self.classes = specs
+                self.log(f"codwaw pre-build: {len(specs)} custom class pack(s) of the player first: {', '.join(specs) or '-'}")
+            self.cond.notify_all()
+        return specs
 
     # ---- state for status.json / the GUI
     def public(self):
@@ -138,7 +180,9 @@ class Prebuilder:
         if not ctx or ctx[0] is None or ctx[1] is None or ctx[2] is None:
             return "no-install"
         entry, wb, mc = ctx
-        items = plan(entry)
+        with self.cond:
+            classes = list(self.classes)
+        items = plan(entry, classes)
         wb.pinned = pinned_specs(items)
         vers = (getattr(mc, "version", None), getattr(wb, "version", None))
         if self.pruned_for != vers:

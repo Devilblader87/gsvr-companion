@@ -61,11 +61,11 @@ LANG_ORDER = ("english", "german", "french", "italian", "spanish", "russian", "p
 WEAPON_CONVERTER = "codwaw_pack.py"
 MAP_CONVERTER = "waw_mappack.py"
 SOURCE_FILE = "codwaw_SOURCE.txt"
-LOADOUT_CODE = re.compile(r"^[a-z0-9_]{1,12}$")
+LOADOUT_CODE = re.compile(r"^[a-z0-9_]{1,16}$")   # cod11: 16 (zmw_prototype = 13: the zombie weapons pack code zmw_<map>)
 LOADOUT_MAX_CODES = 6           # codes in one request (primary, secondary, grenades; bipod twins are added by the converter)
 LOADOUT_KEEP = 6                # loadout packs kept in the cache (~70 MB each)
 AUDIO_KEEP = 4                  # nation packs (loadout code snd_<nation>, one per nation) kept besides them
-ZOMBIE_KEEP = 2                 # zombie packs (loadout code zm_<map>) kept apart from both
+ZOMBIE_KEEP = 2                 # zombie packs (loadout code zm_<map>) kept apart from both; cod11: the zombie WEAPONS packs (zmw_<map>) are a group of their own, also ZOMBIE_KEEP
 AUDIO_LOADOUT = re.compile(r"^(snd|zm)_[a-z]+$")      # nation + zombie packs (both carry CFX1, the zombie pack replaces the nation pack in a zombie game)
 NATION_ARGS = "--fx-blood-images"   # owner decision cod6: nation packs carry the original blood images of the install's iwds (cod7: zombie packs too)
 
@@ -455,8 +455,9 @@ class WeaponBuilder:
         packs = [p for p in packs if pack_spec(p[1]) not in self.pinned]      # cod8: the pre-built packs are kept (codprebuild)
         audio = [p for p in packs if "-l-snd_" in p[1]]
         zombies = [p for p in packs if "-l-zm_" in p[1]]                           # cod7: Nazi Zombies packs apart too
-        weapons = [p for p in packs if "-l-snd_" not in p[1] and "-l-zm_" not in p[1]]
-        for _m, f in weapons[:-LOADOUT_KEEP] + audio[:-AUDIO_KEEP] + zombies[:-ZOMBIE_KEEP]:
+        zweapons = [p for p in packs if "-l-zmw_" in p[1]]                         # cod11: zombie weapons packs zmw_<map> (codwaw-zwd) apart too
+        weapons = [p for p in packs if "-l-snd_" not in p[1] and "-l-zm_" not in p[1] and "-l-zmw_" not in p[1]]
+        for _m, f in weapons[:-LOADOUT_KEEP] + audio[:-AUDIO_KEEP] + zombies[:-ZOMBIE_KEEP] + zweapons[:-ZOMBIE_KEEP]:
             if os.path.join(cache_dir, f) != keep_path:
                 try:
                     os.remove(os.path.join(cache_dir, f))

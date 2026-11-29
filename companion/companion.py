@@ -42,6 +42,7 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] next=<mod>/<map> [req=<id>]    prefetch into next slot
   [GSVR-REQ] ping=<nonce>                   echoed in status.json "ping" (liveness + log latency check)
   [GSVR-REQ] rescan                         re-run ownership + map index
+  [GSVR-REQ] codclasses=<spec>,<spec>..   CoD: the player's custom class loadouts: pre-built first + pinned (codprebuild.want_classes, codwaw-clsp)
   [GSVR-REQ] models=<mod> [req=<id>]        build/serve the weapon model+sound pack (status.json "models"); models=codwaw =
                                             the Call of Duty: World at War weapon pack (companion/codwaw.py, tools/codwaw_pack.py)
   [GSVR-REQ] map=codwaw/mp_dome [req=<id>]  CoD: WaW map as GSV3 (tools/waw_mappack.py) on /pack/current.bin like every map
@@ -564,6 +565,8 @@ class State:
                 self.ping, self.seq = cmd["ping"][:64], self.seq + 1
         if "rescan" in cmd:
             self.rescan()
+        if "codclasses" in cmd and self.codpre is not None:       # codwaw-clsp: the custom classes' packs into the CoD pre-build (codprebuild)
+            self.codpre.want_classes(cmd["codclasses"][:400])
         if "music" in cmd and cmd.get("slot") in ("a", "b"):
             with self.lock:
                 ent = self.index.get(war3.MOD)

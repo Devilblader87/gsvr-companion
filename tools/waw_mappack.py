@@ -73,7 +73,7 @@ import waw_lightgrid  # noqa: E402
 import waw_map as wm  # noqa: E402
 import waw_zombies  # noqa: E402
 
-VERSION = 11     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 12     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
@@ -107,6 +107,9 @@ VERSION = 11     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map 
 #                     in a dark room, bright in the sun, like WaW; tools/waw_lightgrid.py); worlds without CLGR support skip it
 #                     + static models without a floor texel take the grid's light at their origin (GridTexels: the outer ring of
 #                     the fallback block) instead of the constant fallback
+#                 12 (walls3, merged in codwaw-u13 with PACK_REV 16): ',name' material stubs
+#                     resolved from the zones loaded before the map (barrels, rubble, lanterns drawn); undrawable models lose their
+#                     collision; shadow-card (_gobo) surfaces leave the model collision
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -756,9 +759,35 @@ def surf_type_of_material(mi):
     return 0
 
 
-def collision(md, log, extra=(), boxes=()):
+def unresolved_model(md, xm):
+    """True when no surface of the xmodel's LOD 0 has a decodable material: every material is a ',name' stub that waw_map could not
+    resolve from the zones the game loads first (MapData.extern_material). Such a model is never drawn, so its collision must not
+    be in CLIP either (walls3: an undrawn model's collision LOD is an invisible wall). Tool-material models (clip / caulk collision
+    helpers) do not count: those are invisible in the game as well."""
+    try:
+        geo = xmodel_lod_geom(md, xm, 0)
+    except Exception:                                          # noqa: BLE001 - an odd model keeps its collision
+        return False
+    return bool(geo) and all(mi is None or ((mi.get("name") or ",").startswith(",") and mi.get("techset") is None) for mi, _, _ in geo)
+
+
+NO_COLLISION_PARTS = ("_gobo", "shadowcaster")    # walls3: xmodel surfaces that are never solid: the trees' sun-shadow cards
+#                                                    (mtl_pine_large_gobo: 4 x 11 m cards around foliage_cod5_tree_pine_01_large, part of its
+#                                                    collision LOD) and shadow-caster shells - invisible walls up to 7 m around every pine
+
+
+def collides(mi):
+    """False for a model surface that cannot be a wall: a shadow card / shadow caster material (NO_COLLISION_PARTS)."""
+    n = ((mi or {}).get("name") or "").lower()
+    ts = ((mi or {}).get("techset") or "").lower()
+    return not any(p in n or p in ts for p in NO_COLLISION_PARTS)
+
+
+def collision(md, log, extra=(), boxes=(), tags=None):
     """-> (verts in game units, tris [(a, b, c, surftype)], stats). Wound like the render mesh (outward normals).
-    extra = [(xmodel, origin, axis)] and boxes = [((x, y, z) size, origin, axis)] from the map script's spawncollision."""
+    extra = [(xmodel, origin, axis)] and boxes = [((x, y, z) size, origin, axis)] from the map script's spawncollision.
+    tags (a list, tools/waw_reach.py --invisible): gets one source string per triangle ("brush:<material>", "terrain:<material>",
+    "smodel:<xmodel>", "extra:<xmodel>", "box:<size>")."""
     stats = {}
     polys = []           # (points, outward normal, surftype, source)
     nb = 0
@@ -773,7 +802,7 @@ def collision(md, log, extra=(), boxes=()):
         for pi, poly in wm.brush_polys(b["planes"]):
             mn = b["mats"][pi] if pi < len(b["mats"]) else None
             st = (md.cmaterials[mn][1] >> 20) & 0x1F if mn is not None and 0 <= mn < len(md.cmaterials) else 0
-            polys.append((poly, b["planes"][pi][0], st, "brush"))
+            polys.append((poly, b["planes"][pi][0], st, "brush:" + (md.cmaterials[mn][0] if mn is not None and 0 <= mn < len(md.cmaterials) else "?")))
     stats["brushes_player_solid"] = nb
     stats["brushes_submodel_skipped"] = nsub
     stats["brush_faces"] = len(polys)
@@ -810,7 +839,7 @@ def collision(md, log, extra=(), boxes=()):
             verts.append((key[0] / 16.0, key[1] / 16.0, key[2] / 16.0))
         return i
 
-    def add_tri(A, B, C, n_out, st):
+    def add_tri(A, B, C, n_out, st, tag=None):
         a, b, c = vid(A), vid(B), vid(C)
         if a == b or b == c or a == c:
             return
@@ -820,12 +849,14 @@ def collision(md, log, extra=(), boxes=()):
         if n_out is not None and _dot(g, n_out) < 0:
             b, c = c, b
         tris.append((a, b, c, st))
+        if tags is not None:
+            tags.append(tag)
 
     for i, (poly, n, st, src) in enumerate(polys):
         if i in drop:
             continue
         for k in range(1, len(poly) - 1):
-            add_tri(poly[0], poly[k], poly[k + 1], n, st)
+            add_tri(poly[0], poly[k], poly[k + 1], n, st, src)
     stats["brush_tris"] = len(tris)
     # collision triangles (terrain / patches): surface type through the aabb trees (leaf -> partition -> material)
     part_mat = {}
@@ -865,16 +896,22 @@ def collision(md, log, extra=(), boxes=()):
             st = (md.cmaterials[m][1] >> 20) & 0x1F
         A, B, C = V[a], V[b], V[c]
         n = _cross(_sub(B, A), _sub(C, A)) if ccw_out else _cross(_sub(C, A), _sub(B, A))
-        add_tri(A, B, C, n, st)
+        add_tri(A, B, C, n, st, "terrain:" + (md.cmaterials[m][0] if m is not None and 0 <= m < len(md.cmaterials) else "?"))
     stats["collision_tris"] = len(tris) - n0
     stats["collision_tris_nonsolid_skipped"] = skipped_nonsolid
     stats["collision_tris_with_material"] = sum(1 for k in range(len(md.ctris)) if tri_mat.get(k) is not None)
     # static models: their collision LOD (XModel.collLod), placed by inverse(invScaledAxis)
     n0 = len(tris)
     nsm = 0
+    undrawn = {}
     for x in wm.items(md.c["staticModelList"]):
         xm = wm.deref(x["xmodel"])
         if not isinstance(xm, dict) or not (xm["contents"] & wm.PLAYER_SOLID) or xm["collLod"] < 0:
+            continue
+        if id(xm) not in undrawn:
+            undrawn[id(xm)] = unresolved_model(md, xm)
+        if undrawn[id(xm)]:
+            stats["static_models_undrawn_skipped"] = stats.get("static_models_undrawn_skipped", 0) + 1
             continue
         m = inv3(x["invScaledAxis"])
         if m is None:
@@ -882,24 +919,33 @@ def collision(md, log, extra=(), boxes=()):
         nsm += 1
         o = x["origin"]
         for mi, vs, ts in xmodel_lod_geom(md, xm, min(xm["collLod"], xm["numLods"] - 1)):
+            if not collides(mi):
+                stats["model_surfaces_no_collision"] = stats.get("model_surfaces_no_collision", 0) + 1
+                continue
             st = surf_type_of_material(mi)
             P = [place(o, m, 1.0, p) for p, _, _ in vs]
             N = [rot(m, nn) for _, _, nn in vs]
             for a, b, c in ts:
                 nn = (N[a][0] + N[b][0] + N[c][0], N[a][1] + N[b][1] + N[c][1], N[a][2] + N[b][2] + N[c][2])
-                add_tri(P[a], P[b], P[c], nn, st)
+                add_tri(P[a], P[b], P[c], nn, st, "smodel:" + str(wm.kstr(xm["name"])))
     stats["static_models_with_collision"] = nsm
     stats["static_model_tris"] = len(tris) - n0
     # map script spawncollision(): the named collision xmodel (its collision LOD, else LOD 0), or a box from the name
     n0 = len(tris)
     for xm, o, ax in extra:
+        if not str(xm.get("name") or "").startswith("collision_") and unresolved_model(md, xm):
+            stats["props_undrawn_skipped"] = stats.get("props_undrawn_skipped", 0) + 1
+            continue
         lod = xm["collLod"] if 0 <= xm.get("collLod", -1) < xm["numLods"] else 0
         for mi, vs, ts in xmodel_lod_geom(md, xm, lod):
+            if not collides(mi):
+                stats["model_surfaces_no_collision"] = stats.get("model_surfaces_no_collision", 0) + 1
+                continue
             P = [place(o, ax, 1.0, p) for p, _, _ in vs]
             N = [rot(ax, nn) for _, _, nn in vs]
             for a, b, c in ts:
                 nn = (N[a][0] + N[b][0] + N[c][0], N[a][1] + N[b][1] + N[c][1], N[a][2] + N[b][2] + N[c][2])
-                add_tri(P[a], P[b], P[c], nn, surf_type_of_material(mi))
+                add_tri(P[a], P[b], P[c], nn, surf_type_of_material(mi), "extra:" + str(wm.kstr(xm["name"])))
     for (sx, sy, sz), o, ax in boxes:
         hx, hy = sx / 2.0, sy / 2.0
         hz = sz / 2.0
@@ -909,8 +955,8 @@ def collision(md, log, extra=(), boxes=()):
             A, B, C, D = (c[k] for k in q)
             mid = tuple((A[k] + C[k]) / 2.0 for k in range(3))
             n = _sub(mid, ctr)
-            add_tri(A, B, C, n, 0)
-            add_tri(A, C, D, n, 0)
+            add_tri(A, B, C, n, 0, "box:%dx%dx%d" % (sx, sy, sz))
+            add_tri(A, C, D, n, 0, "box:%dx%dx%d" % (sx, sy, sz))
     stats["script_collision"] = {"models": len(extra), "boxes": len(boxes), "tris": len(tris) - n0}
     stats["total_tris"] = len(tris)
     stats["verts"] = len(verts)

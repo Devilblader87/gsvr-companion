@@ -110,6 +110,33 @@ def material_state(m):
     return out
 
 
+EXTERN_ZONES = ("localized_common_mp", "localized_code_post_gfx_mp", "patch_mp", "common_mp", "code_post_gfx_mp")
+
+
+def extern_materials(path, cache=None):
+    """{material name: Material dict} of every full (non-stub) Material in a fastfile (top-level and nested in its assets)."""
+    import waw_ff
+    _, u = waw_ff.load_zone(path, cache)
+    w = wz.Walker(u)
+    w.walk()
+    out, seen = {}, set()
+    todo = [obj for _, obj, _ in w.assets]
+    while todo:
+        o = todo.pop()
+        if isinstance(o, dict):
+            if id(o) in seen:
+                continue
+            seen.add(id(o))
+            if "techniqueSet" in o and isinstance(o.get("info"), dict):
+                n = kstr(o["info"].get("name"))
+                if n and not n.startswith(","):
+                    out.setdefault(n, o)
+            todo.extend(o.values())
+        elif isinstance(o, list):
+            todo.extend(o)
+    return out
+
+
 def unpack_unit_vec(v):
     x, y, z, w = v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF
     s = (w + 192.0) / 32385.0
@@ -330,8 +357,31 @@ class MapData:
              "surfaceTypeBits": info["surfaceTypeBits"], "gameFlags": info["gameFlags"], "sortKey": info["sortKey"],
              "textures": texs}
         r.update(material_state(m))
+        if (r["name"] or "").startswith(",") and r["techset"] is None and not texs:
+            ext = self.extern_material(r["name"][1:])        # walls3: ',name' = the material lives in a zone the game loads first
+            if ext is not None:
+                self._mat_cache[key] = None                  # (no recursion on a self-referencing stub)
+                r = self.material_info(ext)
         self._mat_cache[key] = r
         return r
+
+    def extern_material(self, name):
+        """The full Material of a ',name' stub from the zones the game loads before a map (EXTERN_ZONES, smallest first, each walked
+        only when a stub is still unresolved) - or None. walls3: mp_nachtfeuer's 214 black barrels (mc/mtl_static_seelow_blackbarrel,
+        localized_common_mp), mp_roundhouse's 853 brick rubble clumps (mc/mtl_fx_dest_atlas, localized_code_post_gfx_mp), the lanterns /
+        mp_drum's fence (mc/lambert1 = the plain grey material, common_mp) were never drawn, but their collision LODs were in CLIP."""
+        if not hasattr(self, "_extern"):
+            self._extern, self._extern_zones = {}, list(EXTERN_ZONES)
+        while name not in self._extern and self._extern_zones:
+            zn = self._extern_zones.pop(0)
+            path = os.path.join(os.path.dirname(os.path.abspath(self.ff)), zn + ".ff")
+            if not os.path.exists(path):
+                continue
+            try:
+                self._extern.update((n, m) for n, m in extern_materials(path, self.cache).items() if n not in self._extern)
+            except Exception as e:                           # noqa: BLE001 - an unreadable zone only leaves the stubs undrawn
+                self.log(f"  extern materials of {zn}: {e}")
+        return self._extern.get(name)
 
     def _decode_materials(self):
         self._mat_cache = {}

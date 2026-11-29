@@ -201,7 +201,7 @@ import waw_dogs  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 15               # 15 (codwaw-u12): codwaw-loadroom (CLRM load room props) + codwaw-watch (NATION_PROPS binoculars id 60, CMPH binocular_overlay) + codwaw-mpdogs (CZAN attack dogs + dog SAL1/CAUD) in the nation pack, every cached 14 pack rebuilt; 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 16               # 16 (codwaw-u13): codwaw-walls3 (map pack VERSION 12: external material stubs drawn, undrawable models / shadow cards out of the collision) + codwaw-zwd (zombie weapons pack zmw_<map>), every cached 15 pack rebuilt; 15 (codwaw-u12): codwaw-loadroom (CLRM load room props) + codwaw-watch (NATION_PROPS binoculars id 60, CMPH binocular_overlay) + codwaw-mpdogs (CZAN attack dogs + dog SAL1/CAUD) in the nation pack, every cached 14 pack rebuilt; 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -484,6 +484,66 @@ def zombie_of_loadout(spec):
         raise ValueError(f"unknown zombie map '{m.group(1)}' (one of {', '.join(ZOMBIE_PACK_MAPS)})")
     return ZOMBIE_PACK_MAPS[m.group(1)]
 
+
+
+# ── codwaw-zwd: the ZOMBIE WEAPONS pack (docs/zombie_pack.md "Zombie weapons pack") ──
+# models=codwaw.zmw_<map>: ONE pack with every weapon a zombie map can hand out that has an MP twin (the start pistol, the box / wall
+# weapons of level.zombie_weapons, their bipod twins, the grenade), so a buy never asks the companion for a new loadout pack (owner VR
+# test 7.6.4: a new ~100 MB loadout build per buy, "Loading weapon" for a long time). The world keeps it loaded for the whole zombie game
+# and only changes the slots (GsvrCodWeapon.zOwn). Smaller per weapon than a loadout pack, so ~24 records fit under MAX_PACK:
+#   one arms rig (ZOMBIE_ARMS, else DEFAULT_ARMS[0]; the world plays rig 0 only), the V mesh with 1 pose (the world never draws poses
+#   1-3), the sounds at 1 / ZMW_RATE_DIV rate, no killstreak / dog sounds, no target dummies / tanks (not in a zombie game); the colour
+#   textures step down ZMW_PX_STEPS until the pack fits (the menu images give way first, as in a loadout pack).
+ZMW_CODE = re.compile(r"^zmw_([a-z]+)$")
+ZMW_RATE_DIV = 2
+ZMW_VIEW_POSES = 1
+ZMW_PX_STEPS = (256, 128)
+
+
+def zmw_of_loadout(spec):
+    """'zmw_asylum' -> 'nazi_zombie_asylum'; None for any other loadout; ValueError for an unknown zombie map."""
+    m = ZMW_CODE.match((spec or "").lower())
+    if not m:
+        return None
+    if m.group(1) not in ZOMBIE_PACK_MAPS:
+        raise ValueError(f"unknown zombie map '{m.group(1)}' (one of {', '.join(ZOMBIE_PACK_MAPS)})")
+    return ZOMBIE_PACK_MAPS[m.group(1)]
+
+
+def zmw_weapon_files(rules, start="colt"):
+    """level.zombie_weapons rows (waw_zombies.weapon_rules) + the start pistol -> the MP weapon files of the zombie weapons pack in
+    pack order: the start pistol first, then every row's MP twin (waw_zombies.MP_TWIN code) in rule order, an LMG's bipod twin right
+    after it, duplicates dropped (m1garand_gl_zombie and m1garand share gar). Rows without an MP twin (ray gun, panzerschrek,
+    flamethrower, molotov, betty) stay in the zombie pack."""
+    out = []
+    codes = [waw_zombies.MP_TWIN.get(start, "")] + [r.get("mp", "") for r in rules]
+    for c in codes:
+        f = FILE_OF.get(c) if c else None
+        if not f:
+            continue
+        for w in (f, BIPOD_TWINS.get(f)):
+            if w and w not in out:
+                out.append(w)
+    if len(out) > MAX_WEAPONS:
+        raise ValueError(f"zombie weapons pack: {len(out)} weapon records (the loader has {MAX_WEAPONS} ids)")
+    return out
+
+
+def zmw_rules(zone_dir, zmap):
+    """(level.zombie_weapons rows, start pistol) of a zombie map zone (+ its _patch.ff scripts, as Builder.zombie_weapons reads them)."""
+    w = open_walker(os.path.join(zone_dir, zmap + ".ff"))
+    raw = waw_zombies.rawfiles_of(w.u, w)
+    ppatch = os.path.join(zone_dir, zmap + "_patch.ff")
+    if os.path.isfile(ppatch):
+        try:
+            pw = open_walker(ppatch)
+            raw.update(waw_zombies.rawfiles_of(pw.u, pw))
+        except Exception as ex:      # noqa: BLE001 - the map zone's own scripts are used then
+            log(f"{zmap}_patch.ff unreadable ({ex})")
+    wdefs = waw_zombies.weapon_defs(w)
+    rules = waw_zombies.weapon_rules(raw, zmap, [], wdefs)
+    m = waw_zombies.LSP.search(waw_zombies.strip_gsc(raw.get("maps/_zombiemode.gsc", "")))
+    return rules, (m.group(1) if m else "colt")
 
 # ── codwaw-zweap: the zombie pack's weapons (docs/zombie_pack.md "Weapons") ──
 ZOMBIE_TEDDY_WID = 10          # the box's teddy bear (zombie_teddybear, the joker that moves the box): world model only
@@ -1721,6 +1781,41 @@ def nation_builder(game_root, lang="auto", zone_dir=None, body_anims=True, fx=Tr
                    body_anims=body_anims, rate_div=AUDIO_RATE_DIV, streams=True, fx=fx, fx_blood_images=fx_blood_images)
 
 
+def build_zmw(game_root, lang, zone_dir, zmap, out, impacts=("small", "large"), px_steps=ZMW_PX_STEPS, max_clip_s=6.0):
+    """The ZOMBIE WEAPONS pack of one zombie map (models=codwaw.zmw_<map>, docs/zombie_pack.md "Zombie weapons pack"): a loadout pack of
+    zmw_weapon_files (every MP-twin weapon the map hands out) on one arms rig, 1 V pose, sounds at 1 / ZMW_RATE_DIV, no killstreak
+    sounds / dummies / tanks; the colour textures step down px_steps until it fits MAX_PACK. -> the build statistics (+ zombieMap,
+    maxPx, arms, weaponFiles)."""
+    probe = Builder(game_root, lang, zone_dir, (), ())
+    rules, start = zmw_rules(probe.zone_dir, zmap)
+    files = zmw_weapon_files(rules, start)
+    log(f"zombie weapons pack {zmap}: start {start}, {len(files)} weapon records: {', '.join(files)}")
+    arms_try = [ZOMBIE_ARMS[0], DEFAULT_ARMS[0]]
+    last = None
+    for i, px in enumerate(px_steps):
+        for arm in list(arms_try):
+            bd = Builder(game_root, lang, zone_dir, files, (arm,), px, max_clip_s, impacts, (), (), False, rate_div=ZMW_RATE_DIV, fx=False)
+            bd.view_poses = ZMW_VIEW_POSES
+            bd.streaks_on = False
+            try:
+                st = bd.run(out)
+            except FileNotFoundError as ex:
+                if "arms model" in str(ex) and arm != arms_try[-1]:
+                    log(f"zombie weapons pack: {ex} - trying {arms_try[-1]}")
+                    arms_try = [arms_try[-1]]
+                    continue
+                raise
+            except ValueError as ex:
+                if "pack too large" not in str(ex) or i == len(px_steps) - 1:
+                    raise
+                log(f"zombie weapons pack at {px} px: {ex} - stepping down")
+                last = ex
+                break
+            st.update({"zombieMap": zmap, "maxPx": px, "arms": arm, "weaponFiles": files, "start": start})
+            return st
+    raise last or ValueError("zombie weapons pack: no build")
+
+
 class _FxSubset:
     """the FX-relevant assets of a walker (by_name only: FxEffectDef / Material / WeaponDef), so the big walker can be freed"""
 
@@ -1766,6 +1861,8 @@ class Builder:
         self.room_on = True           # nation pack: CLRM, the load room props of mp_dome (codwaw-loadroom, tools/waw_room.py)
         self.dogs_on = True           # nation pack: the killstreak attack dogs (CZAN + meshes, codwaw-mpdogs, docs/nation_pack.md)
         self.dog_czan, self.dog_pending = None, []
+        self.view_poses = 4           # V mesh poses (zombie weapons pack ZMW_VIEW_POSES: the world never draws poses 1-3)
+        self.streaks_on = True        # weapon pack: the killstreak / dog sounds + leader dialog (zombie weapons pack: off)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
@@ -2066,9 +2163,9 @@ class Builder:
             progress("weapons", wi, len(self.weapon_names))
             weapons.append(self.weapon(wn, wi, wdf, arms, arms_mesh, events, csk))
         progress("weapons", len(self.weapon_names), len(self.weapon_names))
-        for nm in EXTRA_ALIASES + STREAK_ALIASES:
+        for nm in EXTRA_ALIASES + (STREAK_ALIASES if self.streaks_on else ()):
             self.alias(nm)
-        for vo in STREAK_VOICES:
+        for vo in STREAK_VOICES if self.streaks_on else ():
             for dl in STREAK_DIALOG:
                 self.alias(vo + dl)
         for kind in self.impacts:
@@ -3342,7 +3439,7 @@ class Builder:
         poses = [at(slot_anim.get(SLOT_OF["idle"]), 0.0), at(slot_anim.get(SLOT_OF["fire"]), 1.0 / FPS),
                  at(rel, snd[0] if snd else rdur * 0.35), at(rel, snd[-1] if snd else rdur * 0.7)]
         mi = -1
-        for k, world in enumerate(poses):
+        for k, world in enumerate(poses[:max(1, self.view_poses)]):     # zombie weapons pack: 1 (the world never draws V poses 1-3)
             mats = skin_mats(world, bind)
             surfs = [(s,) + skin_surface(s, mats, off) for s, off in parts]
             if k == 0:
@@ -3486,6 +3583,8 @@ def main(argv=None):
                                    "snd_<nation>")
     b.add_argument("--zombies", help="build the NAZI ZOMBIES pack of one zombie map instead (asylum / nazi_zombie_asylum, sumpf): zombie "
                                      "sounds + body anims (CZAN) + footsteps + CFX1; also the loadout code zm_<map>")
+    b.add_argument("--zombie-weapons", help="build the ZOMBIE WEAPONS pack of one zombie map instead (asylum, sumpf): every weapon with an "
+                                            "MP twin the map hands out, in one pack (docs/zombie_pack.md); also the loadout code zmw_<map>")
     b.add_argument("--voices", type=int, default=AUDIO_VOICES, help="audio pack: battle chatter voices of the nation")
     b.add_argument("--fx", default="all", help="nation pack: the game's own effects (CFX1): all or none")
     b.add_argument("--fx-blood-images", action="store_true",
@@ -3517,6 +3616,14 @@ def main(argv=None):
             bd = nation_builder(a.game_root, a.lang, a.zone_dir, body_anims=False, fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
             bd.equip_on = a.equipment != "none"
             st = bd.run_zombies(a.out, zmap)
+            if a.stats:
+                with open(a.stats, "w") as fh:
+                    json.dump(st, fh, indent=1)
+            return 0
+        zwm = a.zombie_weapons or (zmw_of_loadout(a.loadout) if a.loadout else None)
+        if zwm:
+            imp = () if a.impacts in ("", "none") else tuple(x for x in a.impacts.split(",") if x)
+            st = build_zmw(a.game_root, a.lang, a.zone_dir, ZOMBIE_PACK_MAPS.get(zwm, zwm), a.out, imp, max_clip_s=a.max_clip_s)
             if a.stats:
                 with open(a.stats, "w") as fh:
                     json.dump(st, fh, indent=1)
