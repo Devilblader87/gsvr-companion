@@ -165,6 +165,10 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
   "ch/<ref>" = one challenge row of mp/challengeTable_tier1..12.csv: "tier|stateid|statid|maxval|minval|levels|level|reward|unlockRank|
   base|name|desc" (names / descriptions localized; unlockRank from rankTable column 10, -1 = never). The sounds mp_level_up /
   mp_challenge_complete are added to the nation pack's SAL1 (MPHUD_ALIASES, from the localized map zone). --mphud none leaves it out.
+"CLRM" the load room props (codwaw-loadroom, docs/load_room.md, ONLY in the nation pack; additive, no PACK_REV bump of its own): original
+  static xmodels of mp_dome.ff (waw_room.ROOM_MODELS: bunker map table, Berlin sandbag walls, Peleliu crates, ammo box, German field
+  radio + headset, lantern, tin-hat lamp) as separate meshes (Unity m, model space) + one small RGBA32 atlas (tiled blocks for repeating
+  uvs). Layout: tools/waw_room.py header. The world builds its own meshes + texture from it (GsvrCodLoadRoom). --room none leaves it out.
 """
 import argparse
 import glob
@@ -192,10 +196,12 @@ import waw_gfx  # noqa: E402
 import waw_body  # noqa: E402
 import waw_fx  # noqa: E402
 import waw_zombies  # noqa: E402
+import waw_room  # noqa: E402
+import waw_dogs  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 14               # 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 15               # 15 (codwaw-u12): codwaw-loadroom (CLRM load room props) + codwaw-watch (NATION_PROPS binoculars id 60, CMPH binocular_overlay) + codwaw-mpdogs (CZAN attack dogs + dog SAL1/CAUD) in the nation pack, every cached 14 pack rebuilt; 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -289,6 +295,15 @@ EQUIP_WEAPONS = ("frag_grenade_mp", "sticky_grenade_mp", "m8_white_smoke_mp", "m
                  "mine_bouncing_betty_mp", "signal_flare_mp")
 EQUIP_WID0 = 2
 EQUIP_MAX_PX = 256
+# ───────────── nation pack props (codwaw-watch, docs/nation_pack.md "Props") ─────────────
+# Static models of the install the world holds in the hand without a WeaponDef: (name, zone file, xmodel, fixed weapon id). The
+# binoculars of the artillery call (owner MC 2026-11-29: aimed through binoculars; WaW MP's own artillery_mp is a handheld radio) =
+# the MP map prop static_global_jap_binoculars of mp_airfield (images in the iwds), id 60 = GsvrCodStreaks.BinocWid (clear of the
+# zombie pack's ids 10.., nation pack only). Meshes as world records (meshW), textures <= EQUIP_MAX_PX. A missing zone / model only
+# costs that record (the world draws its stand-in). Needs a PACK_REV bump when merged (cached nation packs have no prop record).
+NATION_PROPS = (("binoculars", "mp_airfield.ff", "static_global_jap_binoculars", 60),)
+# plain install images of the CMPH chunk ("img/<name>" -> image name): the binocular view overlay
+MPHUD_PLAIN_IMAGES = (("binocular_overlay", 512),)
 
 
 def equip_wid(weapon):
@@ -1368,7 +1383,7 @@ CHUNKS = {"CFX1": (enc_cfx1, dec_cfx1), "CVEH": (enc_cveh, dec_cveh), "CAUD": (e
           "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
           "CUIM": (enc_cuim, dec_cuim), "CMPH": (enc_cuim, dec_cuim),
           "CNS1": (enc_cns1, dec_cns1), "CXAN": (waw_body.enc_cxan, waw_body.dec_cxan),
-          "CZAN": (waw_body.enc_cxan, waw_body.dec_cxan)}
+          "CZAN": (waw_body.enc_cxan, waw_body.dec_cxan), "CLRM": (waw_room.enc_clrm, waw_room.dec_clrm)}
 
 
 def encode(pk):
@@ -1748,6 +1763,9 @@ class Builder:
         self.equip_on = True          # nation / zombie pack: the equipment world models (EQUIP_WEAPONS, codwaw-u8)
         self.zombie_weapons_on = True  # zombie pack: the zombie weapons (codwaw-zweap: full records, box models, teddy bear, WDF1)
         self.mphud_on = True          # nation pack: CMPH, the original MP HUD pieces (PACK_REV 12, codwaw-mphud)
+        self.room_on = True           # nation pack: CLRM, the load room props of mp_dome (codwaw-loadroom, tools/waw_room.py)
+        self.dogs_on = True           # nation pack: the killstreak attack dogs (CZAN + meshes, codwaw-mpdogs, docs/nation_pack.md)
+        self.dog_czan, self.dog_pending = None, []
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
@@ -2201,6 +2219,77 @@ class Builder:
         log(f"equipment models: {', '.join(r['name'] + ' (' + str(r['verts']) + ' v)' for r in recs) or 'none'}")
         return recs, eq
 
+    def room(self):
+        """codwaw-loadroom: CLRM = the load room's props (waw_room.ROOM_MODELS, static xmodels of mp_dome.ff with their colour maps from
+        the iwds, tiled blocks in their own small atlas), or None (--room none / no mp_dome zone / no model)."""
+        if not self.room_on:
+            return None
+        p = os.path.join(self.zone_dir, waw_room.ROOM_ZONE + ".ff")
+        if not os.path.isfile(p):
+            log(f"load room: no {waw_room.ROOM_ZONE}.ff in {self.zone_dir}")
+            return None
+        if not getattr(self, "iwi", None):
+            self.iwi = waw_tex.iwi_index(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {}
+
+        def read_tex(name, max_px):
+            k = name.lower()
+            if k not in self.iwi:
+                return None
+            try:
+                b = waw_tex.read_iwi(self.iwi, k)
+                lv = waw_tex.level_for(waw_iwd.iwi_header(b), max_px)
+                _, w, h, rgba = waw_tex.decode_mip(b, lv)
+            except Exception as ex:      # noqa: BLE001 - a broken image only costs its texture
+                log(f"load room texture {name}: {ex}")
+                return None
+            return w, h, bytes(rgba)
+        try:
+            w = open_walker(p)
+            raw = waw_room.build_props(w, read_tex, X.model_from_zone, u_pos, u_dir, winding, pack_atlas, log)
+            o = waw_room.finish_clrm(raw, pack_atlas)
+        except Exception as ex:          # noqa: BLE001 - the room then uses the world's stand-in geometry
+            log(f"load room: {type(ex).__name__}: {ex}")
+            return None
+        if o is not None:
+            log(f"load room props: {len(o['props'])} models, {sum(len(q['pos']) // 3 for q in o['props'])} verts, atlas {o['texW']}x{o['texH']}")
+        return o
+
+    def nation_props(self):
+        """codwaw-watch: NATION_PROPS (static xmodels of the install, e.g. the binoculars) -> (weapon records, pending meshes) in the
+        layout of equipment(): meshW indexes the returned mesh list (the caller shifts it). Each prop zone is walked once and freed."""
+        if not self.equip_on:
+            return [], []
+        if not getattr(self, "iwi", None):
+            self.iwi = waw_tex.iwi_index(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {}
+        keep, keep_tex = self.meshes, self.mesh_tex
+        self.meshes, self.mesh_tex = [], True
+        recs = []
+        try:
+            for name, zf, xm, wid in NATION_PROPS:
+                pth = os.path.join(self.zone_dir, zf)
+                if not os.path.isfile(pth):
+                    log(f"prop {name}: {zf} not found")
+                    continue
+                try:
+                    w = open_walker(pth)
+                    model = X.model_from_zone(w, xm)
+                    del w
+                    mi = self.add_mesh(K_W, wid, [(s, s["pos"], s["nrm"]) for s in model["lods"][0]["surfs"]], EQUIP_MAX_PX)
+                except Exception as ex:      # noqa: BLE001 - one broken prop only costs its record
+                    log(f"prop {name}: {type(ex).__name__}: {ex}")
+                    continue
+                if mi < 0:
+                    continue
+                recs.append({"id": wid, "name": "prop_" + name, "meshP": -1, "meshW": mi, "meshV": -1, "sounds": [-1] * 10, "ev0": 0,
+                             "nev": 0, "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0),
+                             "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0, "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0),
+                             "model": xm, "verts": len(self.meshes[mi]["texkeys"])})
+            pm = self.meshes
+        finally:
+            self.meshes, self.mesh_tex = keep, keep_tex
+        log(f"nation props: {', '.join(r['name'] + ' (' + str(r['verts']) + ' v)' for r in recs) or 'none'}")
+        return recs, pm
+
     def finish_meshes(self):
         """Pending self.meshes -> (GSM1 atlas dict, meshes with atlas UVs) for the nation pack: the 8 x 8 white atlas when no mesh
         has a texture (--equipment none / no models), else pack_atlas of self.textures."""
@@ -2270,6 +2359,8 @@ class Builder:
                 cxan = None
             finally:
                 self.soldiers, self.mesh_tex, self.meshes = [], True, keep
+            if self.dogs_on:
+                self.dog_czan, self.dog_pending = self.nation_dogs()
         progress("body", 1, 2)
         if self.fx_on:
             for zn in VEHICLE_ZONES:
@@ -2284,6 +2375,64 @@ class Builder:
         progress("body", 2, 2)
         self.zw = None
         return cxan, cfx, dums
+
+    def nation_dogs(self):
+        """codwaw-mpdogs: the killstreak attack dogs (maps/mp/_dogs.gsc friendlyDogModel / enemyDogModel) as skinned soldiers on the renamed
+        dog skeleton (waw_dogs.DOG_PREFIX) in a CZAN chunk + the dog clips (waw_dogs.DOG_CLIPS). The meshes are added by run_audio (they
+        need self.meshes to hold the placeholder first): -> (CZAN chunk dict with sold.mesh -1, pending [{model, team, surfs}])."""
+        w = self.zw
+        try:
+            raw = waw_zombies.rawfiles_of(w.u, w)
+            have = lambda n: ("XModel", n) in w.by_name or ("XModel", "," + n) in w.by_name   # noqa: E731
+            soldiers, pending = [], []
+            for team, dn in enumerate(waw_dogs.dog_models(raw)):
+                try:
+                    dm = X.model_from_zone(w, dn) if have(dn) else None
+                except (KeyError, ValueError) as ex:
+                    log(f"dog model {dn}: {ex}")
+                    dm = None
+                if not dm:
+                    log(f"dog {dn}: not in common_mp, skipped")
+                    continue
+                dm = dict(dm)
+                dm["bones"] = [dict(b, name=waw_dogs.DOG_PREFIX + b["name"]) for b in dm["bones"]]
+                rig = waw_pose.build_rig([(dm, None)])
+                rig["models"].append(({"name": "", "bones": [], "lods": [{"surfs": []}]}, len(rig["bones"])))   # part_of: all body
+                world = waw_pose.pose(rig, None)
+                mats = skin_mats(world, waw_pose.bind_world(rig))
+                surfs = [(sf,) + skin_surface(sf, mats, 0) for sf in dm["lods"][0]["surfs"]]
+                nv = sum(len(sf["uv"]) for sf, _p, _n in surfs)
+                soldiers.append({"dummy": len(pending), "mesh": -1, "rig": rig, "world0": world, "vertCount": nv})
+                pending.append({"model": dn, "team": team, "surfs": surfs, "verts": nv})
+            if not soldiers:
+                return None, []
+            czan = waw_body.build(w, soldiers, log, clips=waw_dogs.DOG_CLIPS,
+                                  speeds=lambda an: waw_zombies.root_speed(w.by_name[("XAnimParts", an)]) * waw_zombies.INCH,
+                                  bone_prefix=waw_dogs.dog_clip)
+            return czan, pending
+        except Exception as ex:      # noqa: BLE001 - a failure only costs the dog bodies (the world keeps its stand-ins)
+            log(f"attack dogs: CZAN left out ({type(ex).__name__}: {ex})")
+            return None, []
+
+    def add_dogs(self):
+        """run_audio: the pending dog meshes (kind 9, textures <= waw_dogs.DOG_MAX_PX in the pack atlas) -> CAUD dog list; sets sold.mesh."""
+        out = []
+        if not self.dog_czan:
+            return out
+        try:
+            for k, d in enumerate(self.dog_pending):
+                mi = self.add_mesh(K_DUMMY, -1, d["surfs"], waw_dogs.DOG_MAX_PX)
+                if mi < 0 or len(self.meshes[mi]["texkeys"]) != d["verts"]:
+                    raise ValueError(f"dog {d['model']}: mesh vertices")
+                self.dog_czan["soldiers"][k]["mesh"] = mi
+                out.append({"model": d["model"], "team": d["team"], "soldier": k, "verts": d["verts"], "mesh": mi})
+                log(f"attack dog {d['model']}: {d['verts']} verts, mesh {mi}")
+        except Exception as ex:      # noqa: BLE001
+            log(f"attack dogs left out ({type(ex).__name__}: {ex})")
+            self.dog_czan = None
+            out = []
+        self.dog_pending = []
+        return out
 
     def mphud(self):
         """CMPH (PACK_REV 12, docs/codwaw_mphud.md): kill icons, hardpoint images, rank names, popup / notify texts, challenge tables of the
@@ -2340,6 +2489,10 @@ class Builder:
             if im:
                 strs.append(("kmat/" + m, im))
                 want[im] = max(want.get(im, 0), MPHUD_SPECIAL_PX)
+        for nm, px in MPHUD_PLAIN_IMAGES:               # codwaw-watch: plain install images (the binocular overlay)
+            if nm in iwi:
+                strs.append(("img/" + nm, nm))
+                want[nm] = max(want.get(nm, 0), px)
         for hp in MPHUD_HARDPOINTS:
             ki, hi = hp_mats.get(hp, (None, None))
             im = img_of(ki) or img_of(hi)
@@ -2380,7 +2533,10 @@ class Builder:
         progress("zone", 0, 3)
         self.use_zone(os.path.join(self.zone_dir, "common_mp.ff"))
         eq_recs, eq_meshes = self.equipment()          # codwaw-u8: the gear's world models (EQUIP_WEAPONS)
-        want_common = audio_common_aliases()
+        pr_recs, pr_meshes = self.nation_props()       # codwaw-watch: the binoculars (NATION_PROPS), after the gear's meshes
+        eq_recs = eq_recs + [dict(r, meshW=r["meshW"] + len(eq_meshes)) for r in pr_recs]
+        eq_meshes = eq_meshes + pr_meshes
+        want_common = audio_common_aliases() + (list(waw_dogs.sound_aliases()) if self.dogs_on else [])      # codwaw-mpdogs: the dog sounds
         for nm in want_common:
             if self.alias(nm) < 0:
                 self.alias_missing.append(nm)
@@ -2405,6 +2561,7 @@ class Builder:
         progress("zone", 3, 3)
         progress("sounds", 1, 1)
         cxan, cfx, dums = self.nation_extras()
+        clrm = self.room()                             # codwaw-loadroom: the load room's props (CLRM)
         mph = self.mphud() if self.mphud_on else None
         if mph is not None and not (mph["images"] or mph["strings"]):
             mph = None
@@ -2415,18 +2572,21 @@ class Builder:
                  "poses": [([(0.0, 0.0, 0.0), (0.001, 0.0, 0.0), (0.0, 0.001, 0.0)], [(0.0, 0.0, 1.0)] * 3)]}
         self.meshes = [place]
         eq_recs, eq_list = self.add_equipment(eq_recs, eq_meshes)
+        dog_list = self.add_dogs()
         atlas_pk, meshes = self.finish_meshes()
         csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]), "vweight": _f([]),
                "tex": _f([])}
         caud = {"version": 1, "nation": nation, "voices": min(voices, nvo), "rateDiv": self.rate_div, "zone": zone,
                 "surfaces": list(AUDIO_SURFACES), "pack": "nation", "packRev": PACK_REV,
-                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CFX1"] if cfx else []) + (["CMPH"] if mph else []), "dummies": dums,
-                "equipment": eq_list}
+                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CZAN"] if self.dog_czan else []) + (["CFX1"] if cfx else [])
+                + (["CMPH"] if mph else []) + (["CLRM"] if clrm else []), "dummies": dums, "equipment": eq_list, "dogs": dog_list,
+                "room": [{"model": q["name"], "verts": len(q["pos"]) // 3} for q in clrm["props"]] if clrm else []}
         pk = {"flags": 1, "atlas": atlas_pk, "weapons": [w] + eq_recs, "meshes": meshes,
               "sounds": self.sounds, "events": [],
               "chunks": [("CSK1", csk), ("WDF1", {"rows": [], "cols": [], "val": _f([])}),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
-              + ([("CXAN", cxan)] if cxan else []) + ([("CFX1", cfx)] if cfx else []) + ([("CMPH", mph)] if mph else [])}
+              + ([("CXAN", cxan)] if cxan else []) + ([("CZAN", self.dog_czan)] if self.dog_czan else [])
+              + ([("CFX1", cfx)] if cfx else []) + ([("CMPH", mph)] if mph else []) + ([("CLRM", clrm)] if clrm else [])}
         progress("write", 0, 1)
         data = encode(pk)
         for fh_ in (512, 256):
@@ -2456,6 +2616,10 @@ class Builder:
                       "fx": dict(getattr(self, "stats_fx", {}) or {}, bytes=len(waw_fx.enc_cfx1(cfx)) if cfx else 0),
                       "equipment": eq_list, "atlas": [atlas_pk["w"], atlas_pk["h"]], "atlasBytes": len(atlas_pk["data"]),
                       "mphud": dict(getattr(self, "stats_mphud", {}) or {}) if mph else {},
+                      "room": {"props": len(clrm["props"]), "texW": clrm["texW"], "texH": clrm["texH"],
+                               "bytes": len(waw_room.enc_clrm(clrm))} if clrm else {},
+                      "dogs": dog_list, "dogClips": len([c for c in self.dog_czan["clips"] if c["frames"]]) if self.dog_czan else 0,
+                      "dogBytes": len(waw_body.enc_cxan(self.dog_czan, lambda s_: (0, 0))) if self.dog_czan else 0,
                       "seconds": round(time.time() - t0, 1)}
         log(f"{out}: nation pack {nation}: CXAN {self.stats['cxanBytes'] / 1e6:.2f} MB ({self.stats['bodyClips']} clips), "
             f"CFX1 {self.stats['fx']['bytes'] / 1e6:.2f} MB; audio (voices of {zone}, {caud['voices']} chatter voices): {len(self.aliases)} aliases / "
@@ -3331,6 +3495,9 @@ def main(argv=None):
                                                        "fixed ids 2..9): all or none")
     b.add_argument("--mphud", default="all", help="nation pack: CMPH, the original MP HUD pieces (kill icons, hardpoint images, rank names, "
                                                  "score popup / rank-up / killstreak texts, challenge tables): all or none")
+    b.add_argument("--room", default="all", help="nation pack: CLRM, the load room props (original mp_dome xmodels: map table, sandbags, "
+                                                "crates, radio, lantern, lamp; tools/waw_room.py): all or none")
+    b.add_argument("--dogs", default="all", help="nation pack: the killstreak attack dogs (CZAN + meshes + sounds, codwaw-mpdogs): all or none")
     b.add_argument("--stats", help="write the build statistics as JSON here")
     b.add_argument("out")
     sp.add_parser("catalog", help="print the weapon catalogue (codes, classes, families, bipod twins) as JSON")
@@ -3360,6 +3527,8 @@ def main(argv=None):
                                 fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
             bd.equip_on = a.equipment != "none"
             bd.mphud_on = a.mphud != "none"
+            bd.room_on = a.room != "none"
+            bd.dogs_on = a.dogs != "none"
             st = bd.run_audio(a.out, nation, a.voices)
             if a.stats:
                 with open(a.stats, "w") as fh:

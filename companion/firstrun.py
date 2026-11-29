@@ -443,29 +443,38 @@ def world_rows(entries, st, running):
     return out
 
 
+def _num(v, kind=int):
+    """a number from status.json, 0 for anything else (a status line must never raise: cod9b)"""
+    try:
+        return kind(v or 0)
+    except (TypeError, ValueError):
+        return kind(0)
+
+
 def codwaw_prebuild_text(st):
     """Status tab / simple view "Call of Duty" line of the CoD background pre-build (status.json "codwaw_prebuild", companion/codprebuild.py):
     "CoD: 12 of 35 ready (1.4 GB) - building mp_castle"; "" = no CoD install / companion without the pre-build."""
     p = (st or {}).get("codwaw_prebuild")
-    if not isinstance(p, dict) or not (st.get("ownership") or {}).get("codwaw"):
+    own = st.get("ownership") if isinstance(p, dict) else None
+    if not isinstance(p, dict) or not isinstance(own, dict) or not own.get("codwaw"):
         return ""
     if not p.get("enabled"):
         return tr("cod.pre_off")
-    total = int(p.get("total") or 0)
+    total = _num(p.get("total"))
     if total <= 0:
         return ""
-    gb = "%.1f" % (float(p.get("bytes") or 0) / (1 << 30))
+    gb = "%.1f" % (_num(p.get("bytes"), float) / (1 << 30))
     if p.get("done"):
         return tr("cod.pre_done", b=total, gb=gb)
-    txt = tr("cod.pre_progress", a=int(p.get("ready") or 0), b=total, gb=gb)
+    txt = tr("cod.pre_progress", a=_num(p.get("ready")), b=total, gb=gb)
     if p.get("current"):
         txt += tr("cod.pre_building", n=p["current"])
     elif p.get("paused") == "world":
         txt += tr("cod.pre_paused_world")
     elif p.get("paused") == "live":
         txt += tr("cod.pre_paused_live")
-    if p.get("failed"):
-        txt += tr("cod.pre_failed", n=int(p["failed"]))
+    if _num(p.get("failed")):
+        txt += tr("cod.pre_failed", n=_num(p.get("failed")))
     return txt
 
 

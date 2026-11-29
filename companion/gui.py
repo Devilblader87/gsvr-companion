@@ -46,6 +46,39 @@ def settings_path():
     return rosefind.settings_file()                 # one place: the companion's ROSE auto-find reads the same gui.json
 
 
+GUI_LOG_MAX = 512 * 1024
+
+
+def gui_log_path():
+    """GUI error log next to gui.json (%APPDATA%\\GSVR\\gui.log): the windowed GSVR.exe has no console, so a Tk callback error
+    used to vanish without a trace (cod9b: 'Advanced view' showed an empty window and nothing was logged anywhere)"""
+    return os.path.join(os.path.dirname(settings_path()), "gui.log")
+
+
+def write_gui_log(text, path=None):
+    """append one entry (timestamp + version + text) to gui.log; keeps one old file (gui.log.1) past GUI_LOG_MAX. Never raises."""
+    path = path or gui_log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > GUI_LOG_MAX:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write("%s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), VERSION, text.rstrip("\n")))
+    except Exception:                               # noqa: BLE001 - logging must never break the GUI
+        pass
+
+
+def log_exception(c, where, exc_info=None):
+    """one GUI error: the full traceback to gui.log, a short line to the Log tab"""
+    import traceback
+    exc_info = exc_info or sys.exc_info()
+    write_gui_log("[%s]\n%s" % (where, "".join(traceback.format_exception(*exc_info))))
+    try:
+        c.log("[gui] %s failed: %r (details: %s)" % (where, exc_info[1], gui_log_path()))
+    except Exception:                               # noqa: BLE001
+        pass
+
+
 def cache_dir(setting=""):
     """The cache folder: the user's choice (settings "cache_dir"; a bare drive root becomes <root>GSVR\\cache) or the CLI default."""
     return cachedir.resolve(setting, companion.default_cache_dir())
@@ -631,7 +664,7 @@ def status_rows(st, foreign=()):
     notes = [(tr("row.note"), tr("v.foreign_port", p=p)) for p in sorted(foreign)]
     if st is None:
         return [(tr("row.companion"), tr("v.unreachable", ports=", ".join(map(str, companion.PORT_CANDIDATES))))] + notes
-    own = st.get("ownership", {})
+    own = st.get("ownership") if isinstance(st.get("ownership"), dict) else {}
     owned = [m for m, ok in sorted(own.items()) if ok]
     rows = [(tr("row.companion"), "%s — %s" % (st.get("companion", "?"), st.get("state"))),
             (tr("row.port"), "127.0.0.1:%s" % st.get("port", "?")),
@@ -695,6 +728,8 @@ def run_gui(sim=None):
         threading.Thread(target=c.official_worlds, daemon=True).start()   # the (existing) world-list fetch, never on the Tk thread
     firstrun_ui.dpi_aware()                            # Windows: sharp text at 125-200 % (must run before the first Tk())
     root = tk.Tk()
+    # every Tk callback error (button, link, after()) into gui.log + the Log tab; Tk's default prints to stderr = nowhere in GSVR.exe
+    root.report_callback_exception = lambda *exc: log_exception(c, "tk callback", exc)
     ui_theme.set_window_icon(root)
     if sim:
         sim.attach(root)
@@ -1620,8 +1655,6 @@ def run_gui(sim=None):
     def leave_first_run():
         """'Advanced view' button: the tabs, for this session only (the next start opens the simple view again)"""
         first.hide()
-        if last_status.get("st") is not None:              # tabs were not redrawn while the simple view was on top
-            show_status(last_status["st"])
         if not c.settings.get("first_run_done"):
             c.settings.update(first_run_done=True)
             try:
@@ -1631,19 +1664,41 @@ def run_gui(sim=None):
         if i18n.lang() != built_lang:                      # language picked in the simple view: rebuild, but come back to the Advanced view
             restart_app(advanced=True)
             return
-        show_main()
-        if not adv["shown"]:                               # first time this session: ROSE row + games table (scans off the Tk thread)
-            adv["shown"] = True
-            rose_detect(silent=True)
-            ro_detect()
-        bg(lambda st=last_status.get("st"): ui_q.put(("games", c.games_view(st))))
+        # cod9b: the tabs go up FIRST. Before, the status redraw ran between first.hide() and show_main(): one exception in it
+        # (raised into a Tk callback = invisible in the windowed exe) left the window empty - the owner saw only the dark background.
+        # Every step below is guarded on its own and logged to the Log tab + gui.log; the window is never left empty.
         try:
+            show_main()
+        except Exception:                                  # noqa: BLE001
+            log_exception(c, "advanced view: show tabs")
+            try:
+                nb.pack(fill="both", expand=True)
+            except tk.TclError:
+                pass
+
+        def first_scans():
+            if not adv["shown"]:                           # first time this session: ROSE row + games table (scans off the Tk thread)
+                adv["shown"] = True
+                rose_detect(silent=True)
+                ro_detect()
+
+        def select_worlds():
             nb.select(0)                                   # Worlds tab first
-        except tk.TclError:
-            pass
-        if c.settings.get("auto_start", True) and not c.running():
-            start_bg()
-        refresh_buttons()
+
+        def autostart():
+            if c.settings.get("auto_start", True) and not c.running():
+                start_bg()
+        st0 = last_status.get("st")
+        for where, step in (("status", lambda: show_status(st0) if st0 is not None else None),   # tabs not redrawn while the simple view was on top
+                            ("rose/ro detect", first_scans),
+                            ("games", lambda: bg(lambda: ui_q.put(("games", c.games_view(st0))))),
+                            ("select tab", select_worlds),
+                            ("autostart", autostart),
+                            ("buttons", refresh_buttons)):
+            try:
+                step()
+            except Exception:                              # noqa: BLE001 - one broken part must not blank the whole view
+                log_exception(c, "advanced view: " + where)
 
     def hide_main():
         top.pack_forget()
@@ -1757,8 +1812,8 @@ def run_gui(sim=None):
     def pump_ui():
         try:
             pump_ui_inner()
-        except Exception as e:                       # noqa: BLE001 - never let one message stop the UI pump
-            c.log("[gui] ui message failed: %r" % (e,))
+        except Exception:                            # noqa: BLE001 - never let one message stop the UI pump
+            log_exception(c, "ui message")
         try:
             root.after(200, pump_ui)
         except tk.TclError:                          # window already destroyed (update install restarts the app)
