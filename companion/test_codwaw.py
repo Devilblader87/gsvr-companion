@@ -140,6 +140,14 @@ class Installs(unittest.TestCase):
         self.assertEqual(codwaw.MAPS[0], "mp_dome")
         self.assertEqual(len(set(codwaw.MAPS)), len(codwaw.MAPS))
 
+    def test_zombie_maps_in_index(self):
+        root = fake_install(os.path.join(self.d, "WaW"), lang="German", maps=("mp_dome", "nazi_zombie_asylum", "nazi_zombie_sumpf"))
+        idx = codwaw.build_index(codwaw.ownership([root]))[codwaw.MOD]
+        self.assertEqual(list(idx["maps"]), ["mp_dome", "nazi_zombie_asylum", "nazi_zombie_sumpf"])      # after MAPS, Nazi Zombies
+        self.assertEqual(idx["maps"]["nazi_zombie_asylum"]["title"], "Verr\u00fcckt")
+        self.assertEqual(idx["maps"]["nazi_zombie_sumpf"]["title"], "Shi No Numa")
+        self.assertFalse(set(codwaw.ZOMBIE_MAPS) & set(codwaw.MAPS))       # the TDM board list stays MP only
+
     def test_not_an_install(self):
         root = os.path.join(self.d, "half")
         os.makedirs(os.path.join(root, "main"))
@@ -241,6 +249,23 @@ class Converters(unittest.TestCase):
             os.utime(r["path"], (2000 + i, 2000 + i))
         self.assertTrue(os.path.isfile(ra["path"]))                 # ... and still kept: nation packs count apart (AUDIO_KEEP)
         self.assertEqual(len([f for f in os.listdir(cache) if "-l-" in f and "-l-snd_" not in f and f.endswith(".gsm")]), codwaw.LOADOUT_KEEP)
+        # cod7: the Nazi Zombies pack (codwaw docs/zombie_pack.md) rides the same route, with the original blood images, kept apart
+        rz = w.build(cache, "codwaw.zm_asylum", root, log=lambda *_: None)
+        self.assertIn("-l-zm_asylum-", rz["key"])
+        self.assertIn("--loadout zm_asylum --fx-blood-images ", open(os.path.join(self.d, "argv.log")).read().splitlines()[-1])
+        os.utime(rz["path"], (11, 11))
+        for i, code in enumerate(("tok", "nam", "wal")):
+            r = w.build(cache, "codwaw." + code, root, log=lambda *_: None)
+            os.utime(r["path"], (3000 + i, 3000 + i))
+        self.assertTrue(os.path.isfile(rz["path"]) and os.path.isfile(ra["path"]))      # loadouts never prune zombie / nation packs
+        self.assertEqual(len([f for f in os.listdir(cache) if "-l-" in f and "-l-snd_" not in f and "-l-zm_" not in f and f.endswith(".gsm")]),
+                         codwaw.LOADOUT_KEEP)
+        for i, z in enumerate(("zm_sumpf", "zm_other")):
+            r = w.build(cache, "codwaw." + z, root, log=lambda *_: None)
+            os.utime(r["path"], (4000 + i, 4000 + i))
+        self.assertFalse(os.path.isfile(rz["path"]))                # the oldest zombie pack goes beyond ZOMBIE_KEEP ...
+        self.assertTrue(os.path.isfile(ra["path"]))                 # ... the nation pack stays
+        self.assertEqual(len([f for f in os.listdir(cache) if "-l-zm_" in f and f.endswith(".gsm")]), codwaw.ZOMBIE_KEEP)
 
     def test_validate_weapons(self):
         good = os.path.join(self.d, "good.gsm")

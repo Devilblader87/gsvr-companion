@@ -275,11 +275,17 @@ def clip_frames(anim, fps=BODY_FPS, cap=LOOP_CAP_S, xfade=LOOP_XFADE_S, root_mot
 
 
 # ───────────────────────────── chunk ─────────────────────────────
-def build(zone_walker, soldiers, log=print):
+def build(zone_walker, soldiers, log=print, clips=None, root_motion=None, speeds=False):
     """soldiers: [{dummy, mesh, rig, world0 (the soldier's frame-0 pose = its mesh pose), vertCount}] (codwaw_pack.Builder.dummies)
-    -> CXAN chunk dict (or None when no soldier / no clip)."""
+    -> CXAN chunk dict (or None when no soldier / no clip).
+    clips: the (name, xanim, layer) table (default CLIPS, the MP soldier set; the Nazi Zombies pack passes waw_zombies.BODY_CLIPS);
+    root_motion(name) -> bool: which clips keep the delta part (default: the death clips); speeds: clipF[3] = the clip's root speed
+    in m/s (True: the decoded delta part's horizontal travel / duration, or a callable xanim name -> m/s; 0 in the MP CXAN, so the nation
+    packs stay byte-identical)."""
     if not soldiers:
         return None
+    clips_tab = CLIPS if clips is None else tuple(clips)
+    rm = root_motion or (lambda n: n.startswith(DEATH_PREFIX))
     canon = canonical([s["rig"] for s in soldiers])
     cb = canon["bones"]
     # vertex weights -> canonical (folded) bones
@@ -346,19 +352,19 @@ def build(zone_walker, soldiers, log=print):
             vweight.extend(ws)
         sold.append({"dummy": s["dummy"], "mesh": s["mesh"], "vertFirst": vf, "vertCount": len(vbone) - vf})
     # clips
-    ref_locals = waw_xanim.sample(waw_xanim.decode(zone_walker, CLIPS[0][1]), 0) if ("XAnimParts", CLIPS[0][1]) in zone_walker.by_name else {}
+    ref_locals = waw_xanim.sample(waw_xanim.decode(zone_walker, clips_tab[0][1]), 0) if ("XAnimParts", clips_tab[0][1]) in zone_walker.by_name else {}
     root_ci = canon["index"].get((0, TORSO_ROOT))
     tex = array("f")
     clips = []
     missing = []
-    for role, (cname, an, layer) in enumerate(CLIPS):
+    for role, (cname, an, layer) in enumerate(clips_tab):
         if ("XAnimParts", an) not in zone_walker.by_name:
             missing.append(an)
             clips.append({"name": cname, "xanim": an, "role": role, "layer": layer, "frames": 0, "texelFirst": len(tex) // 4,
                           "flags": 0, "fps": BODY_FPS, "seconds": 0.0, "srcFps": 0.0})
             continue
         a = waw_xanim.decode(zone_walker, an)
-        frames, length, loop = clip_frames(a, root_motion=cname.startswith(DEATH_PREFIX))
+        frames, length, loop = clip_frames(a, root_motion=rm(cname))
         t0 = len(tex) // 4
         for loc, root in frames:
             if layer == 1:
@@ -378,9 +384,9 @@ def build(zone_walker, soldiers, log=print):
                     tex.extend(_vec4(t, layer))
         clips.append({"name": cname, "xanim": an, "role": role, "layer": layer, "frames": len(frames), "texelFirst": t0,
                       "flags": (1 if loop else 0) | (2 if length < a["duration"] - 1e-3 else 0), "fps": BODY_FPS,
-                      "seconds": length, "srcFps": a["framerate"]})
+                      "seconds": length, "srcFps": a["framerate"], "speed": (speeds(an) if callable(speeds) else root_speed(a)) if speeds else 0.0})
     if missing:
-        log(f"CXAN: xanims not in common_mp (clip left empty): {', '.join(missing)}")
+        log(f"CXAN: xanims not in the zone (clip left empty): {', '.join(missing)}")
     if (len(tex) // 4) % 2:
         tex.extend((0.0, 0.0, 0.0, 0.0))
     att = []
@@ -393,6 +399,17 @@ def build(zone_walker, soldiers, log=print):
     log(f"CXAN: {len(sold)} soldiers, canonical {len(cb)} bones -> {nb} skin bones, {len([c for c in clips if c['frames']])} clips, "
         f"{sum(c['frames'] for c in clips)} frames @ {BODY_FPS:g} fps, {len(tex) * 4 / 1e6:.2f} MB bone texture")
     return out
+
+
+def root_speed(anim):
+    """horizontal root travel of the delta part / the clip duration, m/s (0 without a delta part or duration)"""
+    d = anim.get("delta")
+    nf, dur = anim.get("numframes") or 0, anim.get("duration") or 0.0
+    if not d or "trans" not in d or dur <= 0 or nf <= 0:
+        return 0.0
+    a = waw_xanim.sample_trans(d["trans"], 0)
+    b = waw_xanim.sample_trans(d["trans"], nf)
+    return math.hypot(b[0] - a[0], b[1] - a[1]) * INCH / dur
 
 
 def _vec4(t, layer):
@@ -429,7 +446,7 @@ def enc_cxan(o, name):
         no, nl = name(c["name"])
         _xo, xl = name(c["xanim"])
         clip.extend([c["role"], c["layer"], c["frames"], c["texelFirst"], c["flags"], no, nl, xl])
-        clipF.extend([c["fps"], c["seconds"], c["srcFps"], 0.0])
+        clipF.extend([c["fps"], c["seconds"], c["srcFps"], c.get("speed", 0.0)])
     if len(o["bind"]) != S * B * 8 or len(o["vweight"]) != 4 * len(o["vbone"]) or len(o["tex"]) % 4:
         raise ValueError("CXAN table sizes")
     tex = struct.pack(f"<{len(o['tex'])}e", *o["tex"])
@@ -483,7 +500,7 @@ def dec_cxan(p, s):
         if r[2] < 0 or r[3] < 0 or r[3] + r[2] * 2 * B > T or r[1] not in (0, 1):
             raise ValueError(f"CXAN clip {i} range")
         o["clips"].append({"role": r[0], "layer": r[1], "frames": r[2], "texelFirst": r[3], "flags": r[4], "name": s(r[5], r[6]),
-                           "xanim": s(r[5] + r[6], r[7]), "fps": f[0], "seconds": f[1], "srcFps": f[2]})
+                           "xanim": s(r[5] + r[6], r[7]), "fps": f[0], "seconds": f[1], "srcFps": f[2], "speed": f[3]})
     for a in o["attach"]:
         if not -1 <= a < B:
             raise ValueError("CXAN attach bone")

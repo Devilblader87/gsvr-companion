@@ -68,8 +68,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import waw_gfx  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_map as wm  # noqa: E402
+import waw_zombies  # noqa: E402
 
-VERSION = 9      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 10     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
@@ -96,6 +97,9 @@ VERSION = 9      # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map 
 #                     mp_makin_day's sand / grass, mp_roundhouse's floors): a blend layer wins a triangle only when it dominates every vertex (weights >= LAYER_MIN, mean >=
 #                     LAYER_DOMINANT); v5's mean > 0.5 turned every painted blend seam into hard triangles of the upper layer.
 #                     Decal / near-black layers never win; a near-black base (global_black_c) keeps the v5 rule
+#                 10: zombie maps (nazi_zombie_*, tools/waw_zombies.py; branch codwaw-zombies called it v5): CZOM rules + layout,
+#                     CZBM movable pieces, CZRG zombie rig, CZNV zombie nav, CZAN zombie body + clips (CXAN pipeline), CZAU
+#                     zombie sounds; DNAV also from GameWorldSp (SP pathnodes)
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -1217,8 +1221,9 @@ def half_rgba(w, h, px):
 
 
 def game_world_mp(md):
+    # SP maps (the zombie maps) carry the same pathnode graph in GameWorldSp
     for tn, obj, _ in md.assets:
-        if tn == "GameWorldMp" and isinstance(obj, dict):
+        if tn in ("GameWorldMp", "GameWorldSp") and isinstance(obj, dict):
             return obj
     return None
 
@@ -1583,6 +1588,12 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
             img, mode = material_color(mi)
             add_mode(names, img, mode)
             mat_of.setdefault(img, mi)
+    # zombie maps (nazi_zombie_*): rules, layout, movable pieces + the zombie rig (tools/waw_zombies.py); their images go into the atlas
+    zp = waw_zombies.plan(md, ff, name, log) if waw_zombies.is_zombie(md) else None
+    if zp:
+        for img, (mode, mi) in zp["images"].items():
+            names.setdefault(img, mode)
+            mat_of.setdefault(img, mi)
     texs, missing = load_textures(md, names, max_tex, log)
     stats["layers"] = layer_stats
     stats["water_surfaces"] = sum(1 for s in surfs if is_water(md.materials[s["mat"]]))
@@ -1766,7 +1777,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     E = len(etext)
     fixed = HEADER + V_stored * 44 + I_stored * 4 + S * LH * 4 + E + 4 + 16 * 12 + len(ctris) * 13 + len(cverts) * 12 + \
         (6 * sky_side * sky_side * 4 + 8 if faces else 0) + len(etable) * 16 + 16 * sum(len(kv) for _, kv in etable) + \
-        32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + 32
+        32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + 32 + (zp["est_bytes"] if zp else 0)
     # gfx: the detail atlas (CDET, half resolution, 3 mips) costs about a fifth of the colour atlas: fit both
     budget = max_pack - fixed - (4096 if gfx else 0)
     uniq, canon, halved, (AW, AH, apos) = fit_textures(texs, names, int(budget * 0.8) if gfx else budget, log)
@@ -1799,6 +1810,11 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         x, y, w, h = apos[canon[n]]
         rects.append((x / AW, y / AH, w / AW, h / AH))
     rect = waw_gfx.vertex_rects(rects, rimg, gfx)
+    zsecs = []
+    if zp:
+        zsecs, stats["zombies"] = waw_zombies.sections(zp, lambda img: rects[img_ids[img]] if img in img_ids else None,
+                                                     ff_.lmap_below, fallback_uv)
+        log(f"zombie sections: " + ", ".join(f"{t.decode()} {len(d) / 1e6:.2f} MB" for t, d, _ in zsecs))
 
     # ── write ──
     core = [pos.tobytes(), uv0.tobytes(), uv1.tobytes(), rect.tobytes(), idx.tobytes()] + [bytes(x) for x in levels] + \
@@ -1850,6 +1866,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         smin += b"".join(struct.pack("<i14f", remap[pi], *(M[0] + M[1] + M[2]), lmuv[0], lmuv[1]) for pi, M, lmuv in placed)
         secs.append((b"SMIN", smin, len(placed)))
     secs += gfx_secs
+    secs += zsecs
     stats["counts"] = {"V": V_exp, "I": I_exp, "tris": I_exp // 3, "world_tris": world_tris, "static_model_tris": sm_tris,
                        "clip_tris": len(ctris), "clip_verts": len(cverts), "V_stored": V_stored, "I_stored": I_stored}
     info = json.dumps({k: v for k, v in stats.items() if k != "static_models"} |

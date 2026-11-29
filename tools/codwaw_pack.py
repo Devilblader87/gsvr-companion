@@ -182,6 +182,7 @@ import waw_iwd  # noqa: E402
 import waw_gfx  # noqa: E402
 import waw_body  # noqa: E402
 import waw_fx  # noqa: E402
+import waw_zombies  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
@@ -260,8 +261,30 @@ CATALOG = (
     ("colt", "colt_mp", "pistol"), ("wal", "walther_mp", "pistol"), ("nam", "nambu_mp", "pistol"), ("tok", "tokarev_mp", "pistol"),
     ("m357", "357magnum_mp", "pistol"),
     ("frag", "frag_grenade_mp", "frag"), ("stk", "sticky_grenade_mp", "frag"), ("smk", "m8_white_smoke_mp", "smoke"),
+    # codwaw-u8: the special grenades + perk-1 items as catalogue codes (append only: the world's loadout key holds catalogue indices).
+    # A loadout record of them is a full weapon record (view rig, clips, sounds); the world's offhand gear does not ask for them in its
+    # loadout (the big loadouts are within 0.3 MB of MAX_PACK) but takes the EQUIPMENT models of the nation / zombie pack (EQUIP_WEAPONS)
+    ("mol", "molotov_mp", "smoke"), ("tab", "tabun_gas_mp", "smoke"), ("flr", "signal_flare_mp", "smoke"),
+    ("sat", "satchel_charge_mp", "equip"), ("bet", "mine_bouncing_betty_mp", "equip"),
 )
-CLASSES = ("bolt", "semi", "smg", "lmg", "shotgun", "pistol", "frag", "smoke")
+CLASSES = ("bolt", "semi", "smg", "lmg", "shotgun", "pistol", "frag", "smoke", "equip")
+# converter-only codes: the world's rack / Create-a-Class catalogue (GsvrCodClass.CatalogText) leaves them out (a class with them would
+# ask for full records and can push a big loadout over MAX_PACK); catalog() marks them gearOnly
+GEAR_ONLY = ("mol", "tab", "flr", "sat", "bet")
+# ───────────── equipment models (codwaw-u8, docs/nation_pack.md "Equipment models") ─────────────
+# The offhand gear's own WORLD models (worldModel of the MP WeaponDef, textures <= EQUIP_MAX_PX) travel in every nation pack and every
+# zombie pack as weapon records with FIXED ids: id = EQUIP_WID0 + index = 2 + GsvrCodClass.GrenadeKind (frag 0, sticky 1, smoke 2,
+# molotov 3, tabun 4, satchel 5, betty 6, flare 7), meshW only (the loader's GetMesh falls back to it for the VR hand), wdfRow -1 (the
+# nation pack's WDF1 is empty: the world maps rows to ids by the weapon file name). A loaded loadout record of the same weapon wins.
+EQUIP_WEAPONS = ("frag_grenade_mp", "sticky_grenade_mp", "m8_white_smoke_mp", "molotov_mp", "tabun_gas_mp", "satchel_charge_mp",
+                 "mine_bouncing_betty_mp", "signal_flare_mp")
+EQUIP_WID0 = 2
+EQUIP_MAX_PX = 256
+
+
+def equip_wid(weapon):
+    """Fixed weapon id of an equipment model in the nation / zombie pack ('satchel_charge_mp' -> 7), -1 = no equipment weapon."""
+    return EQUIP_WID0 + EQUIP_WEAPONS.index(weapon) if weapon in EQUIP_WEAPONS else -1
 # LMGs with a deployed-bipod weapon file: the loadout gets the twin as an extra record (WaW swaps the weapon when the bipod goes down)
 BIPOD_TWINS = {"bar_mp": "bar_bipod_mp", "type99lmg_mp": "type99lmg_bipod_mp", "dp28_mp": "dp28_bipod_mp", "mg42_mp": "mg42_bipod_mp",
                "fg42_mp": "fg42_bipod_mp", "30cal_mp": "30cal_bipod_mp"}
@@ -284,11 +307,13 @@ def family_of(weapon):
 
 
 def catalog():
-    """-> [{code, weapon, class, family, attachment, bipodTwin}] in CATALOG order (the world's rack uses the same table)."""
+    """-> [{code, weapon, class, family, attachment, bipodTwin, gearOnly}] in CATALOG order (the world's rack uses the same table
+    without the gearOnly rows, which come last)."""
     out = []
     for c, f, k in CATALOG:
         fam, att = family_of(f)
-        out.append({"code": c, "weapon": f, "class": k, "family": fam, "attachment": att, "bipodTwin": BIPOD_TWINS.get(f, "")})
+        out.append({"code": c, "weapon": f, "class": k, "family": fam, "attachment": att, "bipodTwin": BIPOD_TWINS.get(f, ""),
+                    "gearOnly": c in GEAR_ONLY})
     return out
 
 
@@ -323,7 +348,10 @@ UI_MAPS = ("mp_dome", "mp_makin", "mp_courtyard", "mp_asylum", "mp_castle", "mp_
            "mp_airfield", "mp_hangar", "mp_suburban", "mp_subway", "mp_outskirts", "mp_kneedeep", "mp_nachtfeuer", "mp_kwai",
            "mp_stalingrad", "mp_docks", "mp_drum", "mp_bgate", "mp_vodka", "mp_shrine", "mp_makin_day")
 UI_PREVIEW_PX = 256
-UI_IMAGES = (("menu_background_mp_tank_blurred", 256), ("menu_button_backing_highlight", 256), ("ui_host", 32))
+UI_IMAGES = (("menu_background_mp_tank_blurred", 256), ("menu_button_backing_highlight", 256), ("ui_host", 32),
+             ("loadscreen_zombie1", 256))
+# Nazi Zombies (docs/zombie_pack.md): the zombie maps' own loadscreen_zombie_<map> images live inline in <map>_load.ff (no iwd copy);
+# the SP zombie loading image of the iwds (loadscreen_zombie1) stands in for both on the world's loading screen
 UI_MODES = (("tdm", ("MENU_TEAM_DEATHMATCH",), ("OBJECTIVES_TDM_SCORE", "MP_OBJ_TDM_ELIMINATE_ENEMIES_SCORE")),
             ("dm", ("MENU_FREE_FOR_ALL", "MPUI_DEATHMATCH"), ("OBJECTIVES_DM_SCORE", "MP_OBJ_DM_ELIMINATE_OTHERS_SCORE")),
             ("ctf", ("MENU_CAPTURE_THE_FLAG",), ("OBJECTIVES_CTF_SCORE", "MP_CTF_OBJ_TEXT", "MENU_CTF_DESC")),
@@ -417,6 +445,20 @@ AUDIO_PARTNER = {"russian": "german", "german": "russian", "marines": "japanese"
 PAIN_ALIASES = ("player_pain_small", "breathing_hurt", "breathing_hurt_start", "breathing_better", "breathing_heartbeat", "death_gibs",
                 "land_damage", "land_damage_plr")
 AUDIO_CODE = re.compile(r"^snd_([a-z]+)$")
+# Nazi Zombies pack (docs/zombie_pack.md): loadout code zm_<map> (the companion's models=codwaw.zm_asylum) -> the SP zombie map zone
+ZOMBIE_CODE = re.compile(r"^zm_([a-z]+)$")
+ZOMBIE_PACK_MAPS = {"asylum": "nazi_zombie_asylum", "sumpf": "nazi_zombie_sumpf"}
+ZOMBIE_MAX_PX = 512            # the zombie skins are seen at arm's length: 512 px like the weapons
+
+
+def zombie_of_loadout(spec):
+    """'zm_asylum' -> 'nazi_zombie_asylum'; None for any other loadout; ValueError for an unknown zombie map."""
+    m = ZOMBIE_CODE.match((spec or "").lower())
+    if not m:
+        return None
+    if m.group(1) not in ZOMBIE_PACK_MAPS:
+        raise ValueError(f"unknown zombie map '{m.group(1)}' (one of {', '.join(ZOMBIE_PACK_MAPS)})")
+    return ZOMBIE_PACK_MAPS[m.group(1)]
 
 
 def audio_nation(nation):
@@ -1094,7 +1136,8 @@ def dec_caud(p, s):
 CHUNKS = {"CFX1": (enc_cfx1, dec_cfx1), "CVEH": (enc_cveh, dec_cveh), "CAUD": (enc_caud, dec_caud), "CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
           "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
           "CUIM": (enc_cuim, dec_cuim),
-          "CNS1": (enc_cns1, dec_cns1), "CXAN": (waw_body.enc_cxan, waw_body.dec_cxan)}
+          "CNS1": (enc_cns1, dec_cns1), "CXAN": (waw_body.enc_cxan, waw_body.dec_cxan),
+          "CZAN": (waw_body.enc_cxan, waw_body.dec_cxan)}
 
 
 def encode(pk):
@@ -1471,6 +1514,7 @@ class Builder:
         self.fx_blood_images = fx_blood_images
         self.fx_zone = None           # FX subset of the vehicle map zone (tank explosions), nation pack (run_audio)
         self.mesh_tex = True          # False: add_mesh skips the textures (nation pack: CXAN only needs the dummies' vertices)
+        self.equip_on = True          # nation / zombie pack: the equipment world models (EQUIP_WEAPONS, codwaw-u8)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
@@ -1879,6 +1923,81 @@ class Builder:
                 if isinstance(d, waw_zone.Blob):
                     self.ls_data.setdefault(str(nm).lstrip(","), d)
 
+    def equipment(self):
+        """codwaw-u8: the offhand gear's world models (EQUIP_WEAPONS) from the common_mp walker self.zw -> (weapon records, pending
+        meshes). The meshes are built apart from self.meshes (the caller appends them with add_equipment, which shifts meshW); their
+        textures (<= EQUIP_MAX_PX) go into self.textures, so they land in the pack atlas. A missing WeaponDef / model only costs that
+        record (the world then draws its stand-in)."""
+        if not self.equip_on or self.zw is None:
+            return [], []
+        if not getattr(self, "iwi", None):
+            self.iwi = waw_tex.iwi_index(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {}
+        keep, keep_tex = self.meshes, self.mesh_tex
+        self.meshes, self.mesh_tex = [], True
+        recs = []
+        try:
+            for wn in EQUIP_WEAPONS:
+                wd = self.zw.by_name.get(("WeaponDef", wn))
+                if wd is None:
+                    log(f"equipment {wn}: no WeaponDef in the zone")
+                    continue
+                try:
+                    info = waw_export.weapon_info(self.zw, wd)
+                    if not info["worldModel"]:
+                        log(f"equipment {wn}: no world model")
+                        continue
+                    world = X.model_from_zone(self.zw, info["worldModel"])
+                    hid = set(waw_export.hidden_surfaces(world, set(info["hideTags"])))
+                    mi = self.add_mesh(K_W, equip_wid(wn), [(s, s["pos"], s["nrm"]) for i, s in enumerate(world["lods"][0]["surfs"])
+                                                            if i not in hid], EQUIP_MAX_PX)
+                except Exception as ex:      # noqa: BLE001 - one broken model only costs its record
+                    log(f"equipment {wn}: {type(ex).__name__}: {ex}")
+                    continue
+                if mi < 0:
+                    continue
+                recs.append({"id": equip_wid(wn), "name": wn, "meshP": -1, "meshW": mi, "meshV": -1, "sounds": [-1] * 10, "ev0": 0,
+                             "nev": 0, "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0),
+                             "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0, "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0),
+                             "model": info["worldModel"], "verts": len(self.meshes[mi]["texkeys"])})
+            eq = self.meshes
+        finally:
+            self.meshes, self.mesh_tex = keep, keep_tex
+        log(f"equipment models: {', '.join(r['name'] + ' (' + str(r['verts']) + ' v)' for r in recs) or 'none'}")
+        return recs, eq
+
+    def finish_meshes(self):
+        """Pending self.meshes -> (GSM1 atlas dict, meshes with atlas UVs) for the nation pack: the 8 x 8 white atlas when no mesh
+        has a texture (--equipment none / no models), else pack_atlas of self.textures."""
+        if not self.textures:
+            atlas = {"w": 8, "h": 8, "mips": 1, "data": b"\xff" * 256}
+            rects, aw, ah = {}, 8, 8
+        else:
+            aw, ah, data, rects = pack_atlas(self.textures)
+            atlas = {"w": aw, "h": ah, "mips": MIPS, "data": data}
+        meshes = []
+        for m in self.meshes:
+            uv = []
+            for tk, (s_, t_) in zip(m["texkeys"], m["st"]):
+                if tk is None:
+                    uv += [0.0, 0.0]
+                    continue
+                x, y, ww, hh = rects[tk]
+                uv += [(x + s_ * ww) / aw, (y + t_ * hh) / ah]
+            meshes.append({"kind": m["kind"], "wid": m["wid"], "idx": m["idx"], "uv": uv,
+                           "poses": [([c for p in P for c in p], [c for n in N for c in n]) for P, N in m["poses"]]})
+        return atlas, meshes
+
+    def add_equipment(self, recs, eq):
+        """Appends the pending equipment meshes to self.meshes; -> the records with meshW pointing at them (+ CAUD check list)."""
+        base = len(self.meshes)
+        self.meshes += eq
+        out, lst = [], []
+        for r in recs:
+            r = dict(r, meshW=r["meshW"] + base)
+            lst.append({"id": r["id"], "weapon": r["name"], "model": r.pop("model"), "verts": r.pop("verts"), "mesh": r["meshW"]})
+            out.append(r)
+        return out, lst
+
     def use_zone(self, path):
         """Walk a zone and make its alias lists the ones alias() resolves (the previous zone's are dropped)."""
         self.zw = open_walker(path)
@@ -1939,6 +2058,7 @@ class Builder:
         plan(zone=10, sounds=60, body=25, write=5)
         progress("zone", 0, 3)
         self.use_zone(os.path.join(self.zone_dir, "common_mp.ff"))
+        eq_recs, eq_meshes = self.equipment()          # codwaw-u8: the gear's world models (EQUIP_WEAPONS)
         want_common = audio_common_aliases()
         for nm in want_common:
             if self.alias(nm) < 0:
@@ -1967,14 +2087,18 @@ class Builder:
         w = {"id": 1, "name": "gsvr_audio_" + nation, "meshP": 0, "meshW": -1, "meshV": -1, "sounds": [-1] * 10, "ev0": 0, "nev": 0,
              "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0), "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0,
              "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0)}
-        mesh = {"kind": K_P, "wid": 1, "idx": [0, 1, 2], "uv": [0.0] * 6,
-                "poses": [([0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001, 0.0], [0.0, 0.0, 1.0] * 3)]}
+        place = {"kind": K_P, "wid": 1, "texkeys": [None] * 3, "st": [(0.0, 0.0)] * 3, "idx": [0, 1, 2],
+                 "poses": [([(0.0, 0.0, 0.0), (0.001, 0.0, 0.0), (0.0, 0.001, 0.0)], [(0.0, 0.0, 1.0)] * 3)]}
+        self.meshes = [place]
+        eq_recs, eq_list = self.add_equipment(eq_recs, eq_meshes)
+        atlas_pk, meshes = self.finish_meshes()
         csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]), "vweight": _f([]),
                "tex": _f([])}
         caud = {"version": 1, "nation": nation, "voices": min(voices, nvo), "rateDiv": self.rate_div, "zone": zone,
                 "surfaces": list(AUDIO_SURFACES), "pack": "nation", "packRev": PACK_REV,
-                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CFX1"] if cfx else []), "dummies": dums}
-        pk = {"flags": 1, "atlas": {"w": 8, "h": 8, "mips": 1, "data": b"\xff" * 256}, "weapons": [w], "meshes": [mesh],
+                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CFX1"] if cfx else []), "dummies": dums,
+                "equipment": eq_list}
+        pk = {"flags": 1, "atlas": atlas_pk, "weapons": [w] + eq_recs, "meshes": meshes,
               "sounds": self.sounds, "events": [],
               "chunks": [("CSK1", csk), ("WDF1", {"rows": [], "cols": [], "val": _f([])}),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
@@ -2006,6 +2130,7 @@ class Builder:
                       "bodyBones": len(cxan["bones"]) if cxan else 0,
                       "cxanBytes": len(waw_body.enc_cxan(cxan, lambda s: (0, 0))) if cxan else 0,
                       "fx": dict(getattr(self, "stats_fx", {}) or {}, bytes=len(waw_fx.enc_cfx1(cfx)) if cfx else 0),
+                      "equipment": eq_list, "atlas": [atlas_pk["w"], atlas_pk["h"]], "atlasBytes": len(atlas_pk["data"]),
                       "seconds": round(time.time() - t0, 1)}
         log(f"{out}: nation pack {nation}: CXAN {self.stats['cxanBytes'] / 1e6:.2f} MB ({self.stats['bodyClips']} clips), "
             f"CFX1 {self.stats['fx']['bytes'] / 1e6:.2f} MB; audio (voices of {zone}, {caud['voices']} chatter voices): {len(self.aliases)} aliases / "
@@ -2070,6 +2195,153 @@ class Builder:
         if miss:
             raise FileNotFoundError(f"arms model(s) {', '.join(miss)} not found in {self.zone_dir}")
         return [found[a][0] for a in want]
+
+    def run_zombies(self, out, zmap):
+        """The NAZI ZOMBIES pack of one zombie map (docs/zombie_pack.md; models=codwaw.zm_<map>): the nation pack layout (GsvrCodAudio
+        loads it in place of the nation pack while a zombie game runs) with
+          SAL1  the map zone's zombie sounds (waw_zombies.SOUND_ALIASES: vox, round music, box, perks, power, barriers, power-ups) +
+                the common_mp footsteps / landings / pain of the nation pack (the world's footsteps keep working)
+          CZAN  the zombie body anims in the CXAN layout (waw_body.build): every variant of the map's zombie character scripts
+                (body + head, waw_zombies.rig_variants) as a kind-9 mesh of THIS pack at its bind pose (sold.mesh = its GSM1 mesh),
+                waw_zombies.BODY_CLIPS at 15 fps (float16 bone texture), clipF[3] = root speed m/s
+          CFX1  the effects (as the nation pack: the weapon pack adopts them when it has none)
+          CAUD  {pack: zombies, map, variants [{body, head, verts, mesh}], sections, aliases}
+        + the zombie skins in the pack atlas, one placeholder weapon (validate_models wants W > 0), empty CSK1 / WDF1."""
+        t0 = time.time()
+        plan(zone=10, sounds=45, body=35, write=10)
+        zpath = os.path.join(self.zone_dir, zmap + ".ff")
+        if not os.path.isfile(zpath):
+            raise FileNotFoundError(f"{zmap}.ff not in {self.zone_dir}")
+        progress("zone", 0, 3)
+        # effects + common sounds from common_mp (same as the nation pack)
+        self.dummy_names = ()
+        _cx, cfx, _d = self.nation_extras() if self.fx_on else (None, None, [])
+        self.use_zone(os.path.join(self.zone_dir, "common_mp.ff"))
+        eq_recs, eq_meshes = self.equipment()          # codwaw-u8: the gear's world models (EQUIP_WEAPONS)
+        want_common = audio_common_aliases()
+        for nm in want_common:
+            if self.alias(nm) < 0:
+                self.alias_missing.append(nm)
+        progress("zone", 1, 3)
+        self.use_zone(zpath)
+        progress("zone", 2, 3)
+        for nm in waw_zombies.SOUND_ALIASES:
+            if self.alias(nm) < 0:
+                self.alias_missing.append(nm)
+        progress("zone", 3, 3)
+        progress("sounds", 1, 1)
+        # zombie bodies
+        progress("body", 0, 2)
+        w = self.zw
+        self.iwi = waw_tex.iwi_index(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {}
+        raw = waw_zombies.rawfiles_of(w.u, w)
+        have = lambda n: ("XModel", n) in w.by_name or ("XModel", "," + n) in w.by_name   # noqa: E731
+        pairs = waw_zombies.rig_variants(raw, have)
+        place = {"kind": K_P, "wid": 1, "texkeys": [None] * 3, "st": [(0.0, 0.0)] * 3, "idx": [0, 1, 2],
+                 "poses": [([(0.0, 0.0, 0.0), (0.001, 0.0, 0.0), (0.0, 0.001, 0.0)], [(0.0, 0.0, 1.0)] * 3)]}
+        self.meshes = [place]
+        self.soldiers = []
+        models = {}
+        variants = []
+        for bn, hn in pairs:
+            for n in (bn, hn):
+                if n not in models:
+                    try:
+                        models[n] = X.model_from_zone(w, n) if have(n) else None
+                    except (KeyError, ValueError) as ex:
+                        log(f"zombie model {n}: {ex}")
+                        models[n] = None
+            body, head = models.get(bn), models.get(hn)
+            if not body or not head:
+                log(f"zombie {bn} + {hn}: not in {zmap}, skipped")
+                continue
+            rig = waw_body.soldier_rig(body, head)
+            world = waw_pose.pose(rig, None)            # the rest pose (as dummies() poses the soldiers: same skinning path)
+            mats = skin_mats(world, waw_pose.bind_world(rig))
+            surfs = []
+            for model, off in rig["models"]:
+                for sf in model["lods"][0]["surfs"]:
+                    surfs.append((sf,) + skin_surface(sf, mats, off))
+            mi = self.add_mesh(K_DUMMY, -1, surfs, ZOMBIE_MAX_PX)
+            nv = len(self.meshes[mi]["texkeys"])
+            self.soldiers.append({"dummy": len(variants), "mesh": mi, "rig": rig, "world0": world, "vertCount": nv})
+            variants.append({"body": bn, "head": hn, "verts": nv, "mesh": mi})
+            log(f"zombie {bn} + {hn}: {nv} verts, mesh {mi}")
+        progress("body", 1, 2)
+        czan = None
+        if self.soldiers:
+            try:
+                czan = waw_body.build(w, self.soldiers, log, clips=waw_zombies.BODY_CLIPS,
+                                      root_motion=lambda n: n.startswith(waw_zombies.BODY_ROOT_MOTION),
+                                      speeds=lambda an: waw_zombies.root_speed(w.by_name[("XAnimParts", an)]) * waw_zombies.INCH)
+            except Exception as ex:      # noqa: BLE001 - a failure only costs the zombie body anims (the world keeps CZRG)
+                log(f"zombie body anims: CZAN left out ({type(ex).__name__}: {ex})")
+                czan = None
+        progress("body", 2, 2)
+        self.zw, self.alias_index, self.ls_data = None, {}, {}
+        eq_recs, eq_list = self.add_equipment(eq_recs, eq_meshes)
+        aw, ah, atlas, rects = pack_atlas(self.textures)
+        meshes = []
+        for m in self.meshes:
+            uv = []
+            for tk, (s_, t_) in zip(m["texkeys"], m["st"]):
+                if tk is None:
+                    uv += [0.0, 0.0]
+                    continue
+                x, y, ww, hh = rects[tk]
+                uv += [(x + s_ * ww) / aw, (y + t_ * hh) / ah]
+            meshes.append({"kind": m["kind"], "wid": m["wid"], "idx": m["idx"], "uv": uv,
+                           "poses": [([c for p in P for c in p], [c for n in N for c in n]) for P, N in m["poses"]]})
+        wpn = {"id": 1, "name": "gsvr_zombies_" + zmap, "meshP": 0, "meshW": -1, "meshV": -1, "sounds": [-1] * 10, "ev0": 0, "nev": 0,
+               "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0), "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0,
+               "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0)}
+        csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]), "vweight": _f([]),
+               "tex": _f([])}
+        caud = {"version": 1, "pack": "zombies", "map": zmap, "packRev": PACK_REV, "rateDiv": self.rate_div,
+                "surfaces": list(AUDIO_SURFACES), "variants": variants,
+                "sections": ["SAL1"] + (["CZAN"] if czan else []) + (["CFX1"] if cfx else []),
+                "aliases": [a["name"] for a in self.aliases if a["name"].lower() in {x.lower() for x in waw_zombies.SOUND_ALIASES}],
+                "equipment": eq_list}
+        pk = {"flags": 1, "atlas": {"w": aw, "h": ah, "mips": MIPS, "data": atlas}, "weapons": [wpn] + eq_recs, "meshes": meshes,
+              "sounds": self.sounds, "events": [],
+              "chunks": [("CSK1", csk), ("WDF1", {"rows": [], "cols": [], "val": _f([])}),
+                         ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
+              + ([("CZAN", czan)] if czan else []) + ([("CFX1", cfx)] if cfx else [])}
+        progress("write", 0, 1)
+        data = encode(pk)
+        for fh_ in (512, 256):
+            if len(data) <= MAX_PACK or not cfx:
+                break
+            self.zw = open_walker(os.path.join(self.zone_dir, "common_mp.ff"))
+            cfx = self.effects(atlas_max_h=fh_)
+            self.zw = None
+            pk["chunks"] = [c for c in pk["chunks"] if c[0] != "CFX1"] + ([("CFX1", cfx)] if cfx and cfx["effects"] else [])
+            log(f"effect atlas reduced to fit the zombie pack: 2048x{fh_}")
+            data = encode(pk)
+        validate(data)
+        tmp = out + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, out)
+        progress("write", 1, 1)
+        nsamp = sum(len(s_["samples"]) for s_ in self.sounds)
+        self.stats = {"bytes": len(data), "map": zmap, "aliases": len(self.aliases), "variants": len(self.variants),
+                      "sounds": len(self.sounds), "samples": nsamp, "soundBytes": nsamp * 4,
+                      "soundSeconds": round(sum(len(s_["samples"]) / s_["rate"] for s_ in self.sounds), 1),
+                      "zombieAliases": caud["aliases"],
+                      "missingZombie": [m for m in self.alias_missing if m in waw_zombies.SOUND_ALIASES],
+                      "unsupportedSounds": len(self.unsupported), "zombies": variants, "atlas": [aw, ah], "atlasBytes": len(atlas),
+                      "bodyClips": len([c for c in czan["clips"] if c["frames"]]) if czan else 0,
+                      "bodyClipsMissing": [c["xanim"] for c in czan["clips"] if not c["frames"]] if czan else [],
+                      "bodyBones": len(czan["bones"]) if czan else 0,
+                      "czanBytes": len(waw_body.enc_cxan(czan, lambda s_: (0, 0))) if czan else 0,
+                      "speeds": {c["name"]: round(c["speed"], 3) for c in czan["clips"] if c["frames"]} if czan else {},
+                      "fxBytes": len(waw_fx.enc_cfx1(cfx)) if cfx else 0, "equipment": eq_list, "seconds": round(time.time() - t0, 1)}
+        log(f"{out}: zombie pack {zmap}: {len(variants)} zombies, CZAN {self.stats['czanBytes'] / 1e6:.2f} MB "
+            f"({self.stats['bodyClips']} clips), {len(caud['aliases'])} zombie aliases ({len(self.stats['missingZombie'])} missing), "
+            f"{len(self.sounds)} sounds ({nsamp * 4 / 1e6:.2f} MB), atlas {aw}x{ah}, {len(data)} bytes ({len(data) / 1e6:.2f} MB) "
+            f"in {self.stats['seconds']} s")
+        return self.stats
 
     def dummies(self):
         """CDUM: the MP soldier models (body + head) posed at frame 0 of DUMMY_ANIM as kind-9 meshes + their hit boxes
@@ -2521,11 +2793,15 @@ def main(argv=None):
     b.add_argument("--audio", help="build the NATION pack of one nation instead (russian, german, marines, japanese): footsteps, leader "
                                    "dialog, battle chatter, music, pain / death + CXAN body anims + CFX1 effects; also the loadout code "
                                    "snd_<nation>")
+    b.add_argument("--zombies", help="build the NAZI ZOMBIES pack of one zombie map instead (asylum / nazi_zombie_asylum, sumpf): zombie "
+                                     "sounds + body anims (CZAN) + footsteps + CFX1; also the loadout code zm_<map>")
     b.add_argument("--voices", type=int, default=AUDIO_VOICES, help="audio pack: battle chatter voices of the nation")
     b.add_argument("--fx", default="all", help="nation pack: the game's own effects (CFX1): all or none")
     b.add_argument("--fx-blood-images", action="store_true",
                    help="CFX1: a blood material whose image is the install's transparent placeholder (German retail) takes the iwd image of "
                         "its own name instead (default off: the install's look)")
+    b.add_argument("--equipment", default="all", help="nation / zombie pack: the offhand gear's world models (EQUIP_WEAPONS at the "
+                                                       "fixed ids 2..9): all or none")
     b.add_argument("--stats", help="write the build statistics as JSON here")
     b.add_argument("out")
     sp.add_parser("catalog", help="print the weapon catalogue (codes, classes, families, bipod twins) as JSON")
@@ -2539,10 +2815,21 @@ def main(argv=None):
                          indent=1))
         return 0
     if a.cmd == "build":
+        zmap = a.zombies or (zombie_of_loadout(a.loadout) if a.loadout else None)
+        if zmap:
+            zmap = ZOMBIE_PACK_MAPS.get(zmap, zmap)
+            bd = nation_builder(a.game_root, a.lang, a.zone_dir, body_anims=False, fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
+            bd.equip_on = a.equipment != "none"
+            st = bd.run_zombies(a.out, zmap)
+            if a.stats:
+                with open(a.stats, "w") as fh:
+                    json.dump(st, fh, indent=1)
+            return 0
         nation = a.audio or (audio_of_loadout(a.loadout) if a.loadout else None)
         if nation:
             bd = nation_builder(a.game_root, a.lang, a.zone_dir, body_anims=a.body_anims != "none" and a.dummies != "none",
                                 fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
+            bd.equip_on = a.equipment != "none"
             st = bd.run_audio(a.out, nation, a.voices)
             if a.stats:
                 with open(a.stats, "w") as fh:

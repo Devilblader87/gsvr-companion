@@ -15,7 +15,12 @@ Routes (the existing ones, nothing new for the world):
                                               codwaw repo; tools/codwaw_pack.py --loadout snd_<nation> --fx-blood-images), asked for by the
                                               world's second model loader (GsvrCodAudio) while the weapon pack is not loading; ~60-67 MB,
                                               kept apart from the loadout packs (AUDIO_KEEP). Blood = the install's original blood images
-                                              (NATION_ARGS); the player's in-world blood switch still turns it off.
+                                              (NATION_ARGS); the player's in-world blood switch still turns it off. cod7: + the world models
+                                              of the offhand gear (satchel, Bouncing Betty, molotov, tabun, flare, grenades; ~73 MB).
+  [GSVR-REQ] models=codwaw.zm_<map>      -> the NAZI ZOMBIES pack of a zombie map (zm_asylum = Verrueckt, zm_sumpf = Shi No Numa: the zombies'
+                                              body anims CZAN + meshes, zombie sounds, footsteps, CFX1 + the gear models; tools/codwaw_pack.py
+                                              --loadout zm_<map>, codwaw docs/zombie_pack.md), asked for on the nation pack's loader while a
+                                              zombie game runs; ~68 MB, kept apart from the loadout packs (ZOMBIE_KEEP), blood as NATION_ARGS
   [GSVR-REQ] map=codwaw/mp_dome req=<id>   -> GET /pack/current.bin = the map as GSV3 (tools/waw_mappack.py, GsvrPackLoader reads it)
 status.json "ownership": {"codwaw": true} once an install with zone/<lang>/common_mp.ff + main/iw_00.iwd was found;
 /index.json lists the maps of MAPS that the install has (mp_dome first; docs/codwaw_maps.md).
@@ -40,6 +45,9 @@ STEAM_DIR = "Call of Duty World at War"
 MAPS = ("mp_dome", "mp_makin", "mp_courtyard", "mp_asylum", "mp_castle", "mp_roundhouse", "mp_downfall", "mp_seelow",
         "mp_airfield", "mp_hangar", "mp_suburban", "mp_subway", "mp_outskirts", "mp_kneedeep", "mp_nachtfeuer", "mp_kwai",
         "mp_stalingrad", "mp_docks", "mp_drum", "mp_bgate", "mp_vodka", "mp_shrine", "mp_makin_day")
+# Nazi Zombies (docs/codwaw_zombies.md): the SP zombie maps, same map route (map=codwaw/<name>); converter 5 adds the zombie sections
+ZOMBIE_MAPS = ("nazi_zombie_asylum", "nazi_zombie_sumpf")
+TITLES = {"nazi_zombie_asylum": "Verr\u00fcckt", "nazi_zombie_sumpf": "Shi No Numa"}
 STATE_UNINSTALLED, STATE_FULLY_INSTALLED = 1, 4
 RETAIL_REG = (("HKLM", r"SOFTWARE\WOW6432Node\Activision\Call of Duty WAW", "InstallPath"),
               ("HKLM", r"SOFTWARE\Activision\Call of Duty WAW", "InstallPath"),
@@ -56,8 +64,9 @@ LOADOUT_CODE = re.compile(r"^[a-z0-9_]{1,12}$")
 LOADOUT_MAX_CODES = 6           # codes in one request (primary, secondary, grenades; bipod twins are added by the converter)
 LOADOUT_KEEP = 6                # loadout packs kept in the cache (~70 MB each)
 AUDIO_KEEP = 4                  # nation packs (loadout code snd_<nation>, one per nation) kept besides them
-AUDIO_LOADOUT = re.compile(r"^snd_[a-z]+$")
-NATION_ARGS = "--fx-blood-images"   # owner decision cod6: nation packs carry the original blood images of the install's iwds
+ZOMBIE_KEEP = 2                 # zombie packs (loadout code zm_<map>) kept apart from both
+AUDIO_LOADOUT = re.compile(r"^(snd|zm)_[a-z]+$")      # nation + zombie packs (both carry CFX1, the zombie pack replaces the nation pack in a zombie game)
+NATION_ARGS = "--fx-blood-images"   # owner decision cod6: nation packs carry the original blood images of the install's iwds (cod7: zombie packs too)
 
 
 def split_mod(mod):
@@ -299,7 +308,7 @@ def build_index(own):
         return {}
     zd = os.path.join(e["game_root"], "zone", e["lang"])
     maps = {}
-    for name in MAPS:
+    for name in MAPS + ZOMBIE_MAPS:
         p = os.path.join(zd, name + ".ff")
         if os.path.isfile(p):
             maps[name] = {"path": p, "size": os.path.getsize(p), "dir": "main", "title": map_title(name)}
@@ -307,7 +316,9 @@ def build_index(own):
 
 
 def map_title(name):
-    """"mp_makin_day" -> "Makin Day" (index / GUI title)."""
+    """"mp_makin_day" -> "Makin Day" (index / GUI title); the zombie maps by their game names."""
+    if name in TITLES:
+        return TITLES[name]
     t = name[3:] if name.startswith("mp_") else name
     return " ".join(w[:1].upper() + w[1:] for w in t.split("_")) or name
 
@@ -345,6 +356,7 @@ def weapon_input_files(root, lang):
     zd = os.path.join(root, "zone", lang)
     tank_maps = ("mp_roundhouse.ff", "mp_downfall.ff", "mp_seelow.ff", "mp_outskirts.ff")
     ui = ("common_mp.ff", "localized_code_post_gfx_mp.ff", "localized_common_mp.ff", "code_post_gfx_mp.ff")
+    ui += tuple(z + ".ff" for z in ZOMBIE_MAPS)          # the zombie packs (zm_<map>) read the zombie map zones
     for d, test in ((zd, lambda n: n in ui or n in tank_maps or (n.startswith("localized_mp_") and n.endswith(".ff"))),
                     (os.path.join(root, "main"), lambda n: n.endswith(".iwd"))):
         try:
@@ -431,8 +443,9 @@ class WeaponBuilder:
         except OSError:
             return
         audio = [p for p in packs if "-l-snd_" in p[1]]
-        weapons = [p for p in packs if "-l-snd_" not in p[1]]
-        for _m, f in weapons[:-LOADOUT_KEEP] + audio[:-AUDIO_KEEP]:
+        zombies = [p for p in packs if "-l-zm_" in p[1]]                           # cod7: Nazi Zombies packs apart too
+        weapons = [p for p in packs if "-l-snd_" not in p[1] and "-l-zm_" not in p[1]]
+        for _m, f in weapons[:-LOADOUT_KEEP] + audio[:-AUDIO_KEEP] + zombies[:-ZOMBIE_KEEP]:
             if os.path.join(cache_dir, f) != keep_path:
                 try:
                     os.remove(os.path.join(cache_dir, f))
