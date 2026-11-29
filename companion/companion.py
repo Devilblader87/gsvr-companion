@@ -63,7 +63,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, codwaw, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
+import builder, buildprog, codprebuild, codwaw, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -203,6 +203,7 @@ class State:
         self.ownership, self.index, self.games = {}, {}, []
         self.models, self.models_job, self.mconv = models.new_slot(), None, None   # /pack/models.bin (models.py)
         self.cwmodels, self.cwconv = None, None    # Call of Duty: WaW weapon pack + map converter (codwaw.py), set by main
+        self.codpre = None                         # cod8: CoD background pre-build (codprebuild.Prebuilder), set by main
         self.models_wake = threading.Event()
         self.holo, self.holo_job, self.hconv = holo.new_slot(), None, None       # /pack/hologram.bin (holo.py)
         self.holo_wake = threading.Event()
@@ -421,6 +422,8 @@ class State:
         d["ro"]["text"] = rosebuild.scrub(d["ro"]["text"])
         d["ro_build"] = ro_public_state(rob)
         d["test_scenario"] = rose.test_scenario(getattr(self.args, "rose_dir", None)) or rose.test_scenario(getattr(self.args, "ro_dir", None))      # one-build test rounds (docs/testing.md); "" outside the test container
+        if self.codpre is not None:
+            d["codwaw_prebuild"] = self.codpre.public()      # cod8: CoD background pre-build progress (codprebuild.py)
         d["host"] = hostinfo.HOST.public()                 # ADAPTIVE PRELOAD memory guard (docs/design/rose_preload_adaptive.md): 3 rounded numbers, cached 5 s, outside self.lock
         return d
 
@@ -783,6 +786,8 @@ class State:
                             self.sharer.maybe_share(m["sha256"], m["path"], self.ownership.get(war3.MOD, {}).get("installs", []))
                     else:
                         mod_dir = os.path.join(e["game_root"], m["dir"])
+                        if mod == codwaw.MOD and self.codpre is not None:
+                            self.codpre.wait_same("map", name)      # cod8: the pre-build converts this map now: wait for it (cache hit)
                         r = (self.cwconv if mod == codwaw.MOD and self.cwconv else conv).build(
                             self.args.cache_dir, mod, name, m["path"], e["game_root"], mod_dir, log=log)
                         if self.cs_sharer and mod in csshare.MODS:     # CS-SHARE: offer a custom map (+ its custom files) to the guests
@@ -839,6 +844,22 @@ class State:
         cur = self.world_key() if self.world_ok else None
         return cur is not None and game_world is not None and cur != game_world
 
+    def codwaw_ctx(self):
+        """codprebuild: (index entry, weapon builder, map converter) of the CoD install, or None"""
+        with self.lock:
+            e = self.index.get(codwaw.MOD)
+        return (e, self.cwmodels, self.cwconv) if e else None
+
+    def codwaw_pause_reason(self):
+        """codprebuild: "live" while a world request is pending / building (map slots, models slot), "world" while the player is in the
+        world of another game (pause_background), else None"""
+        with self.lock:
+            live = (any(self.jobs.values()) or any(d["state"] == "building" for d in self.slots.values())
+                    or self.models_job is not None or self.models.get("state") == "building")
+        if live:
+            return "live"
+        return "world" if self.pause_background(worlds.world_for_game(codwaw.MOD)) else None
+
     def rescan_for_codwaw(self):
         """models= request for CoD while the index has no CoD install: rescan once (throttled like a missing map), converters follow in rescan()."""
         if codwaw.MOD in self.index or time.time() - self.last_miss_rescan < RESCAN_ON_MISS_S:
@@ -868,6 +889,8 @@ class State:
                             break
             if mjob and codwaw.split_mod(mjob[0])[0] == codwaw.MOD:
                 self.rescan_for_codwaw()                 # install found only by a later rescan: converters exist before the pack is built
+            if mjob and self.codpre is not None and codwaw.split_mod(mjob[0])[0] == codwaw.MOD:
+                self.codpre.wait_same("models", mjob[0])  # the pre-build converts exactly this pack now: wait, then it is a cache hit
             if mjob and self.mconv is not None:
                 models.run_job(self, self.models_conv(mjob[0]), mjob, log)
             elif warm and self.mconv is not None:
@@ -1440,6 +1463,8 @@ def main(argv=None):
     ap.add_argument("--codwaw-lang", default="auto", help="zone/<language> folder of the WaW install to read (default: English, "
                     "then German, then the others)")
     ap.add_argument("--no-codwaw", action="store_true", help="do not look for Call of Duty: World at War")
+    ap.add_argument("--no-codwaw-prebuild", action="store_true", help="do not build all Call of Duty packs in the background "
+                    "(maps, weapon / class / nation / zombie packs, ~3.3 GB); the world's requests still build on demand")
     ap.add_argument("--codwaw-converter", help=argparse.SUPPRESS)        # tests: another weapon pack converter than tools/codwaw_pack.py
     ap.add_argument("--codwaw-map-converter", help=argparse.SUPPRESS)    # tests: another map converter than tools/waw_mappack.py
     ap.add_argument("--war3-maps", action="append", help="fan-map folder (maps you got yourself, matched by SHA-256: "
@@ -1525,15 +1550,20 @@ def main(argv=None):
         builder.prune_cache(a.cache_dir, [conv.version, st.mconv.version,
                                           st.w3conv.version if st.w3conv else None], log=log,
                            spare=(codwaw.MOD + "-",) + (() if st.w3conv else (war3.MOD + "-",)))
+    if not a.prebuilt_dir and not getattr(a, "no_codwaw", False):     # cod8: every CoD pack in the background (codprebuild.py)
+        st.codpre = codprebuild.Prebuilder(a.cache_dir, st.codwaw_ctx, st.codwaw_pause_reason, log=log,
+                                           enabled=not getattr(a, "no_codwaw_prebuild", False) and not getattr(a, "no_prewarm", False))
     stop = threading.Event()
     threading.Thread(target=st.worker, args=(conv, stop), daemon=True).start()
     if not a.prebuilt_dir and not getattr(a, "no_prewarm", False):
         with st.lock:
-            st.prewarm = [m for m in models.PREWARM_MODS + (codwaw.MOD,) if m in st.index]
+            st.prewarm = [m for m in models.PREWARM_MODS + (() if st.codpre and st.codpre.enabled else (codwaw.MOD,)) if m in st.index]
         if st.prewarm:
             log("models: prewarming " + ", ".join(st.prewarm) + " in the background")
     threading.Thread(target=st.models_worker, args=(stop,), daemon=True).start()
     threading.Thread(target=st.holo_worker, args=(stop,), daemon=True).start()
+    if st.codpre is not None:
+        threading.Thread(target=st.codpre.run, args=(stop,), daemon=True).start()
     threading.Thread(target=st.log_loop, args=(stop,), daemon=True).start()
     threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop, None, lambda m: st.pause_background("rose" if m is st.rosebuild else "ro")), daemon=True).start()
     srv.RequestHandlerClass = make_handler(st)

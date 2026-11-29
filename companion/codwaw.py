@@ -409,6 +409,13 @@ def validate_weapons(path):
     return size
 
 
+def pack_spec(fn):
+    """cache file name -> its loadout spec: codwaw-weapons-<lang>-<inputs>-l-<spec>-v-<12 hex>.gsm -> '<spec>' ('' = the starter pack)"""
+    if "-l-" not in fn:
+        return ""
+    return re.sub(r"-v-[0-9a-f]{12}\.gsm$", "", fn.split("-l-", 1)[1])
+
+
 class WeaponBuilder:
     """tools/codwaw_pack.py build --game-root <install> --lang <lang> <out> as a subprocess, cached per install language + input
     state + converter source. Same build() signature as models.ModelBuilder, so models.run_job / prewarm drive it."""
@@ -419,6 +426,7 @@ class WeaponBuilder:
         self.frozen = runtime.FROZEN if frozen is None else frozen
         self.timeout = timeout
         self.lang = lang
+        self.pinned = frozenset()   # cod8: loadout specs the background pre-build keeps (codprebuild.pinned_specs): never pruned
         self.template = runtime.script_prefix(self.frozen) + " build --game-root {game_root} --lang {lang} {out}"
         self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template + "|" + NATION_ARGS).encode()).hexdigest()[:12]
 
@@ -436,12 +444,14 @@ class WeaponBuilder:
 
     def prune_loadouts(self, cache_dir, keep_path, log=print):
         """Old loadout packs (codwaw-weapons-<lang>-<inputs>-l-<spec>-<version>.gsm) beyond the LOADOUT_KEEP newest are deleted; the nation
-        packs (spec snd_<nation>) are counted apart (AUDIO_KEEP), so changing loadouts never drops the nation's sounds."""
+        packs (spec snd_<nation>) are counted apart (AUDIO_KEEP), so changing loadouts never drops the nation's sounds. cod8: packs whose
+        spec is in self.pinned (the background pre-build's default class / nation / zombie packs) are never dropped and not counted."""
         try:
             packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
                            if f.startswith("codwaw-weapons-") and "-l-" in f and f.endswith(".gsm"))
         except OSError:
             return
+        packs = [p for p in packs if pack_spec(p[1]) not in self.pinned]      # cod8: the pre-built packs are kept (codprebuild)
         audio = [p for p in packs if "-l-snd_" in p[1]]
         zombies = [p for p in packs if "-l-zm_" in p[1]]                           # cod7: Nazi Zombies packs apart too
         weapons = [p for p in packs if "-l-snd_" not in p[1] and "-l-zm_" not in p[1]]

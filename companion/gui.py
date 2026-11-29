@@ -37,7 +37,8 @@ DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war
                     "update_base": DEFAULT_UPDATE_BASE, "update_token": "",
                     "auto_update_check": True, "tray_hint_shown": False, "prereleases": True, "auto_start": True,
                     "cache_dir": "", "rose_install": "", "ro_install": "", "vrchat_log_dir": "",
-                    "lang": "auto", "first_run_done": False, "view": "simple"}                             # "" = default cache folder
+                    "lang": "auto", "first_run_done": False, "view": "simple",
+                    "codwaw_prebuild": True}                                                           # cod8: CoD background pre-build                             # "" = default cache folder
 # "view" is kept for old gui.json files only: the window ALWAYS opens in the simple view (firstrun.start_view)
 
 
@@ -177,6 +178,8 @@ class Controller:
         cw = self.settings.get("codwaw_root", "").strip()           # Call of Duty: World at War: own install folder (empty = auto-detect)
         if cw:
             a += ["--codwaw-root", cw]
+        if not self.settings.get("codwaw_prebuild", True):            # cod8: CoD pre-build off (Settings tab)
+            a += ["--no-codwaw-prebuild"]
         vlog = self.settings.get("vrchat_log_dir", "").strip()      # VRChat log folder override (Linux/Proton); empty = auto-detect
         if vlog:
             a += ["--vrchat-log-dir", vlog]
@@ -618,6 +621,11 @@ def rose_status_text(st):
     return where + (" — " + prog if prog else "")
 
 
+def codwaw_prebuild_text(st):
+    """Status tab "Call of Duty" line of the CoD background pre-build (firstrun.codwaw_prebuild_text)."""
+    return firstrun.codwaw_prebuild_text(st)
+
+
 def status_rows(st, foreign=()):
     """status.json → [(label, value)] for the Status tab (foreign = candidate ports used by other programs)."""
     notes = [(tr("row.note"), tr("v.foreign_port", p=p)) for p in sorted(foreign)]
@@ -639,6 +647,9 @@ def status_rows(st, foreign=()):
     rose_txt = rose_status_text(st)
     if rose_txt:
         rows.insert(3, (tr("row.rose"), rose_txt))
+    cod_txt = codwaw_prebuild_text(st)
+    if cod_txt:
+        rows.append((tr("row.codwaw"), cod_txt))
     if st.get("log") is False:
         rows.append((tr("row.note"), tr("v.no_log")))
     elif st.get("log_ok") is False:
@@ -1163,6 +1174,7 @@ def run_gui(sim=None):
     token_var = tk.StringVar(value=c.settings.get("update_token", ""))
     auto_var = tk.BooleanVar(value=bool(c.settings.get("auto_update_check", True)))
     pre_var = tk.BooleanVar(value=bool(c.settings.get("prereleases", True)))
+    codpre_var = tk.BooleanVar(value=bool(c.settings.get("codwaw_prebuild", True)))
     war3_var = tk.StringVar(value=c.settings.get("war3_root", ""))
     w3maps_var = tk.StringVar(value=c.settings.get("war3_maps", ""))
     hl_var = tk.StringVar(value=c.settings.get("hl_root", ""))
@@ -1353,6 +1365,8 @@ def run_gui(sim=None):
         r += 2
     ttk.Checkbutton(se, text=tr("s.auto_update"), variable=auto_var).grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 0))
     ttk.Checkbutton(se, text=tr("s.prerelease"), variable=pre_var).grid(row=r + 1, column=0, columnspan=3, sticky="w")
+    ttk.Checkbutton(se, text=tr("s.cod_prebuild"), variable=codpre_var).grid(row=r + 2, column=0, columnspan=3, sticky="w")
+    r += 1
     ttk.Label(se, text=tr("s.cache")).grid(row=r + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
     cf = ttk.Frame(se)
     cf.grid(row=r + 3, column=0, columnspan=3, sticky="we")
@@ -1398,7 +1412,7 @@ def run_gui(sim=None):
                           war3_maps=w3maps_var.get().strip(), relay_url=relay_var.get().strip(),
                           map_autodownload=dl_var.get() if dl_var.get() in ("on", "ask", "off") else "on", update_base=base_var.get().strip(),
                           update_token=token_var.get().strip(), auto_update_check=bool(auto_var.get()),
-                          prereleases=bool(pre_var.get()))
+                          prereleases=bool(pre_var.get()), codwaw_prebuild=bool(codpre_var.get()))
         try:
             c.save_settings()
         except OSError as e:

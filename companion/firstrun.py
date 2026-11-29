@@ -436,8 +436,37 @@ def world_rows(entries, st, running):
                 row.update(light="yellow", state=tr("ws.building", pct=pct), hint=tr("wh.building"), can_open=True)
             else:
                 row.update(light="green", state=tr("ws.ready"), hint=tr("wh.ready"), can_open=True)
+                pre = (st or {}).get("codwaw_prebuild") if key == "codwaw" else None
+                if isinstance(pre, dict) and pre.get("enabled") and not pre.get("done") and pre.get("total"):
+                    row.update(hint=codwaw_prebuild_text(st))     # cod8: playable now, the rest of the CoD packs build in the background
         out.append(row)
     return out
+
+
+def codwaw_prebuild_text(st):
+    """Status tab / simple view "Call of Duty" line of the CoD background pre-build (status.json "codwaw_prebuild", companion/codprebuild.py):
+    "CoD: 12 of 35 ready (1.4 GB) - building mp_castle"; "" = no CoD install / companion without the pre-build."""
+    p = (st or {}).get("codwaw_prebuild")
+    if not isinstance(p, dict) or not (st.get("ownership") or {}).get("codwaw"):
+        return ""
+    if not p.get("enabled"):
+        return tr("cod.pre_off")
+    total = int(p.get("total") or 0)
+    if total <= 0:
+        return ""
+    gb = "%.1f" % (float(p.get("bytes") or 0) / (1 << 30))
+    if p.get("done"):
+        return tr("cod.pre_done", b=total, gb=gb)
+    txt = tr("cod.pre_progress", a=int(p.get("ready") or 0), b=total, gb=gb)
+    if p.get("current"):
+        txt += tr("cod.pre_building", n=p["current"])
+    elif p.get("paused") == "world":
+        txt += tr("cod.pre_paused_world")
+    elif p.get("paused") == "live":
+        txt += tr("cod.pre_paused_live")
+    if p.get("failed"):
+        txt += tr("cod.pre_failed", n=int(p["failed"]))
+    return txt
 
 
 # ---------------------------------------------------------------------------------------------- simple view: one checklist screen

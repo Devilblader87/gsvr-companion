@@ -25,6 +25,8 @@ one RGBA32 lightmap, the entity text, and these sections:
         prototypes 4 ints (first vertex, count, first index, count; indices relative), placements int + 14 floats)
   CDET  (CoD extension, gfx) detail atlas: the colour atlas' cells at half resolution, R/G = normal map X/Y, B = specular,
         A = gloss (tools/waw_gfx.py has the layout); --no-gfx leaves CDET / CGFX out
+  CLGR  (CoD extension, v10) the map's light grid (GfxLightGrid) for the dynamic models: tile table + 8 x 8 column pages +
+        ambient / sun visibility entries in one RGBA32 texture (tools/waw_lightgrid.py has the layout); --no-light-grid leaves it out
   CGFX  (CoD extension, gfx) sun direction / colour, spec scale, the map script's fog and the vision file's film tweak
         (float table, tools/waw_gfx.py CGFX_FIELDS). The lightmap alpha holds the sun visibility (primary lightmap).
 
@@ -67,10 +69,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import waw_gfx  # noqa: E402
 import waw_iwd  # noqa: E402
+import waw_lightgrid  # noqa: E402
 import waw_map as wm  # noqa: E402
 import waw_zombies  # noqa: E402
 
-VERSION = 10     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 11     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
@@ -100,6 +103,10 @@ VERSION = 10     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map 
 #                 10: zombie maps (nazi_zombie_*, tools/waw_zombies.py; branch codwaw-zombies called it v5): CZOM rules + layout,
 #                     CZBM movable pieces, CZRG zombie rig, CZNV zombie nav, CZAN zombie body + clips (CXAN pipeline), CZAU
 #                     zombie sounds; DNAV also from GameWorldSp (SP pathnodes)
+#                 11: merge of the zombie v10 + the light grid v10 (codwaw-u9); was CLGR (branch codwaw-light, also called v10): the map's light grid for the dynamic models (soldiers, weapons, corpses: dark
+#                     in a dark room, bright in the sun, like WaW; tools/waw_lightgrid.py); worlds without CLGR support skip it
+#                     + static models without a floor texel take the grid's light at their origin (GridTexels: the outer ring of
+#                     the fallback block) instead of the constant fallback
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -1525,7 +1532,7 @@ def world_surfaces(md):
 
 
 def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256, smodel_max_tris=6500,
-          sec_gain=1.6, sun_gain=0.7, log=print, smodel_budget=SMODEL_BUDGET, max_pack=MAX_PACK, instancing=True, gfx=True):
+          sec_gain=1.6, sun_gain=0.7, log=print, smodel_budget=SMODEL_BUDGET, max_pack=MAX_PACK, instancing=True, gfx=True, light_grid=True):
     t0 = time.time()
     md = wm.MapData(ff, iwd_dir=iwd if iwd and os.path.isdir(iwd) else None, log=log)
     log(f"map decoded ({time.time() - t0:.1f} s)")
@@ -1663,6 +1670,10 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     stats["lightmap"] = [S, LH, nsets]
     log(f"lightmap baked ({time.time() - t0:.1f} s)")
 
+    # light grid (v10): the CLGR section for the dynamic models + the light of static models without a floor texel
+    lgrid, clgr, stats["light_grid"] = light_grid_section(md, log) if light_grid else (None, None, {"off": True})
+    gtex = GridTexels(lgrid, lm, S, LH, fb, md.g["sunLight"], sun_gain) if lgrid is not None and not used else None
+
     # static models
     ff_ = FloorFinder(md, surfs, nsets)
     no_floor = 0
@@ -1703,6 +1714,8 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     for sm, pi in inst:
         o, ax, sc = sm["origin"], sm["axis"], sm["scale"]
         lmuv = ff_.lmap_below(o)
+        if lmuv is None and gtex is not None:
+            lmuv = gtex.uv_at(o)                   # v10: no floor below -> the map's light grid at the model (WaW lights it from there)
         if lmuv is None:
             lmuv = fallback_uv
             no_floor += 1
@@ -1742,7 +1755,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     V_stored, I_stored = len(pos) // 3, len(idx)
     V_exp, I_exp = WV + smin_v, WI + smin_i
     stats["static_models"] = {"instances": len(inst), "skipped": smodel_skipped, "tris": sm_tris,
-                              "no_floor_light": no_floor, "lod_used": lod_hist, "lod_budget": smodel_budget,
+                              "no_floor_light": no_floor, "grid_light": gtex.used if gtex else 0, "lod_used": lod_hist, "lod_budget": smodel_budget,
                               "lod_steps": lod_steps, "baked": baked, "baked_tris": sm_tris_baked,
                               "instanced": len(placed), "prototypes": len(ptab), "nothing_drawable": empty,
                               "prototype_tris": sum(p[3] for p in ptab) // 3, "instanced_tris": smin_i // 3}
@@ -1777,7 +1790,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     E = len(etext)
     fixed = HEADER + V_stored * 44 + I_stored * 4 + S * LH * 4 + E + 4 + 16 * 12 + len(ctris) * 13 + len(cverts) * 12 + \
         (6 * sky_side * sky_side * 4 + 8 if faces else 0) + len(etable) * 16 + 16 * sum(len(kv) for _, kv in etable) + \
-        32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + 32 + (zp["est_bytes"] if zp else 0)
+        32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + len(clgr or b"") + 32 + (zp["est_bytes"] if zp else 0)
     # gfx: the detail atlas (CDET, half resolution, 3 mips) costs about a fifth of the colour atlas: fit both
     budget = max_pack - fixed - (4096 if gfx else 0)
     uniq, canon, halved, (AW, AH, apos) = fit_textures(texs, names, int(budget * 0.8) if gfx else budget, log)
@@ -1860,6 +1873,8 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         secs.append((b"CMAP", cmap, 1))
     if dnav:
         secs.append((b"DNAV", dnav, stats["pathnodes"]["nodes"]))
+    if clgr:
+        secs.append((b"CLGR", clgr, stats["light_grid"]["entries"]))
     if placed:
         smin = struct.pack("<8i", SMIN_VERSION, len(ptab), len(placed), V_exp, I_exp, WV, WI, 0)
         smin += b"".join(struct.pack("<4i", *p) for p in ptab)
@@ -1903,6 +1918,87 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
         log(f"WARNING pack {size} B > VRChat limit {max_pack}")
     log(f"wrote {out_path}: {size / 1e6:.1f} MB ({stats['seconds']} s)")
     return stats
+
+
+def light_grid_section(md, log=print):
+    """(LightGrid or None, CLGR bytes or None, stats). None without a usable light grid: the world keeps its constant model
+    lighting. The ambient gain is calibrated against the map's own secondary lightmap (waw_lightgrid.calibrate), clamped to
+    GAIN_RANGE, and stored on the grid (grid.gain) for GridTexels."""
+    try:
+        grid = waw_lightgrid.LightGrid(md)
+        if grid.decoded_entries != len(grid.entries):
+            log(f"  light grid: {grid.decoded_entries} decoded / {len(grid.entries)} entries - left out")
+            return None, None, {"error": "row decode mismatch"}
+        gain, n = waw_lightgrid.calibrate(md, grid) if lightmap_sets(md) else (waw_lightgrid.AMBIENT_GAIN, 0)
+        if n < 100:
+            gain = waw_lightgrid.AMBIENT_GAIN
+        lo, hi = waw_lightgrid.GAIN_RANGE
+        grid.gain = min(hi, max(lo, gain))
+        data, st = waw_lightgrid.clgr_section(grid, grid.gain)
+        st["calibration"] = [round(gain, 4), n]
+    except (KeyError, IndexError, ValueError, TypeError, struct.error) as e:
+        log(f"  light grid: {e!r} - left out")
+        return None, None, {"error": repr(e)}
+    if data:
+        log(f"light grid: {st['entries']} cells in {st['pages']} pages, z step {st['z_step']:.0f}, gain {st['gain']} "
+            f"({len(data) / 1e3:.0f} kB)")
+    return grid, data, st
+
+
+class GridTexels:
+    """v10: static models without a floor texel (FloorFinder found nothing below: roofs, floating set dressing) were lit by the
+    constant fallback block; now they take the map's light grid at their origin, baked like the lightmap (ambient + sun visibility x
+    sun colour x up.sun x sun_gain, alpha = sun visibility) into the 12 outer texels of the fallback block (the 4 middle ones stay the
+    fallback: fallback_uv samples between them). Lights are binned (rgb / 12, visibility / 64); more than 12 bins share the nearest."""
+    RING = [(x, y) for y in range(4) for x in range(4) if not (1 <= x <= 2 and 1 <= y <= 2)]
+
+    def __init__(self, grid, lm, S, LH, fb, sun, sun_gain):
+        self.grid, self.lm, self.S, self.LH, self.fb = grid, lm, S, LH, fb
+        sd = _norm(sun["dir"])
+        self.sun = [c * sun_gain * max(0.0, sd[2]) for c in sun["color"]]
+        self.slots = {}
+        self.vals = []
+        self.used = 0
+
+    def light_at(self, o):
+        """(rgb bytes, alpha byte) of the grid at game position o (nearest stored column within 3 cells), or None."""
+        g = self.grid
+        cx, cy, cz = g.cell_of((o[0], o[1], o[2] + 16.0))
+        for r in range(4):
+            best = None
+            for dx in range(-r, r + 1):
+                for dy in range(-r, r + 1):
+                    if max(abs(dx), abs(dy)) != r:
+                        continue
+                    col = g.columns.get((cx + dx, cy + dy))
+                    if col is not None and (best is None or dx * dx + dy * dy < best[0]):
+                        best = (dx * dx + dy * dy, col)
+            if best:
+                z0, zn, first = best[1]
+                amb, vis = g.entry_light(first + min(max(cz - z0, 0), zn - 1), getattr(g, "gain", waw_lightgrid.AMBIENT_GAIN))
+                rgb = tuple(min(255, int((amb[k] + vis * self.sun[k]) * 128.0 + 0.5)) for k in range(3))
+                return rgb, min(255, int(vis * 255.0 + 0.5))
+        return None
+
+    def uv_at(self, o):
+        v = self.light_at(o)
+        if v is None:
+            return None
+        rgb, a = v
+        key = (rgb[0] // 12, rgb[1] // 12, rgb[2] // 12, a // 64)
+        k = self.slots.get(key)
+        if k is None:
+            if len(self.vals) < len(self.RING):
+                k = self.slots[key] = len(self.vals)
+                self.vals.append(rgb + (a,))
+                x, y = self.RING[k]
+                o4 = 4 * ((self.LH - self.fb + y) * self.S + self.S - self.fb + x)
+                self.lm[o4:o4 + 4] = bytes(rgb + (a,))
+            else:
+                k = min(range(len(self.vals)), key=lambda i: sum((self.vals[i][c] - (rgb + (a,))[c]) ** 2 for c in range(4)))
+        self.used += 1
+        x, y = self.RING[k]
+        return ((self.S - self.fb + x + 0.5) / self.S, (self.LH - self.fb + y + 0.5) / self.LH)
 
 
 def proto_box(pos, fv, vc):
@@ -1968,10 +2064,12 @@ def main():
     ap.add_argument("--max-pack", type=int, default=MAX_PACK)
     ap.add_argument("--no-instancing", action="store_true")
     ap.add_argument("--no-gfx", action="store_true", help="no CDET / CGFX sections (colour atlas + lightmap only)")
+    ap.add_argument("--no-light-grid", action="store_true", help="no CLGR section (constant dynamic model lighting)")
     ap.add_argument("--json")
     a = ap.parse_args()
     st = build(a.ff, a.out, a.iwd, a.max_tex, a.lm_size, a.sky, a.smodel_max_tris, a.sec_gain, a.sun_gain,
-               smodel_budget=a.smodel_budget, max_pack=a.max_pack, instancing=not a.no_instancing, gfx=not a.no_gfx)
+               smodel_budget=a.smodel_budget, max_pack=a.max_pack, instancing=not a.no_instancing, gfx=not a.no_gfx,
+               light_grid=not a.no_light_grid)
     js = a.json or os.path.splitext(a.out)[0] + ".json"
     with open(js, "w") as f:
         json.dump(st, f, indent=1, sort_keys=True)
