@@ -230,6 +230,17 @@ class Converters(unittest.TestCase):
         self.assertFalse(any("-l-k98-" in f for f in left))         # the oldest went
         self.assertTrue(any("-l-smk-" in f for f in left))
         self.assertTrue(os.path.isfile(r0["path"]))                 # the starter pack is never pruned
+        ra = w.build(cache, "codwaw.snd_russian", root, log=lambda *_: None)      # the nation pack (GsvrCodAudio) rides the loadout route
+        self.assertIn("-l-snd_russian-", ra["key"])
+        last = open(os.path.join(self.d, "argv.log")).read().splitlines()[-1]
+        self.assertIn("--loadout snd_russian --fx-blood-images ", last)           # cod6: original blood images on by default
+        self.assertNotIn("--fx-blood-images", open(os.path.join(self.d, "argv.log")).read().splitlines()[-2])  # weapon packs: never
+        os.utime(ra["path"], (10, 10))                               # older than every loadout pack ...
+        for i, code in enumerate(("mos", "ppsh", "bar")):
+            r = w.build(cache, "codwaw." + code, root, log=lambda *_: None)
+            os.utime(r["path"], (2000 + i, 2000 + i))
+        self.assertTrue(os.path.isfile(ra["path"]))                 # ... and still kept: nation packs count apart (AUDIO_KEEP)
+        self.assertEqual(len([f for f in os.listdir(cache) if "-l-" in f and "-l-snd_" not in f and f.endswith(".gsm")]), codwaw.LOADOUT_KEEP)
 
     def test_validate_weapons(self):
         good = os.path.join(self.d, "good.gsm")

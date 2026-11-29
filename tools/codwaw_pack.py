@@ -7,6 +7,10 @@ game is in this repo; the pack is written where --out says (the companion cache)
                        [--weapons thompson_mp,kar98k_mp,m1garand_mp] [--arms viewmodel_rus_guard_arms,...]
                        [--max-px 512] [--max-clip-s 6] [--impacts small,large|none]
   codwaw_pack.py build ... --loadout tom.colt.frag     one loadout pack (catalogue codes, see CATALOG; replaces --weapons)
+  codwaw_pack.py build ... --audio russian           the NATION pack of one nation (PACK_REV 11, docs/nation_pack.md; or --loadout
+                                                      snd_<nation>, the companion's models=codwaw.snd_<nation>): audio (footsteps per
+                                                      surface, leader dialog, battle chatter, music stingers, pain / death foley,
+                                                      AUDIO_NATIONS) + CXAN body anims + CFX1 effects; no weapons, see below
   codwaw_pack.py catalog                 the weapon catalogue as JSON (codes, classes, families, bipod twins)
   codwaw_pack.py check pack.gsm          validate + decode every table, print a summary (exit 1 on any error)
   codwaw_pack.py info  pack.gsm --json   the decoded tables as JSON (without the big arrays)
@@ -81,6 +85,16 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
                    entityLimitCount, fileNameOff, fileNameLen (original LoadedSound name)
   float varF[V*12] volMin, volMax, pitchMin, pitchMax, distMin, distMax, distReverbMax (units), probability, slavePercentage,
                    reverbSend, occlusionLevel, startDelay (ms)
+"CAUD" nation pack info (PACK_REV 10 audio pack, PACK_REV 11 nation pack; only in the nation pack): int32 byteLen + ASCII JSON (padded
+  to 4) {version 1, nation, voices (chatter voices in the pack), rateDiv (every sound stored at rate / rateDiv), zone (the localized map
+  zone of the voices), surfaces (AUDIO_SURFACES = waw_mappack SURF_TYPES = the map pack's CSRF ids); PACK_REV 11 adds pack "nation",
+  packRev, sections (["SAL1", "CXAN", "CFX1"] as present), dummies [{row, body, head, verts}] (the CDUM rows CXAN skins: the weapon
+  pack's CDUM[row] must have that body / head and a kind-9 mesh of exactly verts vertices, else the world leaves the body anims off)}.
+  The nation pack itself is a GSM1 pack with ONE placeholder
+  weapon record (gsvr_audio_<nation>, one 1 mm triangle, 8 x 8 atlas: GsvrModelLoader / validate_models want W, M > 0), empty CSK1 + WDF1
+  (GsvrCodPack.Parse wants both), SAL1 with every alias of audio_common_aliases() (common_mp.ff) + audio_voice_aliases() (the nation's
+  localized_mp_<map>.ff: leader dialog <voice>_1mc_*, chatter <pfx>_<n>_*, music mp_spawn / mp_victory / mx_*), the streamed ones read
+  from sound/<dir>/<name> of the iwds; the world plays it through a second GsvrModelLoader (GSVR GsvrCodAudio, docs/codwaw_sound.md).
 "CDUM" target dummies (original MP soldier models of the localized map zone, body + head, posed at frame 0 of the MP stand anim):
   int32 hdr[4]       dummies D, boxes B, 0, 0
   int32 dum[D*8]     GSM1 mesh (kind 9), boxFirst, boxCount, bodyNameOff, bodyNameLen, headNameOff, headNameLen, team (0 allies, 1 axis)
@@ -104,6 +118,24 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
   float tagF[T*4]    bind position xyz (Unity m, model space), 0     (every bone of the model, e.g. tag_turret, tag_barrel, tag_flash)
   int32 key[K*4]     vehicle, keyOff, keyLen (VEHICLEFILE key), strOff, strLen (the value as written)
   float keyF[K]      the value as a number (NaN = not a number / empty)
+"CXAN" MP soldier body animations (tools/waw_body.py; PACK_REV 10 in the weapon pack, PACK_REV 11: ONLY in the nation pack): the CDUM soldiers' kind-9 meshes skinned on one
+  canonical MP skeleton + pb_* full-body / pt_* torso clips of common_mp.ff at 15 fps (long loops cut to 4 s, seamless):
+  int32 hdr[16]      version 1, soldiers S, bones B (<= 255 skin bones), clips C, weight verts V, texels T, texW 1024, attach[5]
+                     (tag_weapon_right, tag_weapon_left, tag_eye, torso root torso_stabilizer, pitch pivot j_spinelower; bone or -1), 0 x 4
+  int32 sold[S*4]    CDUM row, GSM1 mesh (the kind-9 mesh, same vertex order; -1 in the nation pack = CDUM[row].mesh of the WEAPON
+                     pack), vertFirst, vertCount
+  int32 bone[B*4]    parent (-1), nameOff, nameLen, flags (bit0 torso layer bone, bit1 head model)
+  float bind[S*B*8]  per soldier per bone: the soldier's frame-0 pose (= its mesh pose) quat xyzw, pos xyz (Unity m), torso flag
+  int32 clip[C*8]    role (= index in waw_body.CLIPS), layer (0 body, 1 torso), frames F (0 = xanim missing), texelFirst, flags (bit0 loop,
+                     bit1 cut loop), nameOff, nameLen (clip name), xanimLen (the xanim name follows the clip name in the names region)
+  float clipF[C*4]   fps (15), seconds, source fps, 0
+  int32 vbone[V]     4 bone indices (one byte each)            float vweight[V*4] weights (sum 1)
+  half tex[T*4]      (float16, hdr[12] = 1, T even) frame f of clip c, bone b: texel texelFirst + f * 2B + 2b = quat xyzw, + 1 = pos xyz, 0 (model space of the
+                     CDUM mesh; torso clips: torso bones relative to the torso root, re-rooted on the base clip's torso root at draw time)
+"CFX1" the game's own effects (FX lane, PACK_REV 10 in the weapon pack, PACK_REV 11: ONLY in the nation pack): FxEffectDefs of localized_code_post_gfx_mp / common_mp / localized_common_mp
+  (+ the vehicle map zone) reachable from the MP FxImpactTable, every WeaponDef's flash / explosion effect and waw_fx.EXTRA_ROOTS:
+  elems, curves (RGBAHalf), one DXT5 atlas, the impact table, weapon -> effect rows. Exact layout: tools/waw_fx.py header,
+  docs/codwaw_fx.md. --fx none leaves it out.
 "CHUD" HUD images: int32 count, 0; per image int32[8] nameOff, nameLen, w, h, byteOffset (into the pixel area after the
   table), 0, 0, 0 + float[8] drawW, drawH, offsetX, offsetY (virtual 640x480 screen px), fadeSeconds, 0, 0, 0; then the
   RGBA32 pixels (top row first). damage_feedback = the MP hit marker (maps/mp/gametypes/_damagefeedback.gsc: 24x48 at
@@ -148,10 +180,12 @@ import waw_weapon  # noqa: E402
 import waw_tex  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_gfx  # noqa: E402
+import waw_body  # noqa: E402
+import waw_fx  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 9                # 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 11               # 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -332,6 +366,137 @@ STREAK_DIALOG = ("ourradaronline", "enemyradar", "friendlyartillery", "enemyarti
 STREAK_HUD = (("compass_radarline", 15.0, 15.0, 0.0, 0.0, 0.0), ("compassping_player", 15.0, 15.0, -7.5, -7.5, 0.0),
               ("compassping_enemyfiring", 15.0, 15.0, -7.5, -7.5, 0.0), ("compassping_green_mp", 15.0, 15.0, -7.5, -7.5, 0.0),
               ("compassping_dog", 15.0, 15.0, -7.5, -7.5, 0.0), ("compassping_explosion", 15.0, 15.0, -7.5, -7.5, 0.0))
+# ───────────── audio pack (PACK_REV 10, sound lane: footsteps, announcer, battle chatter, music, pain / death) ─────────────
+# One pack per NATION (`--audio <nation>` or the loadout code `snd_<nation>`: models=codwaw.snd_russian): what a player of that nation hears
+# in the original. The leader dialog is game["voice"][own team] (_globallogic.gsc playLeaderDialogOnPlayer), battle chatter is
+# playSoundToTeam (_battlechatter_mp.gsc doSound: only the speaker's team hears it), the spawn / victory music is the own team's
+# (game["music"]["spawn_" + team]). All voices + music are STREAMED in the install (type 2 aliases of the localized map zone,
+# sound/... wavs in main/localized_<lang>_iw*.iwd + iw_*.iwd, MS-ADPCM 44.1 kHz): about 500 s per nation = 90 MB as the world's
+# mono float32 at 44.1 kHz, so every sound of the audio pack is stored at half rate (AUDIO_RATE_DIV, 22.05 kHz, 2:1 with a
+# [1 2 1] / 4 low pass). Footsteps / foley come from common_mp.ff (loaded sounds). A weapon pack never carries any of this.
+AUDIO_SURFACES = ("default", "bark", "brick", "carpet", "cloth", "concrete", "dirt", "flesh", "foliage", "glass", "grass",
+                  "gravel", "ice", "metal", "mud", "paper", "plaster", "rock", "sand", "snow", "water", "wood", "asphalt",
+                  "ceramic", "plastic", "rubber", "cushion", "fruit", "paintedmetal", "player", "tallgrass")   # = waw_mappack.SURF_TYPES (CSRF)
+AUDIO_MOVES = ("walk", "run", "sprint", "prone")
+# nation -> (leader voice prefix game["voice"], chatter prefix level.teamPrefix, chatter voices of the game (bcVoiceNumber 0..n-1:
+# allies randomIntRange(0, 3), axis (0, 2)), music suffix, game["music"] key, localized map zones that carry that nation's voices)
+_LOC_RG = ("localized_mp_dome", "localized_mp_downfall", "localized_mp_roundhouse", "localized_mp_seelow", "localized_mp_outskirts")
+_LOC_UJ = ("localized_mp_makin", "localized_mp_airfield", "localized_mp_castle", "localized_mp_courtyard", "localized_mp_shrine")
+AUDIO_NATIONS = {"russian": ("RU_1mc_", "RU", 3, "ru", "soviet", _LOC_RG), "german": ("GE_1mc_", "GE", 2, "ge", "german", _LOC_RG),
+                 "marines": ("US_1mc_", "US", 3, "us", "usa", _LOC_UJ), "japanese": ("JP_1mc_", "JA", 2, "ja", "japanese", _LOC_UJ)}
+AUDIO_VOICES = 2            # chatter voices per nation in the pack (~12 MB each at 22 kHz; the axis nations have 2 in the game)
+AUDIO_RATE_DIV = 2
+AUDIO_MAX_CLIP_S = 45.0     # mx_match_end is 41 s; the mx_underscore loop (195 s, 17 MB) after it is left out
+# game["dialog"] values the world's modes say (_globallogic.gsc 4240-4300 + tdm / dm / ctf / sd.gsc), + the killstreak ones (STREAK_DIALOG)
+LEADER_DIALOG = ("team_deathmatch", "freeforall", "ctf", "searchdestroy", "tdm_boost", "ffa_boost", "ctf_boost", "obj_destroy",
+                 "obj_defend", "suddendeath_boost", "mission_success", "mission_fail", "draw", "winning", "losing", "lead_taken",
+                 "lead_lost", "timesup", "encourage_win", "encourage_lost", "halftime", "overtime", "wetake_flag", "theytake_flag",
+                 "theydrop_flag", "wedrop_flag", "wereturn_flag", "theyreturn_flag", "theycap_flag", "wecap_flag", "bomb_planted",
+                 "bomb_defused", "bomb_taken")
+# battle chatter lines MP plays (_battlechatter_mp.gsc level.bcSounds[partOne] + "_" + partTwo of every mpSayLocalSound caller; the
+# landmark / threat lines need trigger_landmark volumes the world has no copy of, so they are left out)
+CHATTER_LINES = ("inform_reloading_generic", "inform_attack_grenade", "inform_attack_smoke", "inform_attack_molotov",
+                 "inform_attack_satchel", "inform_attack_gas", "inform_attack_flare", "inform_attack_sticky", "inform_incoming_grenade",
+                 "inform_incoming_satchel", "inform_incoming_sticky", "inform_killfirm_infantry", "killstreak_enemy_artillery",
+                 "killstreak_enemy_dogs", "killstreak_enemy_recon", "taunt_killstreak_5friendly", "taunt_killstreak_10friendly",
+                 "taunt_killstreak_15friendly", "taunt_kill_killstreak", "teammate_near_suicide", "teammate_near_teamkill",
+                 "perk_loadout_deepimpact", "perk_loadout_juggernaut", "destructible_near_barrel", "destructible_near_car",
+                 "gametype_sd_enemyplant", "gametype_sd_friendlyplant")
+# music: game["music"] (spawn / victory of the nation, defeat, match_end = clientscripts/mp/_music.csc MATCH_END) + the gametype stingers
+# (mx_round_* of _globallogic.gsc endGame, mx_CTF_* of ctf.gsc, mx_SD_* of sd.gsc) with the nation's suffix
+MUSIC_NATION = ("mp_spawn_{key}", "mp_victory_{key}", "mx_round_win_{sfx}", "mx_round_loss_{sfx}", "mx_round_draw_{sfx}",
+                "mx_CTF_score_{sfx}", "mx_CTF_taken_{sfx}", "mx_CTF_return_{sfx}", "mx_SD_planted_{sfx}", "mx_SD_defused_{sfx}",
+                "mx_SD_pickup_{sfx}")
+MUSIC_SHARED = ("mp_defeat", "mx_match_end")
+# stingers every player hears in the SCORING team's version (playSoundOnPlayers without a team: ctf.gsc onCapture, sd.gsc onUsePlantObject /
+# bombDefused): the opposing nation's (AUDIO_PARTNER, the WaW MP maps pair them so) go along
+MUSIC_PARTNER = ("mx_CTF_score_{sfx}", "mx_SD_planted_{sfx}", "mx_SD_defused_{sfx}")
+AUDIO_PARTNER = {"russian": "german", "german": "russian", "marines": "japanese", "japanese": "marines"}
+# pain / death (MP has no pain or death VOICE: player_death is null.wav, the player only hears _healthoverlay.gsc's breathing and the
+# flame pain; others hear the body fall per surface and the gibs of _gib.gsc)
+PAIN_ALIASES = ("player_pain_small", "breathing_hurt", "breathing_hurt_start", "breathing_better", "breathing_heartbeat", "death_gibs",
+                "land_damage", "land_damage_plr")
+AUDIO_CODE = re.compile(r"^snd_([a-z]+)$")
+
+
+def audio_nation(nation):
+    """'russian' / 'ru' / 'soviet' ... -> the AUDIO_NATIONS key."""
+    k = (nation or "").lower()
+    alias = {"ru": "russian", "rus": "russian", "soviet": "russian", "ussr": "russian", "ge": "german", "ger": "german",
+             "us": "marines", "usa": "marines", "usmc": "marines", "american": "marines", "jp": "japanese", "ja": "japanese",
+             "jap": "japanese"}
+    k = alias.get(k, k)
+    if k not in AUDIO_NATIONS:
+        raise ValueError(f"unknown nation '{nation}' (one of {', '.join(AUDIO_NATIONS)})")
+    return k
+
+
+def audio_of_loadout(spec):
+    """'snd_russian' (the companion's models=codwaw.snd_<nation>) -> 'russian'; None for a weapon loadout."""
+    m = AUDIO_CODE.match((spec or "").lower())
+    return audio_nation(m.group(1)) if m else None
+
+
+def audio_common_aliases():
+    """Alias names of the audio pack that live in common_mp.ff: footsteps (normal + quiet, every move and surface, the player's own _plr
+    set), landings, pain / death foley. Missing combinations (e.g. step_walk_snow) are simply not in the install."""
+    out = []
+    for q in ("", "q"):
+        for m in AUDIO_MOVES:
+            for p in ("", "_plr"):
+                out += [f"{q}step_{m}{p}_{s}" for s in AUDIO_SURFACES]
+        for p in ("", "_plr"):
+            out += [f"{q}Land{p}_{s}" for s in AUDIO_SURFACES]
+    out += list(PAIN_ALIASES) + [f"bodyfall_{s}_large" for s in AUDIO_SURFACES]
+    return out
+
+
+def audio_voice_aliases(nation, voices=AUDIO_VOICES):
+    """Alias names of the nation's localized map zone: leader dialog, battle chatter of voices 0..voices-1, the nation's music + shared music."""
+    lead, bc, nvo, sfx, key, _z = AUDIO_NATIONS[audio_nation(nation)]
+    out = [lead + d for d in LEADER_DIALOG + STREAK_DIALOG]
+    for v in range(min(voices, nvo)):
+        out += [f"{bc}_{v}_{x}" for x in CHATTER_LINES]
+    out += [m.format(key=key, sfx=sfx) for m in MUSIC_NATION] + list(MUSIC_SHARED)
+    psfx = AUDIO_NATIONS[AUDIO_PARTNER[audio_nation(nation)]][3]
+    out += [m.format(sfx=psfx) for m in MUSIC_PARTNER]
+    return out
+
+
+def half_rate(sm):
+    """mono float32 array -> half the sample rate: [1 2 1] / 4 low pass, every second sample."""
+    n = len(sm)
+    out = array("f", bytes(4 * ((n + 1) // 2)))
+    for j in range(len(out)):
+        i = 2 * j
+        a = sm[i - 1] if i > 0 else sm[i]
+        c = sm[i + 1] if i + 1 < n else sm[i]
+        out[j] = 0.25 * a + 0.5 * sm[i] + 0.25 * c
+    return out
+
+
+def stream_key(dirname, name):
+    """StreamFileName (dir, name) -> the lower-case iwd member path 'sound/<dir>/<name>' ('\\' -> '/')."""
+    d = (dirname or "").replace("\\", "/").strip("/")
+    n = (name or "").replace("\\", "/").lstrip("/")
+    return ("sound/" + (d + "/" if d else "") + n).lower()
+
+
+def sound_iwd_index(main_dir):
+    """lower-case 'sound/...' member -> (iwd path, member name) over main/*.iwd (later iwds in name order override earlier ones, so a
+    localized_<lang>_iw*.iwd wins over iw_*.iwd like the game's search path)."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(main_dir, "*.iwd"))):
+        try:
+            z = zipfile.ZipFile(f)
+        except (OSError, zipfile.BadZipFile):
+            continue
+        for n in z.namelist():
+            if n.lower().startswith("sound/") and not n.endswith("/"):
+                out[n.lower()] = (f, n)
+    return out
+
+
 ENUM_KEYS = ("weaponType", "weaponClass", "fireType", "penetrateType", "impactType", "inventoryType", "clipType",
              "offhandClass", "stance", "activeReticleType", "playerAnimType", "overlayReticle", "overlayInterface",
              "guidedMissileType", "projExplosionType", "adsOverlayShader", "adsOverlayReticle")
@@ -906,10 +1071,30 @@ def num_or_nan(v):
     return f if math.isfinite(f) else float("nan")
 
 
-CHUNKS = {"CVEH": (enc_cveh, dec_cveh), "CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
+def enc_cfx1(o, name):
+    return o["_exact"] if "_exact" in o else waw_fx.enc_cfx1(o)
+
+
+def dec_cfx1(p, s):
+    return waw_fx.dec_cfx1(p)
+
+
+def enc_caud(o, name):
+    b = json.dumps(o, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("ascii")
+    return struct.pack("<i", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+def dec_caud(p, s):
+    n = struct.unpack_from("<i", p, 0)[0]
+    if n < 0 or 4 + n > len(p) or len(p) != 4 + n + (-n % 4):
+        raise ValueError("CAUD size")
+    return json.loads(p[4:4 + n].decode("ascii"))
+
+
+CHUNKS = {"CFX1": (enc_cfx1, dec_cfx1), "CVEH": (enc_cveh, dec_cveh), "CAUD": (enc_caud, dec_caud), "CSK1": (enc_csk1, dec_csk1), "WDF1": (enc_wdf1, dec_wdf1), "WDJ1": (enc_wdj1, dec_wdj1),
           "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
           "CUIM": (enc_cuim, dec_cuim),
-          "CNS1": (enc_cns1, dec_cns1)}
+          "CNS1": (enc_cns1, dec_cns1), "CXAN": (waw_body.enc_cxan, waw_body.dec_cxan)}
 
 
 def encode(pk):
@@ -1240,9 +1425,28 @@ def weapon_table(files):
 
 
 # ───────────────────────────── builder ─────────────────────────────
+def nation_builder(game_root, lang="auto", zone_dir=None, body_anims=True, fx=True, fx_blood_images=False, max_px=512):
+    """The Builder of a nation pack (Builder.run_audio): no weapons / arms / impacts / vehicles, the DEFAULT_DUMMIES soldiers only for
+    CXAN, every sound at 1 / AUDIO_RATE_DIV rate, streamed aliases read from the iwds."""
+    return Builder(game_root, lang, zone_dir, (), (), max_px, AUDIO_MAX_CLIP_S, (), DEFAULT_DUMMIES if body_anims else (), (),
+                   body_anims=body_anims, rate_div=AUDIO_RATE_DIV, streams=True, fx=fx, fx_blood_images=fx_blood_images)
+
+
+class _FxSubset:
+    """the FX-relevant assets of a walker (by_name only: FxEffectDef / Material / WeaponDef), so the big walker can be freed"""
+
+    def __init__(self, by_name):
+        self.by_name = by_name
+
+
+def fx_subset(w):
+    return _FxSubset({k: o for k, o in w.by_name.items() if k[0] in ("FxEffectDef", "Material", "WeaponDef", "FxImpactTable")})
+
+
 class Builder:
     def __init__(self, game_root, lang="auto", zone_dir=None, weapons=DEFAULT_WEAPONS, arms=DEFAULT_ARMS, max_px=512,
-                 max_clip_s=6.0, impacts=("small", "large"), dummies=DEFAULT_DUMMIES, vehicles=DEFAULT_VEHICLES):
+                 max_clip_s=6.0, impacts=("small", "large"), dummies=DEFAULT_DUMMIES, vehicles=DEFAULT_VEHICLES,
+                 body_anims=True, rate_div=1, streams=False, fx=True, fx_blood_images=False):
         self.game_root = game_root
         self.main_dir = os.path.join(game_root, "main")
         self.lang = find_lang(game_root, lang) if not zone_dir else (lang if lang != "auto" else "custom")
@@ -1253,9 +1457,20 @@ class Builder:
         self.arms_names = list(arms)
         self.max_px = max_px
         self.max_clip_s = max_clip_s
+        self.rate_div = max(1, int(rate_div))     # audio pack: 2 = every sound at half its rate (AUDIO_RATE_DIV)
+        self.streams = streams      # audio pack: type 2 (streamed) aliases are read from the iwds
+        self.snd_iwd = None         # streamed sounds: 'sound/...' iwd member index (sound_iwd_index), built on first use
+        self.ls_data = {}           # LoadedSound name -> its RIFF blob (aliases that only back-reference an earlier written sound)
+        self.alias_missing = []     # requested alias names the install does not have (audio pack report)
         self.impacts = tuple(impacts)
         self.dummy_names = list(dummies)
+        self.body_anims = body_anims
+        self.soldiers = []
         self.vehicle_names = list(vehicles)
+        self.fx_on = fx
+        self.fx_blood_images = fx_blood_images
+        self.fx_zone = None           # FX subset of the vehicle map zone (tank explosions), nation pack (run_audio)
+        self.mesh_tex = True          # False: add_mesh skips the textures (nation pack: CXAN only needs the dummies' vertices)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
@@ -1269,7 +1484,7 @@ class Builder:
 
     # ---- textures
     def tex(self, name, max_px=None):
-        if not name:
+        if not name or not self.mesh_tex:
             return None
         k = name.lower()
         if k in self.textures:
@@ -1339,6 +1554,8 @@ class Builder:
             return self.sound_of[nm], nm
         si = -1
         d = (ls.get("sound") or {}).get("data")
+        if not isinstance(d, waw_zone.Blob):
+            d = self.ls_data.get(nm)            # a back reference ("," name): the sound was written by an earlier alias of the zone
         if isinstance(d, waw_zone.Blob):
             b = d.bytes()
             try:
@@ -1380,8 +1597,35 @@ class Builder:
         else:
             sc = 1.0 / (32768.0 * nch)
             sm = array("f", [sum(a[i:i + nch]) * sc for i in range(0, len(a) - nch + 1, nch)])
+        if self.rate_div > 1 and rate > 32000 and len(sm) > 1:
+            for _k in range(self.rate_div // 2):
+                sm = half_rate(sm)
+                rate //= 2
         self.sounds.append({"name": nm, "rate": rate, "samples": sm})
         return len(self.sounds) - 1
+
+    def streamed_sound(self, ss):
+        """StreamedSound of a type 2 alias -> (GSM1 sound, 'sound/...' name): the wav is read from the install's iwds (sound/<dir>/<name>,
+        the game's stream path), -1 when it is not there or its codec is not supported."""
+        fn = (ss or {}).get("filename") or {}
+        key = stream_key(fn.get("dir"), fn.get("name"))
+        if key in self.sound_of:
+            return self.sound_of[key], key
+        if self.snd_iwd is None:
+            self.snd_iwd = sound_iwd_index(self.main_dir)
+        si = -1
+        src = self.snd_iwd.get(key)
+        if src is None:
+            self.unsupported[key] = "streamed file not in the iwds"
+        else:
+            try:
+                with zipfile.ZipFile(src[0]) as z:
+                    si = self.decode_sound(key, z.read(src[1]))
+            except Exception as ex:      # noqa: BLE001
+                self.unsupported[key] = str(ex)[:80]
+        self.sound_of[key] = si
+        progress("sounds", len(self.sound_of), len(self.sound_of) + 4)
+        return si, key
 
     def alias(self, name):
         """alias name -> SAL1 row (adds it, its variants, sounds and its secondary / chain layers), -1 if unknown."""
@@ -1406,8 +1650,10 @@ class Builder:
             si, fn = -1, ""
             if isinstance(sf, dict) and sf.get("type") == 1:
                 si, fn = self.loaded_sound(((sf.get("u") or {}).get("loadSnd")))
+            elif isinstance(sf, dict) and sf.get("type") == 2 and self.streams:
+                si, fn = self.streamed_sound((sf.get("u") or {}).get("streamSnd"))
             elif isinstance(sf, dict) and sf.get("type") == 2:
-                fn = "stream"
+                fn = "stream"                   # weapon packs: streamed layers stay out (size), the audio pack reads them
             self.variants.append({"sound": si, "flags": int(v.get("flags") or 0), "sequence": int(v.get("sequence") or 0),
                                   "falloff": int(v.get("volumeFalloffCurve") or 0),
                                   "limitType": int(v.get("limitType") or 0),
@@ -1504,6 +1750,7 @@ class Builder:
         for (tn, nm), o in self.zw.by_name.items():
             if tn == "snd_alias_list_t":
                 self.alias_index.setdefault(nm.lower(), o)
+        self.index_loaded(self.zw)
         self.iwi = waw_tex.iwi_index(self.main_dir)
         files = self.files = load_weapon_files(self.main_dir)
         if not files:
@@ -1531,6 +1778,7 @@ class Builder:
                 if k.startswith(f"bullet_{kind}_") and "_exit_" not in k:
                     self.alias(k)
         progress("sounds", 1, 1)
+        self.soldiers = []
         cdum = self.dummies() if self.dummy_names else {"dummies": [], "boxes": []}
         cveh = self.vehicles() if self.vehicle_names else {"vehicles": [], "tags": [], "keys": []}
         hud = {"images": []}
@@ -1579,6 +1827,8 @@ class Builder:
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CHUD", hud)]
               + ([("CDUM", cdum)] if cdum["dummies"] else []) + ([("CUIM", ui)] if ui["images"] or ui["strings"] else [])
               + ([("CNS1", cns)] if cns["normals"] else []) + ([("CVEH", cveh)] if cveh["vehicles"] else [])}
+        # PACK_REV 11: CXAN (body anims) + CFX1 (effects) are NOT in a weapon / loadout pack any more, they travel in the nation pack
+        # (run_audio, docs/nation_pack.md): together with them the weapon pack was over MAX_PACK
         progress("write", 0, 1)
         data = encode(pk)
         if len(data) > MAX_PACK and ui["images"]:
@@ -1618,6 +1868,155 @@ class Builder:
                 ", ".join(f"{k} ({v})" for k, v in sorted(self.unsupported.items())[:8]))
         if self.tex_missing:
             log(f"textures not found: {', '.join(sorted(self.tex_missing))}")
+        return self.stats
+
+    def index_loaded(self, w):
+        """LoadedSound name -> RIFF blob of a walked zone (for aliases whose sound file is a back reference)."""
+        self.ls_data = {}
+        for (tn, nm), o in w.by_name.items():
+            if tn == "LoadedSound" and isinstance(o, dict):
+                d = (o.get("sound") or {}).get("data")
+                if isinstance(d, waw_zone.Blob):
+                    self.ls_data.setdefault(str(nm).lstrip(","), d)
+
+    def use_zone(self, path):
+        """Walk a zone and make its alias lists the ones alias() resolves (the previous zone's are dropped)."""
+        self.zw = open_walker(path)
+        self.alias_index = {}
+        for (tn, nm), o in self.zw.by_name.items():
+            if tn == "snd_alias_list_t":
+                self.alias_index.setdefault(nm.lower(), o)
+        self.index_loaded(self.zw)
+
+    def nation_extras(self):
+        """PACK_REV 11: the nation pack's CXAN + CFX1 (docs/nation_pack.md), built exactly as the weapon pack built them in PACK_REV 10.
+        CXAN: the DEFAULT_DUMMIES soldiers are posed again (same models, same frame-0 pose, same surface / vertex order as the weapon
+        pack's CDUM meshes; textures skipped, the meshes are dropped again) and skinned; sold.mesh = -1 (the nation pack has no
+        soldier mesh: the world takes CDUM[sold.dummy].mesh of the weapon pack). CFX1: impact table + every MP WeaponDef's effects +
+        EXTRA_ROOTS of the zones + the first VEHICLE_ZONES map zone. -> (cxan or None, cfx or None, CAUD dummies check list)."""
+        cxan, cfx, dums = None, None, []
+        if not ((self.body_anims and self.dummy_names) or self.fx_on):
+            return cxan, cfx, dums
+        progress("body", 0, 2)
+        self.zw = open_walker(os.path.join(self.zone_dir, "common_mp.ff"))
+        self.iwi = waw_tex.iwi_index(self.main_dir) if self.main_dir and os.path.isdir(self.main_dir) else {}
+        if self.body_anims and self.dummy_names:
+            self.soldiers, self.mesh_tex, keep = [], False, self.meshes
+            self.meshes = []
+            try:
+                cdum = self.dummies()
+                sold = [dict(sd, mesh=-1) for sd in self.soldiers]
+                cxan = waw_body.build(self.zw, sold, log) if sold else None
+                if cxan:
+                    by = {sd["dummy"]: sd["vertCount"] for sd in self.soldiers}
+                    dums = [{"row": i, "body": d["body"], "head": d["head"], "verts": by.get(i, 0)} for i, d in enumerate(cdum["dummies"])]
+            except Exception as ex:      # noqa: BLE001 - a failure only costs the body anims (the world keeps its static dummies)
+                log(f"body anims: CXAN left out ({type(ex).__name__}: {ex})")
+                cxan = None
+            finally:
+                self.soldiers, self.mesh_tex, self.meshes = [], True, keep
+        progress("body", 1, 2)
+        if self.fx_on:
+            for zn in VEHICLE_ZONES:
+                pth = os.path.join(self.zone_dir, zn + ".ff")
+                if os.path.isfile(pth):
+                    self.fx_zone = fx_subset(open_walker(pth))     # the map zone's own effects (tank explosions)
+                    break
+            cfx = self.effects()
+            if cfx is not None and not cfx["effects"]:
+                cfx = None
+        progress("body", 2, 2)
+        self.zw = None
+        return cxan, cfx, dums
+
+    def run_audio(self, out, nation, voices=AUDIO_VOICES):
+        """The NATION pack of one nation (PACK_REV 11, docs/nation_pack.md; was the PACK_REV 10 audio pack): SAL1 + the sounds of
+        AUDIO_NATIONS, + CXAN body anims + CFX1 effects (nation_extras), one placeholder weapon record / triangle (the GSM1 loader and
+        the companion's validate_models want W, M > 0), empty CSK1 + WDF1 (GsvrCodPack.Parse wants both) and CAUD."""
+        t0 = time.time()
+        nation = audio_nation(nation)
+        lead, bc, nvo, _sfx, _key, zones = AUDIO_NATIONS[nation]
+        plan(zone=10, sounds=60, body=25, write=5)
+        progress("zone", 0, 3)
+        self.use_zone(os.path.join(self.zone_dir, "common_mp.ff"))
+        want_common = audio_common_aliases()
+        for nm in want_common:
+            if self.alias(nm) < 0:
+                self.alias_missing.append(nm)
+        progress("zone", 1, 3)
+        zone = None
+        for z in zones:
+            p = os.path.join(self.zone_dir, z + ".ff")
+            if not os.path.isfile(p):
+                continue
+            self.use_zone(p)
+            if (lead + "mission_success").lower() in self.alias_index:
+                zone = z
+                break
+        if zone is None:
+            raise FileNotFoundError(f"no localized map zone of {', '.join(zones)} with the {nation} voices in {self.zone_dir}")
+        progress("zone", 2, 3)
+        want_voice = audio_voice_aliases(nation, voices)
+        for nm in want_voice:
+            if self.alias(nm) < 0:
+                self.alias_missing.append(nm)
+        self.zw, self.alias_index, self.ls_data = None, {}, {}
+        progress("zone", 3, 3)
+        progress("sounds", 1, 1)
+        cxan, cfx, dums = self.nation_extras()
+        w = {"id": 1, "name": "gsvr_audio_" + nation, "meshP": 0, "meshW": -1, "meshV": -1, "sounds": [-1] * 10, "ev0": 0, "nev": 0,
+             "flags": 0, "animClass": 0, "wdfRow": -1, "muzzleP": (0.0, 0.0, 0.0), "muzzleV": (0.0, 0.0, 0.0), "reload_s": 0.0,
+             "draw_s": 0.0, "grip": (0.0, 0.0, 0.0, 1.0)}
+        mesh = {"kind": K_P, "wid": 1, "idx": [0, 1, 2], "uv": [0.0] * 6,
+                "poses": [([0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001, 0.0], [0.0, 0.0, 1.0] * 3)]}
+        csk = {"texW": TEX_W, "rigs": [], "bones": [], "clips": [], "notes": [], "skins": [], "vbone": _i([]), "vweight": _f([]),
+               "tex": _f([])}
+        caud = {"version": 1, "nation": nation, "voices": min(voices, nvo), "rateDiv": self.rate_div, "zone": zone,
+                "surfaces": list(AUDIO_SURFACES), "pack": "nation", "packRev": PACK_REV,
+                "sections": ["SAL1"] + (["CXAN"] if cxan else []) + (["CFX1"] if cfx else []), "dummies": dums}
+        pk = {"flags": 1, "atlas": {"w": 8, "h": 8, "mips": 1, "data": b"\xff" * 256}, "weapons": [w], "meshes": [mesh],
+              "sounds": self.sounds, "events": [],
+              "chunks": [("CSK1", csk), ("WDF1", {"rows": [], "cols": [], "val": _f([])}),
+                         ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
+              + ([("CXAN", cxan)] if cxan else []) + ([("CFX1", cfx)] if cfx else [])}
+        progress("write", 0, 1)
+        data = encode(pk)
+        for fh_ in (512, 256):
+            if len(data) <= MAX_PACK or not cfx:
+                break
+            cfx = self.effects(atlas_max_h=fh_)                      # the effect images give way first (atlas 2048 x fh_)
+            pk["chunks"] = [c for c in pk["chunks"] if c[0] != "CFX1"] + ([("CFX1", cfx)] if cfx and cfx["effects"] else [])
+            log(f"effect atlas reduced to fit the nation pack: 2048x{fh_}")
+            data = encode(pk)
+        validate(data)
+        tmp = out + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, out)
+        progress("write", 1, 1)
+        nsamp = sum(len(s["samples"]) for s in self.sounds)
+        found = [a["name"] for a in self.aliases]
+        self.stats = {"bytes": len(data), "nation": nation, "zone": zone, "voices": caud["voices"], "aliases": len(self.aliases),
+                      "variants": len(self.variants), "sounds": len(self.sounds), "samples": nsamp, "soundBytes": nsamp * 4,
+                      "soundSeconds": round(sum(len(s["samples"]) / s["rate"] for s in self.sounds), 1),
+                      "requested": len(want_common) + len(want_voice), "missing": len(self.alias_missing),
+                      "missingVoice": [m for m in self.alias_missing if m in want_voice],
+                      "unsupportedSounds": len(self.unsupported), "found": found,
+                      "bodyClips": len([c for c in cxan["clips"] if c["frames"]]) if cxan else 0,
+                      "bodyBones": len(cxan["bones"]) if cxan else 0,
+                      "cxanBytes": len(waw_body.enc_cxan(cxan, lambda s: (0, 0))) if cxan else 0,
+                      "fx": dict(getattr(self, "stats_fx", {}) or {}, bytes=len(waw_fx.enc_cfx1(cfx)) if cfx else 0),
+                      "seconds": round(time.time() - t0, 1)}
+        log(f"{out}: nation pack {nation}: CXAN {self.stats['cxanBytes'] / 1e6:.2f} MB ({self.stats['bodyClips']} clips), "
+            f"CFX1 {self.stats['fx']['bytes'] / 1e6:.2f} MB; audio (voices of {zone}, {caud['voices']} chatter voices): {len(self.aliases)} aliases / "
+            f"{len(self.variants)} variants, {len(self.sounds)} sounds ({self.stats['soundSeconds']} s at 1/{self.rate_div} rate, "
+            f"{nsamp * 4 / 1e6:.2f} MB), {len(self.alias_missing)} of {self.stats['requested']} requested aliases not in the install, "
+            f"{len(data)} bytes ({len(data) / 1e6:.2f} MB) in {self.stats['seconds']} s")
+        if self.stats["missingVoice"]:
+            log("voice / music aliases not in the install: " + ", ".join(self.stats["missingVoice"][:20]))
+        if self.unsupported:
+            log(f"sounds left out ({len(self.unsupported)}): " +
+                ", ".join(f"{k} ({v})" for k, v in sorted(self.unsupported.items())[:8]))
         return self.stats
 
     def detail_atlas(self, rects, aw, ah):
@@ -1722,7 +2121,33 @@ class Builder:
             log(f"dummy {body_n} + {head_n}: {len(P)} verts, {d['boxCount']} hit boxes, height {hi[1] - lo[1]:.2f} m, "
                 f"eye {eye:.2f} m{'' if anim else ' (bind pose: ' + DUMMY_ANIM + ' not in common_mp)'}")
             out["dummies"].append(d)
+            self.soldiers.append({"dummy": len(out["dummies"]) - 1, "mesh": mi, "rig": rig, "world0": world, "vertCount": len(P)})
         return out
+
+    def effects(self, atlas_max_h=1024):
+        """CFX1 (tools/waw_fx.py): the zones' FX (impact table, every MP WeaponDef's flash / explosion effect, EXTRA_ROOTS) with the
+        install's images in one DXT5 atlas. A failure only costs the effects (the world keeps its own simple ones)."""
+        try:
+            ws = [self.zw]
+            for z in waw_fx.ZONES:
+                if z == "common_mp.ff":
+                    continue
+                pth = os.path.join(self.zone_dir, z)
+                if os.path.isfile(pth):
+                    ws.insert(0 if z.startswith("localized_code") else len(ws), fx_subset(open_walker(pth)))
+            if self.fx_zone is not None:
+                ws.append(self.fx_zone)
+            b = waw_fx.FxBuilder(ws, self.iwi, log=log, blood_images=self.fx_blood_images, atlas_max_h=atlas_max_h)
+            table = next((o for w in ws for (tn, _n), o in w.by_name.items() if tn == "FxImpactTable" and isinstance(o, dict)), None)
+            weapons = [o for w in ws for (tn, _n), o in w.by_name.items() if tn == "WeaponDef" and isinstance(o, dict)]
+            obj = b.build(table, weapons)
+            self.stats_fx = b.stats
+            log(f"effects: {b.stats['effects']} effects, {b.stats['elems']} elems ({b.stats['particleElems']} particle), "
+                f"{b.stats['materials']} materials, atlas {b.stats['atlas'][0]}x{b.stats['atlas'][1]}, skipped {b.stats['skipped']}")
+            return obj
+        except Exception as ex:          # noqa: BLE001
+            log(f"effects: CFX1 left out ({type(ex).__name__}: {ex})")
+            return None
 
     def vehicles(self):
         """CVEH: the MP tanks (DEFAULT_VEHICLES) from the first map zone of VEHICLE_ZONES that has the xmodel + vehicles/<type> rawfile:
@@ -2023,10 +2448,20 @@ def summarize(pk):
         out["wdf1"] = [len(wdf["rows"]), len(wdf["cols"])]
     if hud:
         out["hud"] = [(im["name"], im["w"], im["h"]) for im in hud["images"]]
+    caud = chunk(pk, "CAUD")
+    if caud:
+        out["audio"] = caud
     cdum = chunk(pk, "CDUM")
     if cdum:
         out["dummies"] = [{"body": d["body"], "head": d["head"], "team": d["team"], "boxes": d["boxCount"],
                            "height": round(d["maxs"][1] - d["mins"][1], 3), "eye": round(d["eye"], 3)} for d in cdum["dummies"]]
+    cfx = chunk(pk, "CFX1")
+    if cfx:
+        out["fx"] = waw_fx.summary(cfx)
+    cxan = chunk(pk, "CXAN")
+    if cxan:
+        out["body"] = {"soldiers": [[sd["dummy"], sd["mesh"], sd["vertCount"]] for sd in cxan["soldiers"]], "bones": len(cxan["bones"]),
+                       "clips": len([c for c in cxan["clips"] if c["frames"]]), "texels": len(cxan["tex"]) // 4}
     cveh = chunk(pk, "CVEH")
     if cveh:
         out["vehicles"] = [{"type": v["type"], "model": v["model"], "meshes": [v["hull"], v["turret"], v["barrel"]], "tags": v["tagCount"],
@@ -2082,6 +2517,15 @@ def main(argv=None):
     b.add_argument("--impacts", default="small,large", help="bullet impact alias sets: small,large or none")
     b.add_argument("--dummies", default="default", help="target dummies: default (rus guard, ger honour guard, usa raider, jap imperial infantry rifle soldiers) or none")
     b.add_argument("--vehicles", default="default", help="MP tanks (CVEH): default (t34_mp, panzer4_mp from the tank maps' zones) or none")
+    b.add_argument("--body-anims", default="default", help="nation pack: CXAN MP soldier body animations (skinned dummies): default or none")
+    b.add_argument("--audio", help="build the NATION pack of one nation instead (russian, german, marines, japanese): footsteps, leader "
+                                   "dialog, battle chatter, music, pain / death + CXAN body anims + CFX1 effects; also the loadout code "
+                                   "snd_<nation>")
+    b.add_argument("--voices", type=int, default=AUDIO_VOICES, help="audio pack: battle chatter voices of the nation")
+    b.add_argument("--fx", default="all", help="nation pack: the game's own effects (CFX1): all or none")
+    b.add_argument("--fx-blood-images", action="store_true",
+                   help="CFX1: a blood material whose image is the install's transparent placeholder (German retail) takes the iwd image of "
+                        "its own name instead (default off: the install's look)")
     b.add_argument("--stats", help="write the build statistics as JSON here")
     b.add_argument("out")
     sp.add_parser("catalog", help="print the weapon catalogue (codes, classes, families, bipod twins) as JSON")
@@ -2095,12 +2539,23 @@ def main(argv=None):
                          indent=1))
         return 0
     if a.cmd == "build":
+        nation = a.audio or (audio_of_loadout(a.loadout) if a.loadout else None)
+        if nation:
+            bd = nation_builder(a.game_root, a.lang, a.zone_dir, body_anims=a.body_anims != "none" and a.dummies != "none",
+                                fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
+            st = bd.run_audio(a.out, nation, a.voices)
+            if a.stats:
+                with open(a.stats, "w") as fh:
+                    json.dump(st, fh, indent=1)
+            return 0
         if a.loadout:
             a.weapons = ",".join(loadout_weapons(a.loadout))
         imp = () if a.impacts in ("", "none") else tuple(x for x in a.impacts.split(",") if x)
         bd = Builder(a.game_root, a.lang, a.zone_dir, [x for x in a.weapons.split(",") if x],
                      [x for x in a.arms.split(",") if x], a.max_px, a.max_clip_s, imp,
-                     () if a.dummies == "none" else DEFAULT_DUMMIES, () if a.vehicles == "none" else DEFAULT_VEHICLES)
+                     () if a.dummies == "none" else DEFAULT_DUMMIES, () if a.vehicles == "none" else DEFAULT_VEHICLES,
+                     a.body_anims != "none",
+                     fx=a.fx != "none", fx_blood_images=a.fx_blood_images)
         st = bd.run(a.out)
         if a.stats:
             with open(a.stats, "w") as fh:

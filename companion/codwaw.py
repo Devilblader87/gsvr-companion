@@ -10,6 +10,12 @@ Routes (the existing ones, nothing new for the world):
                                               models=codwaw.sprs.dp.colt.frag: scoped Springfield, DP-28 + its bipod twin, Colt, frag):
                                               a weapon costs ~13-20 MB, so the world asks for the weapons it wants instead of one pack
                                               with all 70 (VRChat 100 MB). Cached per loadout, the 6 newest loadout packs are kept.
+  [GSVR-REQ] models=codwaw.snd_<nation>   -> the NATION pack (russian / german / marines / japanese: footsteps, leader dialog, battle
+                                              chatter, music + CXAN body anims + CFX1 effects, PACK_REV 11, docs/nation_pack.md of the
+                                              codwaw repo; tools/codwaw_pack.py --loadout snd_<nation> --fx-blood-images), asked for by the
+                                              world's second model loader (GsvrCodAudio) while the weapon pack is not loading; ~60-67 MB,
+                                              kept apart from the loadout packs (AUDIO_KEEP). Blood = the install's original blood images
+                                              (NATION_ARGS); the player's in-world blood switch still turns it off.
   [GSVR-REQ] map=codwaw/mp_dome req=<id>   -> GET /pack/current.bin = the map as GSV3 (tools/waw_mappack.py, GsvrPackLoader reads it)
 status.json "ownership": {"codwaw": true} once an install with zone/<lang>/common_mp.ff + main/iw_00.iwd was found;
 /index.json lists the maps of MAPS that the install has (mp_dome first; docs/codwaw_maps.md).
@@ -49,6 +55,9 @@ SOURCE_FILE = "codwaw_SOURCE.txt"
 LOADOUT_CODE = re.compile(r"^[a-z0-9_]{1,12}$")
 LOADOUT_MAX_CODES = 6           # codes in one request (primary, secondary, grenades; bipod twins are added by the converter)
 LOADOUT_KEEP = 6                # loadout packs kept in the cache (~70 MB each)
+AUDIO_KEEP = 4                  # nation packs (loadout code snd_<nation>, one per nation) kept besides them
+AUDIO_LOADOUT = re.compile(r"^snd_[a-z]+$")
+NATION_ARGS = "--fx-blood-images"   # owner decision cod6: nation packs carry the original blood images of the install's iwds
 
 
 def split_mod(mod):
@@ -399,27 +408,31 @@ class WeaponBuilder:
         self.timeout = timeout
         self.lang = lang
         self.template = runtime.script_prefix(self.frozen) + " build --game-root {game_root} --lang {lang} {out}"
-        self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template).encode()).hexdigest()[:12]
+        self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template + "|" + NATION_ARGS).encode()).hexdigest()[:12]
 
     def mod_version(self, mod):
         return self.version
 
     def argv(self, **kw):
         loadout = kw.pop("loadout", "")
-        tmpl = self.template.replace("{out}", "--loadout {loadout} {out}") if loadout else self.template
+        extra = (" " + NATION_ARGS) if AUDIO_LOADOUT.match(loadout) and NATION_ARGS else ""
+        tmpl = self.template.replace("{out}", "--loadout {loadout}" + extra + " {out}") if loadout else self.template
         out = [tok.format(python=self.python, converter=self.converter, loadout=loadout, **kw) for tok in shlex.split(tmpl, posix=True)]
         if out and out[0] == self.python and "-X" not in out[1:3] and not self.frozen:
             out[1:1] = ["-X", "utf8"]
         return out
 
     def prune_loadouts(self, cache_dir, keep_path, log=print):
-        """Old loadout packs (codwaw-weapons-<lang>-<inputs>-l-<spec>-<version>.gsm) beyond the LOADOUT_KEEP newest are deleted."""
+        """Old loadout packs (codwaw-weapons-<lang>-<inputs>-l-<spec>-<version>.gsm) beyond the LOADOUT_KEEP newest are deleted; the nation
+        packs (spec snd_<nation>) are counted apart (AUDIO_KEEP), so changing loadouts never drops the nation's sounds."""
         try:
             packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
                            if f.startswith("codwaw-weapons-") and "-l-" in f and f.endswith(".gsm"))
         except OSError:
             return
-        for _m, f in packs[:-LOADOUT_KEEP]:
+        audio = [p for p in packs if "-l-snd_" in p[1]]
+        weapons = [p for p in packs if "-l-snd_" not in p[1]]
+        for _m, f in weapons[:-LOADOUT_KEEP] + audio[:-AUDIO_KEEP]:
             if os.path.join(cache_dir, f) != keep_path:
                 try:
                     os.remove(os.path.join(cache_dir, f))
