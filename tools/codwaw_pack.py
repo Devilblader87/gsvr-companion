@@ -195,7 +195,7 @@ import waw_zombies  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 13               # 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 14               # 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -456,7 +456,7 @@ PAIN_ALIASES = ("player_pain_small", "breathing_hurt", "breathing_hurt_start", "
 AUDIO_CODE = re.compile(r"^snd_([a-z]+)$")
 # Nazi Zombies pack (docs/zombie_pack.md): loadout code zm_<map> (the companion's models=codwaw.zm_asylum) -> the SP zombie map zone
 ZOMBIE_CODE = re.compile(r"^zm_([a-z]+)$")
-ZOMBIE_PACK_MAPS = {"asylum": "nazi_zombie_asylum", "sumpf": "nazi_zombie_sumpf"}
+ZOMBIE_PACK_MAPS = {"asylum": "nazi_zombie_asylum", "sumpf": "nazi_zombie_sumpf", "prototype": "nazi_zombie_prototype"}
 ZOMBIE_MAX_PX = 512            # the zombie skins are seen at arm's length: 512 px like the weapons
 
 
@@ -2552,7 +2552,18 @@ class Builder:
         progress("zone", 1, 3)
         self.use_zone(zpath)
         progress("zone", 2, 3)
-        for nm in waw_zombies.SOUND_ALIASES:
+        raw0 = waw_zombies.rawfiles_of(self.zw.u, self.zw)
+        ppatch = os.path.join(self.zone_dir, zmap + "_patch.ff")          # _zombiemode_dogs.gsc of Shi No Numa lives in its _patch.ff
+        if os.path.isfile(ppatch):
+            try:
+                pw = open_walker(ppatch)
+                raw0.update(waw_zombies.rawfiles_of(pw.u, pw))
+                pw = None
+            except Exception as ex:      # noqa: BLE001 - only the dog rules depend on it
+                log(f"{zmap}_patch.ff unreadable ({type(ex).__name__}: {ex}): no dog rounds")
+        dogs_on = waw_zombies.dog_rules(raw0) is not None           # codwaw-zmaps: hellhounds (Shi No Numa)
+        want_z = tuple(waw_zombies.SOUND_ALIASES) + (waw_zombies.DOG_SOUND_ALIASES if dogs_on else ())
+        for nm in want_z:
             if self.alias(nm) < 0:
                 self.alias_missing.append(nm)
         progress("zone", 3, 3)
@@ -2594,13 +2605,41 @@ class Builder:
             self.soldiers.append({"dummy": len(variants), "mesh": mi, "rig": rig, "world0": world, "vertCount": nv})
             variants.append({"body": bn, "head": hn, "verts": nv, "mesh": mi})
             log(f"zombie {bn} + {hn}: {nv} verts, mesh {mi}")
+        # codwaw-zmaps: the hellhounds as soldiers after the 4 zombie variants (their skeleton renamed waw_zombies.DOG_PREFIX + name)
+        dog_list = []
+        if dogs_on and len(variants) == 4:
+            for dn in waw_zombies.dog_models(raw0):
+                try:
+                    dm = X.model_from_zone(w, dn) if have(dn) else None
+                except (KeyError, ValueError) as ex:
+                    log(f"dog model {dn}: {ex}")
+                    dm = None
+                if not dm:
+                    log(f"dog {dn}: not in {zmap}, skipped")
+                    continue
+                dm = dict(dm)
+                dm["bones"] = [dict(b, name=waw_zombies.DOG_PREFIX + b["name"]) for b in dm["bones"]]
+                rig = waw_pose.build_rig([(dm, None)])
+                rig["models"].append(({"name": "", "bones": [], "lods": [{"surfs": []}]}, len(rig["bones"])))   # part_of: all body
+                world = waw_pose.pose(rig, None)
+                mats = skin_mats(world, waw_pose.bind_world(rig))
+                surfs = [(sf,) + skin_surface(sf, mats, 0) for sf in dm["lods"][0]["surfs"]]
+                mi = self.add_mesh(K_DUMMY, -1, surfs, ZOMBIE_MAX_PX)
+                nv = len(self.meshes[mi]["texkeys"])
+                self.soldiers.append({"dummy": len(variants), "mesh": mi, "rig": rig, "world0": world, "vertCount": nv})
+                dog_list.append(len(variants))
+                variants.append({"body": dn, "head": "", "verts": nv, "mesh": mi, "dog": 1})
+                log(f"hellhound {dn}: {nv} verts, mesh {mi}")
+        elif dogs_on:
+            log(f"hellhounds left out: {len(variants)} zombie variants (the world wants the dogs after exactly 4)")
         progress("body", 1, 2)
         czan = None
         if self.soldiers:
             try:
                 czan = waw_body.build(w, self.soldiers, log, clips=waw_zombies.BODY_CLIPS,
                                       root_motion=lambda n: n.startswith(waw_zombies.BODY_ROOT_MOTION),
-                                      speeds=lambda an: waw_zombies.root_speed(w.by_name[("XAnimParts", an)]) * waw_zombies.INCH)
+                                      speeds=lambda an: waw_zombies.root_speed(w.by_name[("XAnimParts", an)]) * waw_zombies.INCH,
+                                      bone_prefix=waw_zombies.dog_clip)
             except Exception as ex:      # noqa: BLE001 - a failure only costs the zombie body anims (the world keeps CZRG)
                 log(f"zombie body anims: CZAN left out ({type(ex).__name__}: {ex})")
                 czan = None
@@ -2621,6 +2660,32 @@ class Builder:
                        "vweight": _f([]), "tex": _f([])}
             finally:
                 self.alias_max_var = None
+        # codwaw-zmaps: zombie aliases this zone lacks, from the other zombie zones of the install (same alias name only)
+        donated, dbytes = {}, {}
+        for dz in waw_zombies.ALIAS_DONORS:
+            miss = [nm for nm in want_z if self.alias_rows.get(nm.lower(), -1) < 0]
+            dpath = os.path.join(self.zone_dir, dz + ".ff")
+            if not miss or dz == zmap or not os.path.isfile(dpath):
+                continue
+            self.use_zone(dpath)
+            got = []
+            for nm in miss:
+                if nm in waw_zombies.DONOR_SKIP:
+                    continue
+                self.alias_rows.pop(nm.lower(), None)
+                n0 = sum(len(s_["samples"]) for s_ in self.sounds)
+                if self.alias(nm) >= 0:
+                    got.append(nm)
+                    dbytes[nm] = (sum(len(s_["samples"]) for s_ in self.sounds) - n0) * 4
+            for nm in got:
+                while nm in self.alias_missing:
+                    self.alias_missing.remove(nm)
+            if got:
+                donated[dz] = got
+                log(f"zombie sounds: {len(got)} aliases {zmap} lacks taken from {dz}.ff (same names, "
+                    f"{sum(dbytes.get(n, 0) for n in got) / 1e6:.2f} MB)")
+                if os.environ.get("CODWAW_DONOR_LOG"):
+                    log("  " + ", ".join(f"{n} {dbytes[n] / 1e6:.2f}" for n in sorted(got, key=lambda n: -dbytes[n])))
         self.zw, self.alias_index, self.ls_data = None, {}, {}
         eq_recs, eq_list = self.add_equipment(eq_recs, eq_meshes)
         aw, ah, atlas, rects = pack_atlas(self.textures)
@@ -2641,7 +2706,8 @@ class Builder:
         caud = {"version": 1, "pack": "zombies", "map": zmap, "packRev": PACK_REV, "rateDiv": self.rate_div,
                 "surfaces": list(AUDIO_SURFACES), "variants": variants,
                 "sections": ["SAL1"] + (["CZAN"] if czan else []) + (["CFX1"] if cfx else []),
-                "aliases": [a["name"] for a in self.aliases if a["name"].lower() in {x.lower() for x in waw_zombies.SOUND_ALIASES}],
+                "aliases": [a["name"] for a in self.aliases if a["name"].lower() in {x.lower() for x in want_z}],
+                "dogs": dog_list, "donated": donated,
                 "equipment": eq_list, "weapons": zw_list}
         pk = {"flags": 1, "atlas": {"w": aw, "h": ah, "mips": MIPS, "data": atlas}, "weapons": [wpn] + eq_recs + zw_recs, "meshes": meshes,
               "sounds": self.sounds, "events": events,

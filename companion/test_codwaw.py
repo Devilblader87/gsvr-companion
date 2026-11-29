@@ -146,6 +146,7 @@ class Installs(unittest.TestCase):
         self.assertEqual(list(idx["maps"]), ["mp_dome", "nazi_zombie_asylum", "nazi_zombie_sumpf"])      # after MAPS, Nazi Zombies
         self.assertEqual(idx["maps"]["nazi_zombie_asylum"]["title"], "Verr\u00fcckt")
         self.assertEqual(idx["maps"]["nazi_zombie_sumpf"]["title"], "Shi No Numa")
+        self.assertEqual(codwaw.map_title("nazi_zombie_prototype"), "Nacht der Untoten")       # codwaw-zmaps
         self.assertFalse(set(codwaw.ZOMBIE_MAPS) & set(codwaw.MAPS))       # the TDM board list stays MP only
 
     def test_not_an_install(self):

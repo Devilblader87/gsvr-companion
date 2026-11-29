@@ -275,13 +275,14 @@ def clip_frames(anim, fps=BODY_FPS, cap=LOOP_CAP_S, xfade=LOOP_XFADE_S, root_mot
 
 
 # ───────────────────────────── chunk ─────────────────────────────
-def build(zone_walker, soldiers, log=print, clips=None, root_motion=None, speeds=False):
+def build(zone_walker, soldiers, log=print, clips=None, root_motion=None, speeds=False, bone_prefix=None):
     """soldiers: [{dummy, mesh, rig, world0 (the soldier's frame-0 pose = its mesh pose), vertCount}] (codwaw_pack.Builder.dummies)
     -> CXAN chunk dict (or None when no soldier / no clip).
     clips: the (name, xanim, layer) table (default CLIPS, the MP soldier set; the Nazi Zombies pack passes waw_zombies.BODY_CLIPS);
     root_motion(name) -> bool: which clips keep the delta part (default: the death clips); speeds: clipF[3] = the clip's root speed
     in m/s (True: the decoded delta part's horizontal travel / duration, or a callable xanim name -> m/s; 0 in the MP CXAN, so the nation
-    packs stay byte-identical)."""
+    packs stay byte-identical); bone_prefix(name) -> str: the clip's bone names get that prefix (the Nazi Zombies pack's hellhounds: their
+    skeleton is renamed zd_* so it sits beside the zombies' in one canonical skeleton, waw_zombies.DOG_PREFIX; None = no renaming)."""
     if not soldiers:
         return None
     clips_tab = CLIPS if clips is None else tuple(clips)
@@ -365,6 +366,9 @@ def build(zone_walker, soldiers, log=print, clips=None, root_motion=None, speeds
             continue
         a = waw_xanim.decode(zone_walker, an)
         frames, length, loop = clip_frames(a, root_motion=rm(cname))
+        pre = bone_prefix(cname) if bone_prefix else ""
+        if pre:
+            frames = [({pre + k: v for k, v in loc.items()}, root) for loc, root in frames]
         t0 = len(tex) // 4
         for loc, root in frames:
             if layer == 1:

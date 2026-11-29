@@ -70,9 +70,10 @@ class Plan(unittest.TestCase):
         self.assertEqual([n for _k, n in it[6:10]], ["codwaw.snd_" + n for n in CP.NATIONS])
         self.assertEqual(it[10], ("map", "mp_dome"))
         self.assertEqual([n for k, n in it if k == "map"][:23], list(codwaw.MAPS))
-        self.assertEqual(it[-2:], [("models", "codwaw.zm_asylum"), ("map", "nazi_zombie_asylum")])
-        self.assertEqual(len(it), 1 + 5 + 4 + 23 + 2)
-        self.assertNotIn(("map", "nazi_zombie_sumpf"), it)                         # not in the world yet
+        self.assertEqual(it[-4:], [("models", "codwaw.zm_asylum"), ("map", "nazi_zombie_asylum"),
+                                   ("models", "codwaw.zm_sumpf"), ("map", "nazi_zombie_sumpf")])     # cod10: Shi No Numa (hellhounds)
+        self.assertEqual(len(it), 1 + 5 + 4 + 23 + 4)
+        self.assertNotIn(("map", "nazi_zombie_prototype"), it)                     # Nacht der Untoten: on demand only (zone not in every install)
         self.assertEqual(len(it), len(set(it)))
 
     def test_only_installed_maps(self):
@@ -86,7 +87,7 @@ class Plan(unittest.TestCase):
             self.assertEqual(codwaw.loadout_codes(c), c.split("."))
         self.assertEqual(CP.zombie_code("nazi_zombie_asylum"), "zm_asylum")
         self.assertEqual(CP.pinned_specs(CP.plan(entry())),
-                         frozenset(CP.DEFAULT_CLASSES) | {"snd_" + n for n in CP.NATIONS} | {"zm_asylum"})
+                         frozenset(CP.DEFAULT_CLASSES) | {"snd_" + n for n in CP.NATIONS} | {"zm_asylum", "zm_sumpf"})
 
     def test_default_classes_match_the_world(self):
         """GsvrCodCac.DefaultText -> WeaponFile -> GsvrCodClass.CatalogText code, in LoadoutModOf order (primary, secondary, lethal,
@@ -143,7 +144,7 @@ class Queue(unittest.TestCase):
         p = pb.public()
         self.assertTrue(p["done"] and p["enabled"])
         self.assertEqual((p["ready"], p["total"], p["failed"], p["current"]), (n, n, 0, None))
-        self.assertEqual(p["bytes"], 11 * (70 << 20) + 24 * (90 << 20))
+        self.assertEqual(p["bytes"], 12 * (70 << 20) + 25 * (90 << 20))      # cod10: + zm_sumpf, + nazi_zombie_sumpf
         self.assertEqual(wb.pinned, CP.pinned_specs(CP.plan(entry())))
 
     def test_off_and_no_install(self):

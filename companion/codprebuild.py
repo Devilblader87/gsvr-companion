@@ -10,15 +10,16 @@ Stdlib only. Same rules as the RO / ROSE background prebuild (rosebuild.py) and 
   * ORDER (plan): the default weapon pack (with CUIM: host panel / class menu / loadscreen images), the 5 default class loadouts
     (classTable.csv: Assault, Spec Ops, Heavy Gunner, Demolitions, Sniper as the world's GsvrCodClass.LoadoutModOf requests them),
     the 4 nation packs (snd_<nation>), then the 23 MP maps in the TDM board order (mp_dome first), then Nazi Zombies (zm_asylum + the
-    Verrueckt map; Shi No Numa is not in the world yet);
+    Verrueckt map, cod10: zm_sumpf + the Shi No Numa map with the hellhounds; Nacht der Untoten only on demand, the German retail
+    install has no zone for it);
   * PINNED: the pre-built loadout / nation / zombie packs are never dropped by WeaponBuilder.prune_loadouts (WeaponBuilder.pinned);
     the map packs were never pruned by count. Packs of OLDER converter versions (an update re-synced the converter) are deleted once
     the new converters exist (prune_stale), so a companion update does not leave 3-4 GB of dead CoD packs behind;
   * OFF: GUI setting "codwaw_prebuild" (Settings tab) -> companion --no-codwaw-prebuild; the world's own requests still build on demand.
 
 status.json "codwaw_prebuild" = public(): {enabled, ready, total, bytes, current, paused, failed, done}; the GUI's Status tab shows
-"CoD: 12 of 35 ready (1.4 GB)". Disk when all are ready: about 3.3 GB (23 maps 60-100 MB, 6 weapon packs ~70-100 MB, 4 nation packs
-~73 MB, zombie pack ~68 MB + Verrueckt ~103 MB)."""
+"CoD: 12 of 37 ready (1.4 GB)". Disk when all are ready: about 3.5 GB (23 maps 60-100 MB, 6 weapon packs ~70-100 MB, 4 nation packs
+~73 MB, zombie packs zm_asylum ~94 MB + zm_sumpf ~101 MB, Verrueckt ~103 MB + Shi No Numa map)."""
 import os, re, threading, time
 
 import codwaw
@@ -27,7 +28,7 @@ import codwaw
 # lethal, tactical; flare / tabun are gear-only codes the world leaves out); test_codprebuild re-derives them from the world source
 DEFAULT_CLASSES = ("svt.colt.frag", "tom.colt.frag", "t99l.nam.frag", "sg.wal.stk", "sprs.colt.frag.smk")
 NATIONS = ("russian", "german", "marines", "japanese")
-ZOMBIE_PREBUILD = ("nazi_zombie_asylum",)      # zombie maps the world plays (GsvrCodZombies: Verrueckt; Shi No Numa next)
+ZOMBIE_PREBUILD = ("nazi_zombie_asylum", "nazi_zombie_sumpf")   # zombie maps the world plays (GsvrCodZombies ZOMBIE MAP: Verrueckt, Shi No Numa; cod10)
 FAIL_RETRY_S = 1800.0                           # a failed item is tried again after this long
 IDLE_S = 2.0                                    # paused / nothing to do: look again after this long
 ALL_READY_S = 60.0                              # everything ready: re-check the plan (index rescans, new converter) this often

@@ -46,8 +46,9 @@ MAPS = ("mp_dome", "mp_makin", "mp_courtyard", "mp_asylum", "mp_castle", "mp_rou
         "mp_airfield", "mp_hangar", "mp_suburban", "mp_subway", "mp_outskirts", "mp_kneedeep", "mp_nachtfeuer", "mp_kwai",
         "mp_stalingrad", "mp_docks", "mp_drum", "mp_bgate", "mp_vodka", "mp_shrine", "mp_makin_day")
 # Nazi Zombies (docs/codwaw_zombies.md): the SP zombie maps, same map route (map=codwaw/<name>); converter 5 adds the zombie sections
-ZOMBIE_MAPS = ("nazi_zombie_asylum", "nazi_zombie_sumpf")
-TITLES = {"nazi_zombie_asylum": "Verr\u00fcckt", "nazi_zombie_sumpf": "Shi No Numa"}
+# (codwaw-zmaps: + Nacht der Untoten = nazi_zombie_prototype; served only when the install has its zone - the German retail install has not)
+ZOMBIE_MAPS = ("nazi_zombie_asylum", "nazi_zombie_sumpf", "nazi_zombie_prototype")
+TITLES = {"nazi_zombie_asylum": "Verr\u00fcckt", "nazi_zombie_sumpf": "Shi No Numa", "nazi_zombie_prototype": "Nacht der Untoten"}
 STATE_UNINSTALLED, STATE_FULLY_INSTALLED = 1, 4
 RETAIL_REG = (("HKLM", r"SOFTWARE\WOW6432Node\Activision\Call of Duty WAW", "InstallPath"),
               ("HKLM", r"SOFTWARE\Activision\Call of Duty WAW", "InstallPath"),

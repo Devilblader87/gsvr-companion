@@ -29,6 +29,12 @@ Sections (docs/map_pack.md "Zombie maps"):
           volume <name> <min xyz> <max xyz>                         playable_area (power-up drops)
           rig   <clip slot> <clip index> <xanim name>               which CZRG clip plays which slot
           rigbone <name> <index>                                    j_head / j_neck / j_spine4 / j_mainroot in the CZRG skeleton (shot traces)
+          (codwaw-zmaps, maps with hellhound rounds only = _zombiemode.gsc calls maps\_zombiemode_dogs::init: Shi No Numa)
+          dogs  <first lo hi> <next lo hi> <switch early late> <health ,> <cap> <waits ,> <wait default> <alive per player>
+                <start wait s> <near far dz m>                       dog_round_tracker / dog_round_spawning / dog_health_increase /
+                                                                    waiting_for_next_dog_spawn / dog_spawn_sumpf_logic (dog_rules)
+          dogspawn <i> <xyz> <lightning xyz>                        zombie_spawner_dog_init actors + their target struct (dog_spawn_fx)
+          dogfog <0 dog round / 1 after> <start m> <halfway m> <r g b> <seconds>   <map>_fx.csc dog_start / dog_stop SetVolFog
   CZBM  movable pieces (window chunks, door / debris parts, the box, perk machines, wall weapon models, the power switch):
           int32 hdr[8]  version 1, pieces P, verts V, indices I, collision verts CV, collision indices CI, 0, 0
           P x (int32[9] kind (0 brush model, 1 xmodel, 2 clip box), firstVert, vertCount, firstIndex, indexCount, firstColVert,
@@ -109,6 +115,53 @@ BODY_CLIPS = (
     ("dazed_a", "ch_dazed_a_death", 0), ("dazed_b", "ch_dazed_b_death", 0), ("dazed_c", "ch_dazed_c_death", 0), ("dazed_d", "ch_dazed_d_death", 0),
     ("rise_walk2a", "ai_zombie_traverse_ground_v2_walk_alta", 0),
 )
+# codwaw-zmaps: the hellhounds (maps/_zombiemode_dogs.gsc + animscripts/dog_*.gsc, anim.dogAnims["zombie"]) in the same CZAN: the dog
+# skeleton is renamed DOG_PREFIX + name (it shares bone names like j_head / j_spine* with the zombies but not their hierarchy), so its
+# bones sit beside the zombies' in the canonical skeleton; the dog meshes are the soldiers after the 4 zombie variants (CAUD "dogs").
+# Appended to BODY_CLIPS (append only); maps without dogs simply have no such xanims (empty clips, no texels).
+DOG_PREFIX = "zd_"
+DOG_CLIPS = (
+    ("dog_run", "zombie_dog_run", 0), ("dog_run2", "zombie_dog_run_2", 0), ("dog_walk", "zombie_dog_walk", 0),
+    ("dog_attack", "zombie_dog_run_attack", 0), ("dog_attack_low", "zombie_dog_run_attack_low", 0),
+    ("dog_miss", "zombie_dog_run_attack_miss", 0), ("dog_bark", "zombie_dog_run_bark", 0), ("dog_start", "zombie_dog_run_start", 0),
+    ("dog_idle", "zombie_dog_attackidle", 0), ("dog_growl", "zombie_dog_attackidle_growl", 0),
+    ("dog_death_f", "zombie_dog_death_front", 0), ("dog_death_b", "zombie_dog_death_hit_back", 0),
+    ("dog_death_l", "zombie_dog_death_hit_left", 0), ("dog_death_r", "zombie_dog_death_hit_right", 0),
+    ("dog_tesla_a", "zombie_dog_tesla_death_a", 0), ("dog_tesla_b", "zombie_dog_tesla_death_b", 0),
+    ("dog_jump", "zombie_dog_run_jump_40", 0),
+)
+BODY_CLIPS = BODY_CLIPS + DOG_CLIPS
+# the dog sounds (_zombiemode_dogs.gsc dog_spawn_fx pre_spawn / bolt / spawn, dog_round_start / dark_sting / bright_sting /
+# ann_vox_dog_start of the round, dog_fx_trail dog_trail_fire*, dog_death zombie_dog_death*, the dog animscripts anml_dog_*,
+# dogstep_run_default, zdog_close behind the player); only requested when the map has dog rounds
+DOG_SOUND_ALIASES = ("pre_spawn", "bolt", "spawn", "dog_round_start", "dark_sting", "bright_sting", "ann_vox_dog_start",
+                     "dog_trail_fire", "dog_trail_fire_breath", "zombie_dog_death", "zombie_dog_death_2", "zombie_dog_death_vox",
+                     "anml_dog_attack_bite", "anml_dog_attack_jump", "anml_dog_bark", "anml_dog_growl", "anml_dog_idle_look",
+                     "anml_dog_run_start", "dogstep_run_default", "zdog_close")
+# codwaw-zmaps: zombie maps whose own zone lacks most SOUND_ALIASES (Shi No Numa on the German retail install: 14 / 88) take the missing
+# ones from these zones of the same install when an alias of the SAME NAME is there (the shared _zombiemode scripts play the same names)
+ALIAS_DONORS = ("nazi_zombie_asylum", "nazi_zombie_prototype")
+# not donated (size; the world never plays them): the easter-egg song, the 4 MB ambient zombie beds, the splash / numbers music
+DONOR_SKIP = ("mx_eggs", "the_numbers", "mx_splash_screen", "amb_zombies_left", "amb_zombies_right")
+SET_MODEL = re.compile(r'setModel\(\s*"(\w+)"\s*\)')
+
+
+def dog_models(raw):
+    """aitype/zombie_dog.gsc -> character/character_sp_zombie_dog*.gsc setModel (zombie_wolf, zombie_wolf_variant_a ...), in name order"""
+    out = []
+    for k in sorted(raw):
+        if k.startswith("character/") and "zombie_dog" in k:
+            for m in SET_MODEL.findall(strip_gsc(raw[k])):
+                if m not in out:
+                    out.append(m)
+    return out
+
+
+def dog_clip(name):
+    """bone_prefix for waw_body.build: the dog clips play on the renamed dog skeleton"""
+    return DOG_PREFIX if name.startswith("dog_") else ""
+
+
 BODY_ROOT_MOTION = ("death", "cdeath", "dazed", "legl", "legr")   # clips that keep the delta part (the body falls / drops where the anim moves it)
 # the Nazi Zombies sounds (CAUD path of the zombie pack, maps/_zombiemode*.gsc + clientscripts/<map>_amb.csc callers): zombie vox, the
 # round music, box, perks, power, barriers, power-ups, the player's down / revive
@@ -271,7 +324,7 @@ def zombie_vars(raw, table):
     tab = {r[0]: r[1] for r in table if len(r) >= 2}
     out = {}
     for f in ("maps/_zombiemode.gsc", "maps/_zombiemode_powerups.gsc", "maps/_zombiemode_perks.gsc", "maps/_zombiemode_spawner.gsc",
-              "maps/_zombiemode_blockers.gsc", "maps/_zombiemode_weapons.gsc"):
+              "maps/_zombiemode_blockers.gsc", "maps/_zombiemode_weapons.gsc", "maps/_zombiemode_dogs.gsc"):
         for k, v, div in SZV.findall(strip_gsc(raw.get(f, ""))):
             if k in out:
                 continue
@@ -598,6 +651,130 @@ def layout(md, name):
     return L, pieces
 
 
+# ───────────────────────── hellhounds (maps/_zombiemode_dogs.gsc) ─────────────────────────
+# Shi No Numa (and Der Riese) run dog rounds: _zombiemode.gsc calls maps\_zombiemode_dogs::init(), whose init starts dog_round_tracker
+# (Verrückt ships the script too, but its _zombiemode.gsc does not call it). Every number below is read from the map's own scripts;
+# DOG_DEFAULTS only fills a value a regex does not find (the shipped Shi No Numa numbers).
+DOG_DEFAULTS = {"first": (5, 8), "next": (4, 6), "count_switch": 3, "per_player": (6, 8), "health": (350, 700, 1000, 1250), "cap": 1250,
+                "waits": (3.0, 2.5, 2.0), "wait_default": 1.5, "alive_per_player": 2, "start_wait": 7.0, "near": 200.0, "far": 700.0,
+                "dz": 100.0}
+RIR = r"randomintrange\(\s*(\d+)\s*,\s*(\d+)\s*\)"
+
+
+def _func_body(src, name):
+    """the text of a gsc function body (braces counted), '' when missing"""
+    m = re.search(r"(?m)^\s*" + re.escape(name) + r"\s*\([^)]*\)\s*\{", src)
+    if not m:
+        return ""
+    i, depth = m.end(), 1
+    while i < len(src) and depth:
+        depth += {"{": 1, "}": -1}.get(src[i], 0)
+        i += 1
+    return src[m.end():i - 1]
+
+
+def dog_rules(raw):
+    """The dog round rules of the map, None when the map has no dog rounds (no _zombiemode_dogs.gsc, or _zombiemode.gsc does not call
+    its init / the init does not start dog_round_tracker). Sources: dog_round_tracker (first round randomintrange(5, 8), then
+    round + randomintrange(4, 6); randomintrange's max is exclusive), dog_round_spawning (players * 6 dogs while dog_round_count < 3,
+    then players * 8; at most valid players * 2 alive; wait(7) after the announcer), dog_health_increase (350 / 700 / 1000 / 1250 by
+    dog_round_count, capped), waiting_for_next_dog_spawn (3 / 2.5 / 2, else 1.5 s, minus count / max), dog_spawn_sumpf_logic (a
+    spawner 200-700 units from the hunted player and within 100 units of its height)."""
+    mode = strip_gsc(raw.get("maps/_zombiemode.gsc", ""))
+    src = strip_gsc(raw.get("maps/_zombiemode_dogs.gsc", ""))
+    if not src or "_zombiemode_dogs::init" not in mode:
+        return None
+    init = _func_body(src, "init")
+    if "dog_round_tracker" not in init:
+        return None
+    d = {k: (list(v) if isinstance(v, tuple) else v) for k, v in DOG_DEFAULTS.items()}
+    tr = _func_body(src, "dog_round_tracker")
+    m = re.search(r"next_dog_round\s*=\s*" + RIR, tr)
+    if m:
+        d["first"] = [int(m.group(1)), int(m.group(2))]
+    m = re.search(r"next_dog_round\s*=\s*level\.round_number\s*\+\s*" + RIR, tr)
+    if m:
+        d["next"] = [int(m.group(1)), int(m.group(2))]
+    sp = _func_body(src, "dog_round_spawning")
+    m = re.search(r"dog_round_count\s*<\s*(\d+)", sp)
+    if m:
+        d["count_switch"] = int(m.group(1))
+    pp = [int(x) for x in re.findall(r"max\s*=\s*players\.size\s*\*\s*(\d+)", sp)]
+    if len(pp) >= 2:
+        d["per_player"] = pp[:2]
+    m = re.search(r"get_enemy_count\(\)\s*>=\s*num_player_valid\s*\*\s*(\d+)", sp)
+    if m:
+        d["alive_per_player"] = int(m.group(1))
+    m = re.search(r"play_dog_round\s*\)\s*;\s*wait\s*\(\s*([\d.]+)\s*\)", sp)
+    if m:
+        d["start_wait"] = float(m.group(1))
+    hi = _func_body(src, "dog_health_increase")
+    hs = re.findall(r"dog_round_count\s*==\s*(\d+)\s*\)\s*\{\s*level\.dog_health\s*=\s*(\d+)", hi)
+    if hs:
+        d["health"] = [int(h) for _, h in sorted(hs, key=lambda x: int(x[0]))]
+    m = re.search(r"level\.dog_health\s*>\s*(\d+)", hi)
+    if m:
+        d["cap"] = int(m.group(1))
+    wf = _func_body(src, "waiting_for_next_dog_spawn")
+    ws = re.findall(r"dog_round_count\s*==\s*(\d+)\s*\)\s*\{\s*default_wait\s*=\s*([\d.]+)", wf)
+    if ws:
+        d["waits"] = [float(w) for _, w in sorted(ws, key=lambda x: int(x[0]))]
+    m = re.search(r"else\s*\{\s*default_wait\s*=\s*([\d.]+)", wf)
+    if m:
+        d["wait_default"] = float(m.group(1))
+    lg = _func_body(src, "dog_spawn_sumpf_logic")
+    m = re.search(r">\s*\(\s*(\d+)\s*\*\s*\1\s*\)\s*&&\s*DistanceSquared\([^;]*?<\s*\(\s*(\d+)\s*\*\s*\2\s*\)", lg)
+    if m:
+        d["near"], d["far"] = float(m.group(1)), float(m.group(2))
+    m = re.search(r"\)\s*>\s*(\d+)\s*\*\s*\1\s*\)", lg[lg.find("origin[2]"):] if "origin[2]" in lg else "")
+    if m:
+        d["dz"] = float(m.group(1))
+    return d
+
+
+VOLFOG = re.compile(r"SetVolFog\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)"
+                    r"\s*,\s*([-\d.]+)\s*\)")
+
+
+def dog_fog(raw, name):
+    """clientscripts/<map>_fx.csc dog_start_monitor / dog_stop_monitor: the SetVolFog of the dog round and the one after it
+    -> [(0 start / 1 stop, start m, halfway m, (r, g, b), transition s)] (start / halfway distances in Unity metres)."""
+    out = []
+    src = strip_gsc(raw.get(f"clientscripts/{name}_fx.csc", ""))
+    for k, fn in enumerate(("dog_start_monitor", "dog_stop_monitor")):
+        m = VOLFOG.search(_func_body(src, fn))
+        if m:
+            v = [float(x) for x in m.groups()]
+            out.append((k, v[0] * INCH, v[1] * INCH, (v[4], v[5], v[6]), v[7]))
+    return out
+
+
+def dog_spawns(md):
+    """level.enemy_dog_spawns = getEntArray("zombie_spawner_dog_init", "targetname") (the map's zone management adds no more: the
+    Shi No Numa additions are commented out) -> [(spawner xyz, lightning struct xyz)]; dog_spawn_fx plays the lightning at the
+    spawner's target struct."""
+    ents = md.ents
+    by_tn = {}
+    for i, e in enumerate(ents):
+        if e.get("targetname"):
+            by_tn.setdefault(e["targetname"], []).append(i)
+    out = []
+    for e in ents:
+        if e.get("targetname") != "zombie_spawner_dog_init" or not e.get("classname", "").startswith("actor_"):
+            continue
+        o = vec(e.get("origin"))
+        if not o:
+            continue
+        fx = o
+        for j in by_tn.get(e.get("target", ""), []) if e.get("target") else []:
+            so = vec(ents[j].get("origin"))
+            if so:
+                fx = so
+                break
+        out.append((to_unity(o), to_unity(fx)))
+    return out
+
+
 # ───────────────────────── the zombie rig ─────────────────────────
 
 def u_pos(p):
@@ -751,6 +928,13 @@ def plan(md, ff, name, log=print):
     perks = perk_costs(raw)
     pups = powerups(raw, name)
     L, pieces = layout(md, name)
+    dogs = dog_rules(raw)
+    if dogs is not None:
+        dogs["spawns"] = dog_spawns(md)
+        dogs["fog"] = dog_fog(raw, name)
+        if not dogs["spawns"]:
+            log("  dog rounds: no zombie_spawner_dog_init spawner, left out")
+            dogs = None
     rig = build_rig(md, log, raw)
     images = {}
     import waw_mappack as mp
@@ -776,8 +960,9 @@ def plan(md, ff, name, log=print):
     log(f"zombies: {len(weapons)} weapons, {len(perks)} perks, {len(L['windows'])} windows, {len(L['doors'])} doors, "
         f"{len(L['debris'])} debris, {len(L['walls'])} wall weapons, {len(L['chests'])} boxes, {len(L['perks'])} perk machines, "
         f"{len(L['spawners'])} spawners, {len(pieces.items)} pieces, rig {'yes' if rig else 'no'}"
-        + (f", patch {len(patched)} scripts" if patched else ""))
-    zp = {"name": name, "start": start, "vars": zv, "weapons": weapons, "perks": perks, "powerups": pups, "layout": L, "pieces": pieces, "rig": rig,
+        + (f", patch {len(patched)} scripts" if patched else "")
+        + (f", dog rounds ({len(dogs['spawns'])} dog spawners)" if dogs else ""))
+    zp = {"dogs": dogs, "name": name, "start": start, "vars": zv, "weapons": weapons, "perks": perks, "powerups": pups, "layout": L, "pieces": pieces, "rig": rig,
           "images": images, "patched": patched, "md": md}
     zp["est_bytes"] = estimate(zp)
     return zp
@@ -1007,6 +1192,17 @@ def czom_text(zp):
         lines.append(f"power\t{f3(lo)}\t{f3(hi)}\t{sw}")
     for nm, lo, hi in L["volumes"]:
         lines.append(f"volume\t{nm}\t{f3(lo)}\t{f3(hi)}")
+    dg = zp.get("dogs")
+    if dg:
+        lines.append("\t".join(str(x) for x in (
+            "dogs", f"{dg['first'][0]} {dg['first'][1]}", f"{dg['next'][0]} {dg['next'][1]}",
+            f"{dg['count_switch']} {dg['per_player'][0]} {dg['per_player'][1]}", ",".join(map(str, dg["health"])), dg["cap"],
+            ",".join(f"{w:g}" for w in dg["waits"]), f"{dg['wait_default']:g}", dg["alive_per_player"], f"{dg['start_wait']:g}",
+            f"{dg['near'] * INCH:.4f} {dg['far'] * INCH:.4f} {dg['dz'] * INCH:.4f}")))
+        for i, (o, fx) in enumerate(dg["spawns"]):
+            lines.append(f"dogspawn\t{i}\t{f3(o)}\t{f3(fx)}")
+        for k, a, b, c, t in dg["fog"]:
+            lines.append(f"dogfog\t{k}\t{a:.3f} {b:.3f}\t{c[0]:g} {c[1]:g} {c[2]:g}\t{t:g}")
     if zp["rig"]:
         for k, c in enumerate(zp["rig"]["clips"]):
             lines.append(f"rig\t{k}\t{k if c else -1}\t{RIG_CLIPS[k]}")
