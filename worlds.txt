@@ -15,3 +15,5 @@ wrld_3a03fa73-b6c8-4116-8785-40fbe353b9b2
 wrld_9b3f4e50-27c3-4d0e-b6d6-394957a6748c
 # CoD: World at War range (test)
 wrld_171e8c2c-31dd-4d30-9748-b5e163fdc33e
+# GSVR Hub (portal hall)
+wrld_d17a870d-3305-42b8-8ce1-a502fdeef241
