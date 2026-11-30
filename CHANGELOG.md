@@ -2,6 +2,13 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.4 (beta channel test build)
+
+- Need for Speed Underground 2 (test, bring your own game): cockpit and interiors, races, engine and world sound, tuning and VR controls, all built from your own install (the matching world update follows separately).
+- Z-fighting fix for all worlds: overlapping surfaces, road paint and far geometry no longer flicker. All maps rebuild once on the first start after the update.
+- Call of Duty: World at War (test): Verrueckt electric traps in the zombie packs.
+- Beta only: Stable installs stay on stable (v0.9.65).
+
 ## 0.9.67-beta.3 (beta channel test build)
 
 - Need for Speed Underground 2 (test, bring your own game): night Bayview look, red barrier chevrons with a direction arrow, the game's real car paints (150), collision fix, respawn grid on the road and a far skyline, all built from your own install. Packs rebuild once after the update.
