@@ -2,6 +2,11 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.2 (beta channel test build)
+
+- Need for Speed Underground 2 (test, bring your own game): new night look for the NFSU2 test world - the game's own baked night lighting, neon signs, lit windows and light flares, wet road reflections, night sky, real road markings, the car HUD (tacho, boost, N2O) and a minimap, all built from your own install.
+- New track: the Bayview downtown circuit (event 4011, 1.58 km) next to the drift arena circuit (TRACK button in the garage).
+
 ## 0.9.67-beta.1 (beta channel test build)
 
 **Update channel Stable / Beta** - Settings -> Update channel. Beta gets the test builds for new games first (tags `beta/<version>`; companions up to 0.9.66 never see them). Stable is the default; a beta build (GSVR-Setup-beta.exe) starts on Beta.
