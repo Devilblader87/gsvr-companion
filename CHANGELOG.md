@@ -2,6 +2,12 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.1 (beta channel test build)
+
+**Update channel Stable / Beta** - Settings -> Update channel. Beta gets the test builds for new games first (tags `v<version>-beta.N`); Stable is the default for new installs. Installs that had "Include pre-releases" on stay on Beta.
+- Need for Speed Underground 2 (test, bring your own game): car, garage and track packs from your own install for the NFSU2 test world.
+- Includes everything of 0.9.66-cod11 (Call of Duty: World at War test build 11).
+
 ## 0.9.65
 
 **Ragnarok Online (for the updated world GSVR - RO, v11)**
