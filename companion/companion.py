@@ -46,6 +46,8 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] models=<mod> [req=<id>]        build/serve the weapon model+sound pack (status.json "models"); models=codwaw =
                                             the Call of Duty: World at War weapon pack (companion/codwaw.py, tools/codwaw_pack.py)
   [GSVR-REQ] map=codwaw/mp_dome [req=<id>]  CoD: WaW map as GSV3 (tools/waw_mappack.py) on /pack/current.bin like every map
+  [GSVR-REQ] models=nfsu2.car.350z | nfsu2.room.crib01 | nfsu2.track.c4301 [req=<id>]   NFSU2: GSN1 pack (companion/nfsu2.py,
+                                            tools/nfsu2_pack.py) on /pack/models.bin like the weapon packs
   [GSVR-REQ] holo=<mod> maps=<a,b,c> [req=<id>]  build/serve the hub's hologram bundle of those maps (status.json "holo")
   [GSVR-REQ] ro=<map> [req=<id>]            Ragnarok Online: serve <ro dir>/ro__<map>.pack as GET /pack/ro.pack (status.json "ro", same fields as
                                             "rose"); missing / stale + data.grf folder known -> built by rosebuild.py (flavor RO, converter
@@ -64,7 +66,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, codprebuild, codwaw, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
+import builder, buildprog, codprebuild, codwaw, csshare, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -205,6 +207,7 @@ class State:
         self.models, self.models_job, self.mconv = models.new_slot(), None, None   # /pack/models.bin (models.py)
         self.cwmodels, self.cwconv = None, None    # Call of Duty: WaW weapon pack + map converter (codwaw.py), set by main
         self.codpre = None                         # cod8: CoD background pre-build (codprebuild.Prebuilder), set by main
+        self.nfsmodels = None                      # Need for Speed Underground 2 GSN1 packs (nfsu2.py), set by main
         self.models_wake = threading.Event()
         self.holo, self.holo_job, self.hconv = holo.new_slot(), None, None       # /pack/hologram.bin (holo.py)
         self.holo_wake = threading.Event()
@@ -282,11 +285,18 @@ class State:
             c_own = codwaw.ownership(getattr(a, "codwaw_root", None), getattr(a, "codwaw_lang", None) or "auto")
             own.update(c_own)
             idx.update(codwaw.build_index(c_own))
+        if not getattr(a, "no_nfsu2", False):           # Need for Speed Underground 2 (EA registry / Program Files / --nfsu2-root; nfsu2.py)
+            n_own = nfsu2.ownership(getattr(a, "nfsu2_root", None))
+            own.update(n_own)
+            idx.update(nfsu2.build_index(n_own))
         missing_keys = self.add_share_keys(idx)
         games = games_mod.games_section(own, a.war3_root, a.war3_maps, nonsteam)
         cg = codwaw.game_entry(own)
         if cg is not None:
             games.append(cg)
+        ng = nfsu2.game_entry(own)
+        if ng is not None:
+            games.append(ng)
         with self.lock:
             self.ownership, self.index, self.games = own, idx, games
             self.index_rev += 1
@@ -873,7 +883,10 @@ class State:
 
     def models_conv(self, mod):
         """the weapon pack builder of a mod: codwaw = the CoD weapon pack (codwaw.WeaponBuilder), everything else modelpack.py"""
-        return self.cwmodels if codwaw.split_mod(mod)[0] == codwaw.MOD and self.cwmodels is not None else self.mconv
+        base = codwaw.split_mod(mod)[0]
+        if base == nfsu2.MOD and self.nfsmodels is not None:      # nfsu2.car.<id> / nfsu2.room.<room> / nfsu2.track.<r><ev> (nfsu2.py)
+            return self.nfsmodels
+        return self.cwmodels if base == codwaw.MOD and self.cwmodels is not None else self.mconv
 
     def models_worker(self, stop):
         """Own thread for the model packs (a first build takes about a minute): map requests never wait behind it.
@@ -1470,6 +1483,10 @@ def main(argv=None):
                     "(maps, weapon / class / nation / zombie packs, ~3.3 GB); the world's requests still build on demand")
     ap.add_argument("--codwaw-converter", help=argparse.SUPPRESS)        # tests: another weapon pack converter than tools/codwaw_pack.py
     ap.add_argument("--codwaw-map-converter", help=argparse.SUPPRESS)    # tests: another map converter than tools/waw_mappack.py
+    ap.add_argument("--nfsu2-root", action="append", help="Need for Speed Underground 2 install folder (SPEED2.EXE + GLOBAL/ + CARS/); "
+                    "default: the EA registry keys and Program Files\\EA GAMES")
+    ap.add_argument("--no-nfsu2", action="store_true", help="do not look for Need for Speed Underground 2")
+    ap.add_argument("--nfsu2-converter", help=argparse.SUPPRESS)         # tests: another pack converter than tools/nfsu2_pack.py
     ap.add_argument("--war3-maps", action="append", help="fan-map folder (maps you got yourself, matched by SHA-256: "
                     "key sha-<16 hex>); repeatable")
     ap.add_argument("--war3-converter", default=os.path.join(runtime.tools_dir(), "w3pack.py"))
@@ -1542,6 +1559,11 @@ def main(argv=None):
                 else models.ModelBuilder(a.model_converter, a.models_cmd, timeout=a.build_timeout))
     log(f"models:    {st.mconv.converter} version={st.mconv.version}")
     st.ensure_codwaw()                             # CoD: WaW found: the vendored converters (tools/codwaw_pack.py, tools/waw_mappack.py)
+    if not a.prebuilt_dir and nfsu2.MOD in st.index:   # NFSU2 found: the vendored converter (tools/nfsu2_pack.py)
+        st.nfsmodels = nfsu2.PackBuilder(a.nfsu2_converter, timeout=a.build_timeout)
+        ni = st.index[nfsu2.MOD]
+        log(f"nfsu2:     {ni['game_root']} packs {st.nfsmodels.version} ({len(ni['cars'])} cars, rooms {', '.join(ni['rooms']) or '-'}, "
+            f"tracks {', '.join(ni['tracks']) or '-'})")
     st.hconv = (holo.PrebuiltHolo(a.prebuilt_dir) if a.prebuilt_dir
                 else holo.HoloBuilder(a.holo_converter, a.holo_cmd, timeout=a.build_timeout))
     log(f"hologram: {st.hconv.converter} version={st.hconv.version}")
@@ -1552,7 +1574,7 @@ def main(argv=None):
     if not a.prebuilt_dir:                          # packs of older converter versions are dead weight now
         builder.prune_cache(a.cache_dir, [conv.version, st.mconv.version,
                                           st.w3conv.version if st.w3conv else None], log=log,
-                           spare=(codwaw.MOD + "-",) + (() if st.w3conv else (war3.MOD + "-",)))
+                           spare=(codwaw.MOD + "-", nfsu2.MOD + "-") + (() if st.w3conv else (war3.MOD + "-",)))
     if not a.prebuilt_dir and not getattr(a, "no_codwaw", False):     # cod8: every CoD pack in the background (codprebuild.py)
         st.codpre = codprebuild.Prebuilder(a.cache_dir, st.codwaw_ctx, st.codwaw_pause_reason, log=log,
                                            enabled=not getattr(a, "no_codwaw_prebuild", False) and not getattr(a, "no_prewarm", False))

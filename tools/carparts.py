@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""PIL-free core of carfull.py (also vendored into the GSVR companion converter nfsu2_pack.py). Complete NFSU2 car: body (KIT00, LOD A) + 4 wheels (placement from the GLOBALB physics record) + material classes + paint colour.
+Findings used here (verified on 350Z/SKYLINE/ECLIPSE, 2026-11-29):
+ * submesh +0x1C = index into the part texture-slot list (0x134012), submesh +0x20 = index into the part MATERIAL list (0x134013). Material hashes are
+   bStringHash of shader names that exist in GLOBALB chunk 0x135200 (186 x 160 B records, name @+0x14): CARSKIN = body paint, MOLDINGS, CHROME, WINDSHIELD ...
+ * Wheel hub positions: GLOBALB car record +0x120 + i*0x30 = (x fwd, y side, z), i = FR, FL, RL, RR order as stored; +0x130 f0 = tyre radius/hub height.
+ * Wheel library meshes (CARS/WHEELS/GEOMETRY_<BRAND>.BIN: <BRAND>_STYLEnn_<rim>_<aspect>_<LOD>) and the car's own KITnn_FRONT/REAR_WHEEL share one local frame:
+   axle = +Y outward, origin = hub centre.
+"""
+import sys, os, struct, math
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ug2geom, globalb_dump
+
+# material name -> (rgb, alpha, kind)   kind: paint/glass/emit/skip
+MAT = {
+    'CARSKIN': (None, 1.0, 'paint'), 'CARBONFIBRE': (None, 1.0, 'carbon'),
+    'MOLDINGS': (38, 38, 42), 'DULLPLASTIC': (48, 48, 52), 'MATTEPLASTIC': (48, 48, 52), 'SHINYPLASTIC': (30, 30, 34), 'SHINYMOLDINGS': (30, 30, 34),
+    'RUBBER': (22, 22, 24), 'GRILL': (24, 24, 28), 'BOTTOM': (30, 30, 32), 'PLAINNOTHING': (60, 60, 64), 'INTERIOR': (58, 52, 46),
+    'CHROME': (205, 210, 216), 'ALUMINUM': (165, 168, 172), 'MAGSILVER': (186, 190, 196), 'MAGGUNMETAL': (92, 94, 100), 'MAGCHROME': (210, 214, 220),
+    'BRAKEDISC': (120, 112, 104), 'BRAKEDISC_DIFFUSE': (120, 112, 104), 'RAD': (80, 80, 84), 'HOSES': (20, 20, 20), 'ENGINE': (90, 88, 86), 'DULLENGINE': (80, 78, 76),
+    'HEADLIGHT': (235, 232, 215), 'HEADLIGHTREFLECTOR': (190, 190, 190), 'BRAKELIGHT': (150, 22, 22), 'EXHAUST_TIP': (170, 170, 170),
+    'HEADLIGHTGLASS': ((205, 222, 236), 0.35, 'glass'), 'BRAKELIGHTGLASS': ((210, 30, 30), 0.55, 'glass'), 'CLEARPLASTIC': ((205, 220, 232), 0.35, 'glass'),
+    'WINDSHIELD': ((26, 40, 56), 0.62, 'glass'), 'WINDOWMASK': ((26, 40, 56), 0.62, 'glass'), 'DECAL': (None, 0.0, 'skip'),
+}
+HASH = {ug2geom.bhash(k): k for k in MAT}
+EXTRA = ['MIRROR', 'LICENSEPLATE', 'WHEELBLUR', 'PLASTICHUBCAP', 'CALLIPER', 'CALIPERDECAL', 'USER_RIMS', 'DEFAULT', 'PEARL', 'WHITE', 'ROAD', 'TRAFFIC']
+HASH.update({ug2geom.bhash(k): k for k in EXTRA})
+# names not found in any game string; roles inferred from the parts using them (skirts only / light housings only)
+HASH[0xa7366ae6] = 'CARSKIN'; HASH[0xf7fc7674] = 'HEADLIGHTREFLECTOR'
+EXTRA_MAT = {'MIRROR': (190, 195, 200), 'LICENSEPLATE': (225, 225, 215), 'WHEELBLUR': (30, 30, 30), 'PLASTICHUBCAP': (60, 60, 64), 'CALLIPER': (170, 30, 30), 'CALIPERDECAL': (170, 30, 30),
+             'USER_RIMS': (186, 190, 196), 'DEFAULT': (120, 120, 120), 'PEARL': (150, 150, 150), 'WHITE': (240, 240, 240)}
+
+def mat_style(name, paint):
+    """-> (rgb, alpha, kind)"""
+    if name is None: return (130, 130, 130), 1.0, 'solid'
+    m = MAT.get(name) or EXTRA_MAT.get(name)
+    if m is None: return (130, 130, 130), 1.0, 'solid'
+    if len(m) == 3 and isinstance(m[0], int): return m, 1.0, 'solid'
+    rgb, a, kind = m
+    if kind == 'paint': return paint, 1.0, 'paint'
+    if kind == 'carbon': return (30, 30, 34), 1.0, 'solid'
+    return rgb, a, kind
+
+SKIP_PART = ('UNDER', 'ENGINE', 'AUDIO', 'DECAL', 'NEON')
+def body_parts(parts, car, kit='KIT00'):
+    """KIT00 + BASE parts, highest LOD only. Names are cut at 28 chars, so for truncated names (no _A.._D suffix) the first occurrence (= LOD A) is taken."""
+    seen = set(); out = []
+    for p in parts:
+        n = p['name']; pre = car + '_' + kit + '_'
+        ok = n.startswith(pre) or n == car + '_BASE_A'
+        if not ok or any(k in n for k in SKIP_PART): continue
+        if 'WHEEL' in n or 'BRAKE_' in n and 'LIGHT' not in n: continue      # wheels/brake discs placed separately
+        base = n
+        if n[-2:] in ('_A', '_B', '_C', '_D'):
+            if not n.endswith('_A'): continue
+        else:
+            if n in seen: continue
+        seen.add(n); out.append(p)
+    return out
+
+def own_wheels(parts, car, kit='KIT00'):
+    """car's own stock wheel/brake parts: -> dict(front_wheel, rear_wheel?, front_brake, rear_brake)"""
+    get = lambda s: next((p for p in parts if p['name'] == car + '_' + kit + '_' + s), None)
+    return {'front_wheel': get('FRONT_WHEEL_A'), 'rear_wheel': get('REAR_WHEEL_A') or get('FRONT_WHEEL_A'), 'front_brake': get('FRONT_BRAKE_A'), 'rear_brake': get('REAR_BRAKE_A')}
+
+def phys_record(install, car):
+    buf = open(os.path.join(install, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
+    for r in globalb_dump.records(buf):
+        if r[:0x20].split(b'\0')[0].decode('latin1') == car: return r
+    raise KeyError(car)
+
+def wheel_mounts(rec):
+    """4 wheels from the physics record at +0x120 + i*0x30: pos xyz, then (+0x10) radius, (+0x14) width?, key idx. -> list of dict(pos, radius, width, front, left)"""
+    out = []
+    for i in range(4):
+        o = 0x120 + i * 0x30
+        x, y, z = struct.unpack_from('<3f', rec, o); rad, wid = struct.unpack_from('<2f', rec, o + 0x10)
+        out.append({'pos': (x, y, z), 'radius': rad, 'width': wid, 'front': i < 2, 'left': y > 0})
+    return out
+
+def xform_part(p, pos, flip, rad_scale=1.0):
+    """instantiate part at pos; flip = rotate 180 deg about Z (right-hand side wheels)."""
+    vs = []
+    for v in p['verts']:
+        x, y, z = v[0] * rad_scale, v[1], v[2] * rad_scale
+        nx, ny, nz = v[3], v[4], v[5]
+        if flip: x, y, nx, ny = -x, -y, -nx, -ny
+        vs.append((x + pos[0], y + pos[1], z + pos[2], nx, ny, nz) + tuple(v[6:]))
+    q = dict(p); q['verts'] = vs; return q
+
+def mat_of(p, sub_i):
+    cnt, texi, mati, start = p['subs'][sub_i]
+    h = p['mats'][mati] if mati < len(p['mats']) else None
+    return HASH.get(h)
+
+def build(install, car, paint=(200, 20, 30), wheel=None, wheel_hub_z='radius'):
+    """-> list of (part, role) ; instantiated geometry in car space (x fwd, y left, z up)"""
+    cd = os.path.join(install, 'CARS', car)
+    parts = ug2geom.parse(open(os.path.join(cd, 'GEOMETRY.BIN'), 'rb').read())
+    items = [(p, 'body') for p in body_parts(parts, car)]
+    ow = own_wheels(parts, car); rec = phys_record(install, car); mounts = wheel_mounts(rec)
+    wl = None
+    if wheel:
+        brand = wheel.split('_')[0]
+        wl = {p['name']: p for p in ug2geom.parse(open(os.path.join(install, 'CARS', 'WHEELS', 'GEOMETRY_%s.BIN' % brand), 'rb').read())}
+    for m in mounts:
+        x, y, z = m['pos']; zc = m['radius'] if wheel_hub_z == 'radius' else z
+        wp = (wl.get(wheel + '_A') if wl else None) or (ow['front_wheel'] if m['front'] else ow['rear_wheel'])
+        flip = not m['left']; pos = (x, y, zc)
+        items.append((xform_part(wp, pos, flip), 'wheel'))
+        bp = ow['front_brake'] if m['front'] else ow['rear_brake']
+        if bp: items.append((xform_part(bp, pos, flip), 'brake'))
+    return items, mounts
+
+def tri_list(items, paint):
+    """-> list of (a,b,c world verts, normal, rgb, alpha, kind, matname)"""
+    T = []
+    for p, role in items:
+        V = p['verts']
+        for si, (cnt, texi, mati, start) in enumerate(p['subs']):
+            name = mat_of(p, si)
+            rgb, alpha, kind = mat_style(name, paint)
+            if kind == 'skip': continue
+            if role in ('wheel', 'brake') and name in ('PLAINNOTHING', 'WHEELBLUR'): continue      # flat motion-blur sprite quad on the wheel
+            ix = p['idx']
+            for t in range(start, start + cnt - 2, 3):
+                a, b, c = ix[t], ix[t + 1], ix[t + 2]
+                if a == b or b == c or a == c: continue
+                T.append((V[a], V[b], V[c], rgb, alpha, kind, name))
+    return T
+

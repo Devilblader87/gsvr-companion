@@ -211,6 +211,19 @@ def test_versions():
     check(cv("v0.10.0", "v0.9.9") == 1 and cv("0.3.0", "v0.4.0") == -1 and cv("v1.0.0", "1.0") == 0, "numeric compare (0.10 > 0.9)")
     check(cv("v0.4.0-rc1", "v0.4.0") == -1 and cv("v0.4.0-rc2", "v0.4.0-rc1") == 1 and cv("v0.4.1-rc1", "v0.4.0") == 1,
           "pre-release sorts below its release")
+    # 0.9.67 beta channel: natural order of the pre-release part (numbers as numbers, '.'/'-' separated)
+    order = ["v0.9.66-cod9", "v0.9.66-cod9b", "v0.9.66-cod10", "v0.9.66-cod10-nfs1", "v0.9.66-cod11", "v0.9.66",
+             "v0.9.67-beta.1", "v0.9.67-beta.2", "v0.9.67-beta.10", "v0.9.67", "v0.9.67.1", "v0.9.68-beta.1"]
+    check(all(cv(a, b) == -1 for i, a in enumerate(order) for b in order[i + 1:]),
+          "natural pre-release order (beta.2 < beta.10 < release, cod9b < cod10, release above its pre-releases)")
+    check(cv("v0.9.67-beta.2", "0.9.67-beta.2") == 0 and cv("v0.9.67-Beta.3", "v0.9.67-beta.2") == 1, "same / case-insensitive beta tags")
+    old_pv = lambda s: (lambda c, p: (tuple(int(x) for x in c.split(".")) + (0,) * (4 - len(c.split("."))), 0 if p else 1, p))(
+        *s.lstrip("vV").partition("-")[::2])                                       # <= 0.9.66 parse_version (pre-release = plain string)  # noqa: E731
+    for inst in ("0.9.66-cod10-nfs1", "0.9.66-cod11", "0.9.66-cod9b", "0.9.66", "0.9.65"):
+        check(old_pv("v0.9.67-beta.1") > old_pv(inst) and cv("v0.9.67-beta.1", inst) == 1,
+              f"v0.9.67-beta.1 is newer than {inst} for old AND new companions")
+    check(old_pv("v0.9.67-beta.1") < old_pv("v0.9.67") and old_pv("v0.9.67-beta.1") == (old_pv("0.9.67-beta.1")),
+          "old compare: the 0.9.67 release stays above beta.1")
     bad = 0
     for s in ("", "latest", "v1.x", "1..2", "v1.2.3.4.5"):
         try:
@@ -303,6 +316,35 @@ def test_check(tmp):
     finally:
         fake.close()
         other.close()
+
+
+def test_channel(tmp):
+    """0.9.67: Settings "Update channel" Stable / Beta replaces the pre-release checkbox (gui.json "channel")"""
+    print("[update] update channel stable / beta")
+    import gui
+    for saved, want in (({}, "stable"), ({"worlds": "wrld_x"}, "stable"), ({"prereleases": True}, "beta"),
+                        ({"prereleases": False}, "stable"), ({"prereleases": True, "channel": "stable"}, "stable"),
+                        ({"prereleases": False, "channel": "beta"}, "beta"), ({"prereleases": True, "channel": "bogus"}, "beta")):
+        st = dict(gui.DEFAULT_SETTINGS)
+        st.update({k: v for k, v in saved.items() if k in gui.DEFAULT_SETTINGS})
+        gui.migrate_channel(saved, st)
+        check(st["channel"] == want and gui.channel_prereleases(st) == (want == "beta"), f"gui.json {saved} -> channel {want}")
+    check(gui.DEFAULT_SETTINGS["channel"] == "stable" and "prereleases" not in gui.DEFAULT_SETTINGS, "new installs default to stable")
+    fake = FakeGitea()
+    try:
+        key = "source"
+        for tag, pre in (("v0.9.65", False), ("cod-waw-test-11", True), ("v0.9.67-beta.2", True), ("v0.9.67-beta.10", True)):
+            data, sha = build_archive(tmp, key, tag[1:] if tag[0] == "v" else "0.0.0", {"companion/a.py": tag})
+            publish(fake, tag, key, data, sha, prerelease=pre)
+        cl = updater.Client(fake.base)
+        st = updater.check_for_update(client=cl, key=key, prereleases=False, current="0.9.64")
+        be = updater.check_for_update(client=cl, key=key, prereleases=True, current="0.9.66-cod10-nfs1")
+        check(st["latest"] == "v0.9.65" and st["status"] == "available", "stable channel: latest stable only (%s)" % st["latest"])
+        check(be["latest"] == "v0.9.67-beta.10" and be["status"] == "available", "beta channel: newest test build beta.10 (%s)" % be["latest"])
+        cur = updater.check_for_update(client=cl, key=key, prereleases=False, current="0.9.67-beta.10")
+        check(cur["status"] == "current", "a beta install switched to stable never downgrades to an older stable")
+    finally:
+        fake.close()
 
 
 def test_install(tmp):
@@ -581,7 +623,7 @@ def controller_test(Controller, chk):
         inst = os.path.join(tmp, "inst")
         write_tree(inst, {k: "old" for k in files})
         c = Controller()
-        c.settings.update(update_base=fake.base, update_token="", prereleases=True)
+        c.settings.update(update_base=fake.base, update_token="", channel="beta")
         ok &= chk(c.check_update() is None and c.update_error and "token" in c.update_error,
                   "private feed without token → check fails with a token hint")
         c.settings["update_token"] = SECRET
@@ -673,6 +715,7 @@ def run_all(game_root=None):
         test_converter_low_priority()
         test_mp_worker_entry()
         test_check(tmp)
+        test_channel(tmp)
         test_install(tmp)
         test_release(tmp)
         test_dispatch(tmp, game_root or os.path.join(REPO, "input", "Half-Life"))

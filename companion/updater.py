@@ -56,7 +56,16 @@ def parse_version(s):
     if not 1 <= len(parts) <= 4 or not all(p.isdigit() for p in parts):
         raise ValueError(f"not a version: {s!r}")
     nums = tuple(int(p) for p in parts) + (0,) * (4 - len(parts))
-    return nums, (0 if pre else 1), pre
+    return nums, (0 if pre else 1), _pre_key(pre)
+
+
+_PRE_TOKEN = re.compile(r"\d+|[A-Za-z]+")
+
+
+def _pre_key(pre):
+    """natural order of the pre-release part: split at '.' / '-' and at digit/letter changes, numbers compare as numbers
+    (beta.2 < beta.10, cod9b < cod10) and below words at the same place (semver rule); a shorter prefix sorts first."""
+    return tuple((0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in _PRE_TOKEN.findall(pre))
 
 
 def compare_versions(a, b):

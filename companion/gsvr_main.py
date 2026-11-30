@@ -174,7 +174,7 @@ def main(argv=None):
         c = gui.Controller()
         try:
             r = updater.check_for_update(c.settings.get("update_base"), c.settings.get("update_token"),
-                                         c.settings.get("prereleases", True))
+                                         gui.channel_prereleases(c.settings))
         except updater.UpdateError as e:
             print("update check failed:", e)
             return 1

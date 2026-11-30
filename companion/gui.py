@@ -35,11 +35,29 @@ STATUS_MISSES_MAX = 3       # this many failed polls in a row before the last go
 DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "", "codwaw_root": "",
                     "relay_url": "https://w3relay.heimserver.me", "map_autodownload": "on",
                     "update_base": DEFAULT_UPDATE_BASE, "update_token": "",
-                    "auto_update_check": True, "tray_hint_shown": False, "prereleases": True, "auto_start": True,
+                    "auto_update_check": True, "tray_hint_shown": False, "channel": "stable", "auto_start": True,
                     "cache_dir": "", "rose_install": "", "ro_install": "", "vrchat_log_dir": "",
                     "lang": "auto", "first_run_done": False, "view": "simple",
                     "codwaw_prebuild": True}                                                           # cod8: CoD background pre-build                             # "" = default cache folder
+CHANNELS = ("stable", "beta")      # 0.9.67: update channel; beta = also pre-releases (test builds v<core>-beta.N for new games)
+# "channel" replaced the "prereleases" checkbox (0.9.67): a gui.json with the old key and no "channel" keeps the test builds (beta),
+# unless the old checkbox was explicitly off; new installs start on stable. "prereleases" is still written for older builds.
 # "view" is kept for old gui.json files only: the window ALWAYS opens in the simple view (firstrun.start_view)
+
+
+def channel_prereleases(settings):
+    """True = the beta channel (pre-releases included in the update check)"""
+    return settings.get("channel") == "beta"
+
+
+def migrate_channel(saved, settings):
+    """gui.json of <= 0.9.66 (checkbox "prereleases", default on; the GUI always saved it) -> settings["channel"]"""
+    if saved.get("channel") in CHANNELS:
+        return
+    if "prereleases" in saved:
+        settings["channel"] = "stable" if saved.get("prereleases") is False else "beta"
+    else:
+        settings["channel"] = "stable"
 
 
 def settings_path():
@@ -153,6 +171,7 @@ class Controller:
                 d = json.load(fh)
             if isinstance(d, dict):
                 self.settings.update({k: v for k, v in d.items() if k in DEFAULT_SETTINGS})
+                migrate_channel(d, self.settings)
                 # <= 0.4.x saved the LAN Gitea feed as the update server: move to the public default (GitHub)
                 if _is_old_lan_feed(str(self.settings.get("update_base", ""))):
                     self.settings["update_base"] = DEFAULT_UPDATE_BASE
@@ -164,7 +183,7 @@ class Controller:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.settings, fh, indent=1)
+            json.dump(dict(self.settings, prereleases=channel_prereleases(self.settings)), fh, indent=1)   # "prereleases": for downgrades
         os.replace(tmp, p)
 
     def log(self, line):
@@ -313,7 +332,7 @@ class Controller:
     def check_update(self, quiet=False):
         """→ updater result dict (status available/current/no-asset/none) or None on error (logged)."""
         try:
-            r = updater.check_for_update(prereleases=bool(self.settings.get("prereleases", True)), client=self._client())
+            r = updater.check_for_update(prereleases=channel_prereleases(self.settings), client=self._client())
         except updater.UpdateError as e:
             self.update_info, self.update_error = None, str(e)
             self.log("[update] check failed: %s" % e)
@@ -1208,7 +1227,7 @@ def run_gui(sim=None):
     base_var = tk.StringVar(value=c.settings.get("update_base", DEFAULT_UPDATE_BASE))
     token_var = tk.StringVar(value=c.settings.get("update_token", ""))
     auto_var = tk.BooleanVar(value=bool(c.settings.get("auto_update_check", True)))
-    pre_var = tk.BooleanVar(value=bool(c.settings.get("prereleases", True)))
+    chan_var = tk.StringVar(value=c.settings.get("channel") if c.settings.get("channel") in CHANNELS else "stable")
     codpre_var = tk.BooleanVar(value=bool(c.settings.get("codwaw_prebuild", True)))
     war3_var = tk.StringVar(value=c.settings.get("war3_root", ""))
     w3maps_var = tk.StringVar(value=c.settings.get("war3_maps", ""))
@@ -1399,7 +1418,12 @@ def run_gui(sim=None):
         ttk.Entry(se, textvariable=var, width=80, **kw).grid(row=r + 1, column=0, columnspan=3, sticky="we")
         r += 2
     ttk.Checkbutton(se, text=tr("s.auto_update"), variable=auto_var).grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    ttk.Checkbutton(se, text=tr("s.prerelease"), variable=pre_var).grid(row=r + 1, column=0, columnspan=3, sticky="w")
+    chf = ttk.Frame(se)                        # 0.9.67: update channel Stable / Beta (replaces the pre-release checkbox)
+    chf.grid(row=r + 1, column=0, columnspan=3, sticky="w")
+    ttk.Label(chf, text=tr("s.channel")).pack(side="left")
+    for val, label in (("stable", tr("s.channel_stable")), ("beta", tr("s.channel_beta"))):
+        ttk.Radiobutton(chf, text=label, value=val, variable=chan_var).pack(side="left", padx=(6, 0))
+    ttk.Label(chf, text=tr("s.channel_hint"), foreground=MUTED).pack(side="left", padx=(10, 0))
     ttk.Checkbutton(se, text=tr("s.cod_prebuild"), variable=codpre_var).grid(row=r + 2, column=0, columnspan=3, sticky="w")
     r += 1
     ttk.Label(se, text=tr("s.cache")).grid(row=r + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
@@ -1447,7 +1471,7 @@ def run_gui(sim=None):
                           war3_maps=w3maps_var.get().strip(), relay_url=relay_var.get().strip(),
                           map_autodownload=dl_var.get() if dl_var.get() in ("on", "ask", "off") else "on", update_base=base_var.get().strip(),
                           update_token=token_var.get().strip(), auto_update_check=bool(auto_var.get()),
-                          prereleases=bool(pre_var.get()), codwaw_prebuild=bool(codpre_var.get()))
+                          channel=chan_var.get() if chan_var.get() in CHANNELS else "stable", codwaw_prebuild=bool(codpre_var.get()))
         try:
             c.save_settings()
         except OSError as e:
