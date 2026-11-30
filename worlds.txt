@@ -17,3 +17,5 @@ wrld_9b3f4e50-27c3-4d0e-b6d6-394957a6748c
 wrld_171e8c2c-31dd-4d30-9748-b5e163fdc33e
 # GSVR Hub (portal hall)
 wrld_d17a870d-3305-42b8-8ce1-a502fdeef241
+# Need for Speed Underground 2 (test)
+wrld_c5be4e6c-6b75-4bba-a516-2e43b738d4ab
