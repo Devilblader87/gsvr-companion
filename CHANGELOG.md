@@ -2,6 +2,15 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.5 (beta channel test build)
+
+- Call of Duty: World at War (test, bring your own game): CoD 8.0 support - weapons sit properly in your hand (grip frames from the original view models), menu skin images, zombie traps. CoD packs rebuild once (pack revision 18).
+- The companion never makes you wait for background warm-up builds: what you need right now (match start, nation pack, map change) goes first.
+- ROSE Online: skill fire and hit sounds, monster drop and speech data, clan marks, look and projectile data for the newest ROSE world (0.9.63 converter).
+- Need for Speed Underground 2 (test): car part and geometry converter fixes; the cache keeps more NFS packs, so browsing cars does not throw out rooms, tracks or sounds.
+- The hub status shows a stuck, paused or failed background build; the companion keeps its log on disk (GSVR folder, companion.log).
+- Beta only: Stable installs stay on stable (v0.9.65).
+
 ## 0.9.67-beta.4 (beta channel test build)
 
 - Need for Speed Underground 2 (test, bring your own game): cockpit and interiors, races, engine and world sound, tuning and VR controls, all built from your own install (the matching world update follows separately).
