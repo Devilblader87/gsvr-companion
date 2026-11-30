@@ -45,6 +45,8 @@ import runtime
 NO_INSTALL = "ROSE install not found: set the ROSE folder in the companion"
 NO_CONV = "ROSE converter not bundled with this companion"
 NOTIFY_MIN_S = 1.0          # building progress pushed to the slot at least this often (and on every stage change / +1 %)
+STALL_S = 300.0             # comp-status: a running build with no stage / progress change for this long counts as stuck (status "hub" + log warning)
+BEAT_S = 60.0               # comp-status: heartbeat log line per running build
 STATE_CACHE_S = 2.0         # state(): per pack fresh/stale/missing re-checked at most this often (status.json polls)
 FAIL_RETRY_S = 300.0        # a failed pack is built again after this long (or after the install changed / Build all)
 PREEMPT_KEEP_FRAC = 0.5     # a running on-demand build past this progress is finished before the next on-demand pack
@@ -552,6 +554,12 @@ class Manager:
             return "stale"
         if sc.get("install") != (fp if fp is not None else fingerprint(self.conv, self.install)):
             return "stale"
+        try:                                     # comp-status: a truncated / half-copied pack is not "fresh" (the sidecar records its size)
+            want = sc.get("bytes")
+            if isinstance(want, int) and want > 0 and os.path.getsize(pack_path(self.rose_dir, name, **self._fk)) != want:
+                return "stale"
+        except OSError:
+            return "missing"
         return "fresh"
 
     def _no_install_text(self):
@@ -781,6 +789,31 @@ class Manager:
             gen = self.gen
         return self._prebuild(gen)
 
+    def watchdog(self, stall_s=STALL_S, beat_s=BEAT_S):
+        """comp-status: called by the autorebuild tick. Logs a heartbeat line per running build every beat_s ("still building X 45% stage,
+        120 s") and ONE warning per stall (no stage / progress change for stall_s). -> names of the stalled builds. Never kills anything."""
+        now = time.monotonic()
+        out, lines = [], []
+        with self.cv:
+            for c in self.running:
+                quiet = now - c.get("last_change", c["t0"])
+                stalled = quiet >= stall_s
+                if stalled:
+                    out.append(c["name"])
+                if stalled and c.get("stall_logged", 0.0) == 0.0:
+                    c["stall_logged"] = now
+                    lines.append(f"[{self.fl.tag}] WARNING build {c['name']} shows no progress for {int(quiet)} s "
+                                 f"(stage {c['stage']}, {int(c['progress'] * 100)}%, running {int(now - c['t0'])} s)")
+                elif not stalled:
+                    c["stall_logged"] = 0.0
+                if now - c.get("beat_at", c["t0"]) >= beat_s:
+                    c["beat_at"] = now
+                    lines.append(f"[{self.fl.tag}] still building {c['name']} {int(c['progress'] * 100)}% {c['stage']} "
+                                 f"({int(now - c['t0'])} s, last progress {int(quiet)} s ago)")
+        for ln in lines:
+            self.log(ln)
+        return out
+
     def build_all(self, force=False):
         """GUI "Build all ROSE zones now": queue every pack that is not fresh (force=True: every pack). An explicit retry:
         clears the failure cool-downs. -> queued names."""
@@ -903,13 +936,16 @@ class Manager:
 
             def row(c):
                 return {"name": c["name"], "kind": c["kind"], "stage": c["stage"], "progress": round(c["progress"], 3),
-                        "eta_s": self._eta(c, now), "elapsed_s": int(now - c["t0"])}
+                        "eta_s": self._eta(c, now), "elapsed_s": int(now - c["t0"]),
+                        "stalled_s": int(max(0.0, now - c.get("last_change", c["t0"])))}
             return {"install": self.install, "install_ok": self.install_ok, "install_reason": self.install_reason,
                     "conv": getattr(self.conv, "VERSION", None) if self.conv else None,
                     "current": None if not cur else row(cur),
                     "running": [row(c) for c in self.running],          # LOAD PACKAGE 5: every running build (at most `parallel`)
                     "likely_zone": self._zone() if self.conv else None,
                     "queue": ([self.demand] if self.demand else []) + list(self.queue),
+                    "rows_age_s": int(now - at) if at else -1,       # comp-status: age of the per pack rows (-1 = never scanned)
+                    "failed_n": len(self.failed),
                     "packs": packs}
 
     # ---- worker ------------------------------------------------------------------------------
@@ -922,6 +958,8 @@ class Manager:
         stage = str(stage)[:40]
         with self.cv:
             changed = stage != cur["stage"]
+            if changed or frac > cur["progress"]:
+                cur["last_change"] = now                  # comp-status: the stall watchdog measures from the last real progress
             cur["stage"], cur["progress"] = stage, max(cur["progress"], frac)
             pct = int(cur["progress"] * 100)
             push = changed or cur["progress"] - cur["pushed"] >= 0.01 or now - cur["pushed_at"] >= NOTIFY_MIN_S
@@ -953,7 +991,7 @@ class Manager:
                 # claimed before the disk checks (which run outside the lock): a request meanwhile joins this build
                 cur = {"name": name, "kind": kind, "stage": "starting", "progress": 0.0, "t0": time.monotonic(),
                        "hist_s": None, "cancel": threading.Event(), "requeue": False, "preempted_by": None,
-                       "pushed": 0.0, "pushed_at": 0.0, "logged": -10}
+                       "pushed": 0.0, "pushed_at": 0.0, "logged": -10, "last_change": time.monotonic(), "stall_logged": 0.0}
                 self.running.append(cur)
                 install, gen = self.install, self.gen
                 forced = name in self.forced

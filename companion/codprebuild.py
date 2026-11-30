@@ -4,9 +4,11 @@ Stdlib only. Same rules as the RO / ROSE background prebuild (rosebuild.py) and 
 
   * ONE build at a time, at the lowest priority (the converters run with runtime.low_priority_kwargs, like every build);
   * PAUSE: no new item starts while the player is in the GSVR world of ANOTHER game (State.pause_background, the owner's laptop rule)
-    or while a live request of a world is pending / building (map slots current / next, the models slot). The item already running
-    finishes (like rosebuild: "the new request runs next"); a live request for exactly that item waits for it (wait_same) and is then a
-    cache hit instead of a second converter on the same cache file;
+    or while a live request of a world is pending / building (map slots current / next, the models slot). comp-preempt: a live
+    models= request ABORTS the item running now (preempt(): converter subprocess killed, half-written .tmp removed, the item stays in
+    the plan and is built again after the live request) unless it is already past PREEMPT_KEEP_PCT (then it finishes: it is nearly
+    done, the live build runs beside it in its own thread); a live request for exactly that item waits for it (wait_same) and is
+    then a cache hit instead of a second converter on the same cache file;
   * ORDER (plan): the default weapon pack (with CUIM: host panel / class menu / loadscreen images), the 5 default class loadouts
     (classTable.csv: Assault, Spec Ops, Heavy Gunner, Demolitions, Sniper as the world's GsvrCodClass.LoadoutModOf requests them),
     the 4 nation packs (snd_<nation>), then the 23 MP maps in the TDM board order (mp_dome first), then Nazi Zombies (zm_asylum + the
@@ -22,7 +24,7 @@ status.json "codwaw_prebuild" = public(): {enabled, ready, total, bytes, current
 ~73 MB, zombie packs zm_asylum ~94 MB + zm_sumpf ~101 MB, Verrueckt ~103 MB + Shi No Numa map)."""
 import os, re, threading, time
 
-import codwaw
+import buildprog, codwaw
 
 # classTable.csv default classes (GsvrCodCac.DefaultText) -> the catalogue codes of GsvrCodClass.LoadoutModOf (primary, secondary,
 # lethal, tactical; flare / tabun are gear-only codes the world leaves out); test_codprebuild re-derives them from the world source
@@ -31,6 +33,8 @@ NATIONS = ("russian", "german", "marines", "japanese")
 ZOMBIE_PREBUILD = ("nazi_zombie_asylum", "nazi_zombie_sumpf")   # zombie maps the world plays (GsvrCodZombies ZOMBIE MAP: Verrueckt, Shi No Numa; cod10)
 FAIL_RETRY_S = 1800.0                           # a failed item is tried again after this long
 IDLE_S = 2.0                                    # paused / nothing to do: look again after this long
+STALL_S = 900.0                                 # comp-status: the item running now shows no converter progress change for this long = "stuck"
+PREEMPT_KEEP_PCT = 70.0                         # comp-preempt: a live request aborts the running item only below this progress (else it finishes: <30 % left)
 ALL_READY_S = 60.0                              # everything ready: re-check the plan (index rescans, new converter) this often
 MAP_TAIL = re.compile(r"-(v-[0-9a-f]{12})\.bin$")
 WEAPON_TAIL = re.compile(r"-(v-[0-9a-f]{12})\.gsm$")
@@ -139,6 +143,10 @@ class Prebuilder:
         self.current = None         # (kind, name) building now
         self.paused = None
         self.pruned_for = None      # (map version, weapon version) prune_stale ran for
+        self.token = None           # comp-preempt: buildprog.CancelToken of the item building now
+        self.preempted = 0          # items aborted for a live request (status / tests)
+        self.pct_seen_key = None
+        self.pct_seen, self.pct_t = None, None      # comp-status: last converter progress seen by public() + when it changed
         self.classes = []           # codwaw-clsp: the player's custom class specs (want_classes), first in the plan, pinned
 
     def want_classes(self, value):
@@ -154,26 +162,73 @@ class Prebuilder:
 
     # ---- state for status.json / the GUI
     def public(self):
+        """status.json "codwaw_prebuild". comp-status adds: stalled_s (seconds without converter progress of the item running now, 0 when
+        idle) and state = off | noinst | ready | building | stuck | paused | error | idle - the hub world's single source of truth."""
         with self.cond:
-            cur = self.current
-            return {"enabled": self.enabled, "ready": len(self.done), "total": self.total, "bytes": int(sum(self.done.values())),
-                    "current": (cur[1] if cur else None), "paused": self.paused, "failed": len(self.failed),
-                    "done": self.total > 0 and len(self.done) >= self.total}
+            cur, tok, now = self.current, self.token, self.clock()
+            stalled = 0
+            if cur is not None and tok is not None:
+                p = tok.pct()
+                if cur != self.pct_seen_key or p != self.pct_seen:
+                    self.pct_seen_key, self.pct_seen, self.pct_t = cur, p, now
+                stalled = int(max(0.0, now - (self.pct_t if self.pct_t is not None else now)))
+            else:
+                self.pct_seen_key, self.pct_seen, self.pct_t = None, None, None
+            ready, total, failed = len(self.done), self.total, len(self.failed)
+            done = total > 0 and ready >= total
+            if not self.enabled:
+                state = "off"
+            elif total <= 0:
+                state = "noinst"
+            elif done:
+                state = "ready"
+            elif cur is not None:
+                state = "stuck" if stalled >= STALL_S else "building"
+            elif failed:
+                state = "error"
+            elif self.paused:
+                state = "paused"
+            else:
+                state = "idle"
+            return {"enabled": self.enabled, "ready": ready, "total": total, "bytes": int(sum(self.done.values())),
+                    "current": (cur[1] if cur else None), "paused": self.paused, "failed": failed,
+                    "done": done, "state": state, "stalled_s": stalled}
 
-    def wait_same(self, kind, name, timeout=900.0):
-        """a live request for the item the pre-build is converting right now: wait for it (then the request is a cache hit). True = waited."""
+    def preempt(self, kind, name):
+        """comp-preempt: a LIVE request (not warm) for (kind, name) arrived. -> "same" (the pre-build builds exactly that item: the
+        request waits for it, wait_same), "aborted" (the item running now is killed and requeued: the live build gets the CPU),
+        "keep" (the item running is nearly done: it finishes first), "idle" (nothing building)."""
+        key = (kind, (name or "").lower())
+        with self.cond:
+            cur, tok = self.current, self.token
+            if cur is None or tok is None:
+                return "idle"
+            if cur == key:
+                return "same"
+            pct = tok.pct()
+            if pct is not None and pct >= PREEMPT_KEEP_PCT:
+                return "keep"
+            self.preempted += 1
+        tok.cancel()
+        self.log(f"codwaw pre-build: {cur[1]} aborted (progress {int(pct) if pct is not None else '?'} %), a live request for {key[1]} goes first; "
+                 f"it is built again afterwards")
+        return "aborted"
+
+    def wait_same(self, kind, name, timeout=900.0, cancel=None):
+        """a live request for the item the pre-build is converting right now: wait for it (then the request is a cache hit). True = waited.
+        cancel (comp-preempt): the CancelToken of a WARM request - a live request arriving meanwhile ends the wait at once."""
         key = (kind, (name or "").lower())
         end = self.clock() + timeout
         waited = False
         with self.cond:
-            while self.current == key and self.clock() < end:
+            while self.current == key and self.clock() < end and not (cancel is not None and cancel.is_set()):
                 waited = True
-                self.cond.wait(min(5.0, max(0.05, end - self.clock())))
+                self.cond.wait(min(5.0 if cancel is None else 0.25, max(0.05, end - self.clock())))
         return waited
 
     # ---- one step of the worker (tests drive it directly)
     def step(self):
-        """-> "off" | "no-install" | "paused" | "all-ready" | "built" | "cached" | "failed" (what this step did)"""
+        """-> "off" | "no-install" | "paused" | "all-ready" | "built" | "cached" | "failed" | "preempted" (what this step did)"""
         if not self.enabled:
             return "off"
         ctx = self.get_ctx()
@@ -204,16 +259,18 @@ class Prebuilder:
         if why:
             return "paused"
         it = todo[0]
+        tok = buildprog.CancelToken()
         with self.cond:
-            self.current = it
+            self.current, self.token = it, tok
         try:
             kind, name = it
-            if kind == "models":
-                r = wb.build(self.cache_dir, name, entry["game_root"], log=self.log)
-            else:
-                m = entry["maps"][name]
-                r = mc.build(self.cache_dir, codwaw.MOD, name, m["path"], entry["game_root"],
-                             os.path.join(entry["game_root"], m["dir"]), log=self.log)
+            with buildprog.cancel_scope(tok):
+                if kind == "models":
+                    r = wb.build(self.cache_dir, name, entry["game_root"], log=self.log)
+                else:
+                    m = entry["maps"][name]
+                    r = mc.build(self.cache_dir, codwaw.MOD, name, m["path"], entry["game_root"],
+                                 os.path.join(entry["game_root"], m["dir"]), log=self.log)
             with self.cond:
                 self.done[it] = int(r.get("size") or 0)
                 self.failed.pop(it, None)
@@ -221,6 +278,8 @@ class Prebuilder:
                 self.log(f"codwaw pre-build: {name} ready ({r.get('size')} bytes in {r.get('seconds')} s), "
                          f"{len(self.done)} of {self.total}")
             return "cached" if r.get("cached") else "built"
+        except buildprog.Cancelled:                 # comp-preempt: aborted for a live request - not a failure, the item stays in the plan
+            return "preempted"
         except Exception as ex:                     # noqa: BLE001 - one broken pack must not stop the others
             with self.cond:
                 self.failed[it] = (self.clock(), str(ex)[:200])
@@ -228,13 +287,16 @@ class Prebuilder:
             return "failed"
         finally:
             with self.cond:
-                self.current = None
+                self.current, self.token = None, None
                 self.cond.notify_all()
 
     def run(self, stop):
         logged = False
         while not stop.is_set():
             r = self.step()
+            if r == "preempted":
+                stop.wait(IDLE_S)                   # the live request runs now: step() pauses until it is done
+                continue
             if r == "built" or r == "cached" or r == "failed":
                 if not logged:
                     logged = True

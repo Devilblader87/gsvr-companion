@@ -45,6 +45,9 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] codclasses=<spec>,<spec>..   CoD: the player's custom class loadouts: pre-built first + pinned (codprebuild.want_classes, codwaw-clsp)
   [GSVR-REQ] models=<mod> [req=<id>]        build/serve the weapon model+sound pack (status.json "models"); models=codwaw =
                                             the Call of Duty: World at War weapon pack (companion/codwaw.py, tools/codwaw_pack.py)
+  [GSVR-REQ] models=<mod> req=<id> warm=1  comp-preempt: a WARM request (the world stops at "ready", no download): lowest priority - a live
+                                            models= request aborts its build and goes first; the CoD pre-build item running (not nearly done)
+                                            is aborted + requeued for a live request. Without warm=1 everything is as before (compatible).
   [GSVR-REQ] map=codwaw/mp_dome [req=<id>]  CoD: WaW map as GSV3 (tools/waw_mappack.py) on /pack/current.bin like every map
   [GSVR-REQ] models=nfsu2.car.350z | nfsu2.room.crib01 | nfsu2.track.c4301 [req=<id>]   NFSU2: GSN1 pack (companion/nfsu2.py,
                                             tools/nfsu2_pack.py) on /pack/models.bin like the weapon packs
@@ -66,7 +69,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, codprebuild, codwaw, csshare, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
+import builder, buildprog, codprebuild, codwaw, hubstatus, csshare, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -199,12 +202,15 @@ class State:
         self.wake = threading.Event()
         self.slots = {s: {"state": "idle", "map": None, "req": None, "size": 0, "key": None, "error": None,
                           "path": None, "seconds": None, "percent": None, "phase": None} for s in ("current", "next")}
+        self.t_start = time.monotonic()
         self.seq, self.ping, self.world, self.world_ok = 0, None, None, not args.world_allow
         self.world_list_at = None                         # last --world-list fetch (monotonic; None = never)
         self.index_rev = 0
         self.port = None                                  # bound port (set by main before serving)
         self.ownership, self.index, self.games = {}, {}, []
         self.models, self.models_job, self.mconv = models.new_slot(), None, None   # /pack/models.bin (models.py)
+        self.models_warm_job = None                # comp-preempt: a warm models= request (warm=1, "stop at ready"): lowest priority, runs only when no live job waits
+        self.models_warm_cancel, self.models_warm_mod = None, None   # comp-preempt: CancelToken + mod of the warm build running now (a live request for ANOTHER mod aborts it)
         self.cwmodels, self.cwconv = None, None    # Call of Duty: WaW weapon pack + map converter (codwaw.py), set by main
         self.codpre = None                         # cod8: CoD background pre-build (codprebuild.Prebuilder), set by main
         self.nfsmodels = None                      # Need for Speed Underground 2 GSN1 packs (nfsu2.py), set by main
@@ -433,8 +439,16 @@ class State:
         d["ro"]["text"] = rosebuild.scrub(d["ro"]["text"])
         d["ro_build"] = ro_public_state(rob)
         d["test_scenario"] = rose.test_scenario(getattr(self.args, "rose_dir", None)) or rose.test_scenario(getattr(self.args, "ro_dir", None))      # one-build test rounds (docs/testing.md); "" outside the test container
+        cpub = None
         if self.codpre is not None:
-            d["codwaw_prebuild"] = self.codpre.public()      # cod8: CoD background pre-build progress (codprebuild.py)
+            cpub = d["codwaw_prebuild"] = self.codpre.public()      # cod8: CoD background pre-build progress (codprebuild.py)
+        try:      # comp-status: the hub board's honest per game summary (hubstatus.py); a failure here must never break status.json
+            d["hub"] = hubstatus.build(
+                ro=hubstatus.game(rob, getattr(self.robuild.conv, "NO_PREBUILD", ()), pause=("world" if self.pause_background("ro") else None)),
+                rose=hubstatus.game(rb, getattr(self.rosebuild.conv, "NO_PREBUILD", ()), pause=("world" if self.pause_background("rose") else None)),
+                codwaw=hubstatus.cod(cpub) if cpub is not None else None, up=time.monotonic() - self.t_start)
+        except Exception as e:                        # noqa: BLE001
+            d["hub"] = {"rev": 1, "up": 0, "g": {}, "error": str(e)[:80]}
         d["host"] = hostinfo.HOST.public()                 # ADAPTIVE PRELOAD memory guard (docs/design/rose_preload_adaptive.md): 3 rounded numbers, cached 5 s, outside self.lock
         return d
 
@@ -586,13 +600,23 @@ class State:
                 self.seq += 1
             log(f"  music {cmd['slot']}: {cmd['music']} ({len(data) if data else 'not found'} bytes)")
         if "models" in cmd:
+            warm = str(cmd.get("warm", "")).lower() in ("1", "true", "yes")      # comp-preempt: optional, an old companion / world ignores it
+            job = (cmd["models"][:64], cmd.get("req", "")[:32] or None)
             with self.lock:
-                self.models_job = (cmd["models"][:64], cmd.get("req", "")[:32] or None)
+                if warm:
+                    self.models_warm_job = job                      # never overwrites a pending live job
+                else:
+                    self.models_job = job
+                    if self.models_warm_cancel is not None and self.models_warm_mod != job[0]:   # a warm build of ANOTHER pack runs: the live request must not wait behind it
+                        self.models_warm_cancel.cancel()                                          # (the same pack: let it finish, the live job is then a cache hit)
                 # answer at once with the new req: the world sees "building" for ITS request (not a stale req of
                 # a previous visit / a prewarm build that is still running) and keeps waiting instead of re-asking
-                if self.models.get("req") != self.models_job[1] and self.models.get("state") != "ready":
-                    self.models.update(state="queued", req=self.models_job[1], error=None)
+                live_busy = warm and (self.models_job is not None or self.models.get("state") == "building")
+                if self.models.get("req") != job[1] and self.models.get("state") != "ready" and not live_busy:
+                    self.models.update(state="queued", req=job[1], error=None)
                     self.seq += 1
+            if not warm and self.codpre is not None and codwaw.split_mod(job[0])[0] == codwaw.MOD:
+                self.codpre.preempt("models", job[0])               # the pre-build's running item (other than this one) is aborted + requeued
             self.models_wake.set()
         if "rose" in cmd:
             name, req = cmd["rose"][:64], cmd.get("req", "")[:32] or None
@@ -868,7 +892,8 @@ class State:
         world of another game (pause_background), else None"""
         with self.lock:
             live = (any(self.jobs.values()) or any(d["state"] == "building" for d in self.slots.values())
-                    or self.models_job is not None or self.models.get("state") == "building")
+                    or self.models_job is not None or self.models_warm_job is not None
+                    or self.models.get("state") in ("building", "queued"))
         if live:
             return "live"
         return "world" if self.pause_background(worlds.world_for_game(codwaw.MOD)) else None
@@ -897,22 +922,35 @@ class State:
             self.models_wake.clear()
             with self.lock:
                 mjob, self.models_job = self.models_job, None
+                wjob = None
+                if mjob is None:                         # comp-preempt: a warm request only when no live one waits (lowest priority)
+                    wjob, self.models_warm_job = self.models_warm_job, None
                 warm = None
-                if mjob is None:                         # background prewarm: skip the games of other worlds while a world is open
+                if mjob is None and wjob is None:        # background prewarm: skip the games of other worlds while a world is open
                     for i, m in enumerate(self.prewarm):
                         if not self.pause_background(worlds.world_for_game(m)):
                             warm = self.prewarm.pop(i)
                             break
-            if mjob and codwaw.split_mod(mjob[0])[0] == codwaw.MOD:
+                tok = None
+                if wjob is not None:
+                    tok = self.models_warm_cancel = buildprog.CancelToken()
+                    self.models_warm_mod = wjob[0]
+            if (mjob or wjob) and codwaw.split_mod((mjob or wjob)[0])[0] == codwaw.MOD:
                 self.rescan_for_codwaw()                 # install found only by a later rescan: converters exist before the pack is built
-            if mjob and self.codpre is not None and codwaw.split_mod(mjob[0])[0] == codwaw.MOD:
-                self.codpre.wait_same("models", mjob[0])  # the pre-build converts exactly this pack now: wait, then it is a cache hit
+            if (mjob or wjob) and self.codpre is not None and codwaw.split_mod((mjob or wjob)[0])[0] == codwaw.MOD:
+                self.codpre.wait_same("models", (mjob or wjob)[0], cancel=tok)  # the pre-build converts exactly this pack now: wait, then it is a cache hit
             if mjob and self.mconv is not None:
                 models.run_job(self, self.models_conv(mjob[0]), mjob, log)
+            elif wjob and self.mconv is not None:
+                try:
+                    models.run_job(self, self.models_conv(wjob[0]), wjob, log, cancel=tok)
+                finally:
+                    with self.lock:
+                        self.models_warm_cancel, self.models_warm_mod = None, None
             elif warm and self.mconv is not None:
                 models.prewarm(self, self.models_conv(warm), warm, log)
             with self.lock:
-                more = self.models_job is not None or any(not self.pause_background(worlds.world_for_game(m)) for m in self.prewarm)
+                more = self.models_job is not None or self.models_warm_job is not None or any(not self.pause_background(worlds.world_for_game(m)) for m in self.prewarm)
             if more:
                 self.models_wake.set()
 
@@ -1399,6 +1437,9 @@ def autorebuild_loop(managers, stop, interval=None, skip=None):
     while not stop.wait(AUTOREBUILD_S if interval is None else interval):
         for m in managers:
             try:
+                wd = getattr(m, "watchdog", None)
+                if wd is not None:
+                    wd()                                         # comp-status: heartbeat + one warning per stalled build (also while paused)
                 if skip is not None and skip(m):          # the player is in the world of another game: no background builds now
                     continue
                 m.ensure_fresh()

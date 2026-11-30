@@ -4,7 +4,7 @@ Run: python3 -I companion/test_nfsu2_sound.py
   unit (synthetic data only, no game files): EA-XA encode/decode round trip + known vectors, BNKl header walk (tagged sound headers, shared offsets),
         ABK wrapper, loop period estimate on a synthetic periodic loop, GSNS pack encode/decode/validate (+ mutated headers refused), set names
         (untrusted text), pick_loops crossfade properties, GIN header parse
-  live (only when an NFSU2 install is found: $NFSU2_ROOT or <nfsu2 install dir>): every bank of SOUND/ parses, every PC sound decodes,
+  live (only when an NFSU2 install is found: $NFSU2_ROOT or /Volumes/Daten/nfsu2_scratch/install): every bank of SOUND/ parses, every PC sound decodes,
         engine loops are periodic (autocorrelation > 0.9 = the decoder is right), the sets build and validate.
 """
 import math, os, struct, sys, tempfile, unittest
@@ -24,7 +24,7 @@ def wr(path, data):
         fh.write(data)
 
 
-ROOT = os.environ.get("NFSU2_ROOT") or "nfsu2_install_not_set"
+ROOT = os.environ.get("NFSU2_ROOT") or "/Volumes/Daten/nfsu2_scratch/install"
 LIVE = os.path.isdir(os.path.join(ROOT, "SOUND", "ENGINE")) or os.path.isdir(os.path.join(ROOT, "Sound", "Engine"))
 
 

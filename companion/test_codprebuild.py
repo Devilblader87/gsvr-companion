@@ -341,7 +341,7 @@ class StatusAndGui(unittest.TestCase):
     def test_companion_pause_reason(self):
         import companion, worlds
         st = types.SimpleNamespace(lock=threading.Lock(), jobs={"current": None, "next": None},
-                                   slots={"current": {"state": "ready"}, "next": {"state": "idle"}}, models_job=None,
+                                   slots={"current": {"state": "ready"}, "next": {"state": "idle"}}, models_job=None, models_warm_job=None,
                                    models={"state": "ready"}, world=None, world_ok=True)
         st.world_key = lambda: companion.State.world_key(st)
         st.pause_background = lambda g: companion.State.pause_background(st, g)

@@ -121,7 +121,9 @@ class ZoneTriggers(unittest.TestCase):
         self.assertEqual(len({Z.EV_JOIN, Z.EV_KILL, Z.EV_DEAD}), 3)
 
     def test_installed(self):
-        self.assertIs(G.drop_rows.__doc__, Z.drop_rows_with_zone.__doc__)
+        import rose_clanmat as CM          # w47: the clan material wrapper is outermost, the zone row wrapper sits right inside it
+        self.assertIs(G.drop_rows.__doc__, CM.drop_rows_with_clan.__doc__)
+        self.assertIs(CM._orig.__doc__, Z.drop_rows_with_zone.__doc__)
         self.assertIs(RQ.build_section.__doc__, Z.build_section_with_zone.__doc__)
 
 

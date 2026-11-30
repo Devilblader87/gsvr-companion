@@ -62,7 +62,7 @@ class VersionAndTable(unittest.TestCase):
         dun = ("goblincaveb1", "goblincaveb2", "goblincaveb3", "forgottentemple")          # ROSE w20: the monsters' skill table in AIPS (rose_npcskills.py)
         amb = ("birthisland", "luxemtower", "adventurersplain", "breezyhills", "zant", "elverloondesert", "animalake", "forestofwisdom", "kenjibeach", "junonpolis", "dolphinisland",
                "goblincaveb1", "shadyjungle")          # w20 OPTICS: ZFXO (waves, effect objects) -> one more revision each
-        want = dict({n: 1 for n in rose_conv.PACKS}, birthisland=3, avatar=5, **{n: 2 for n in tiny})   # 0.9.47g: tiny transparent DXT as RGBA32
+        want = dict({n: 1 for n in rose_conv.PACKS}, birthisland=3, avatar=7, **{n: 2 for n in tiny})   # w51 projectiles: avatar 7; 0.9.47g: tiny transparent DXT as RGBA32
         dun2 = ("goblincaveb1", "goblincaveb2", "goblincaveb3", "forgottentemple", "lunaclanfield")          # ROSE w21 DUNGEON2: the v2 monster skill table (buffs / debuffs, cast time)
         cast = dun2          # ROSE w21 DUNGEON2 repair: the monsters' cast / skill action motions 6..11 in ACTR (rose_npcskills.install_cast_motions)
         for n in amb + dun + dun2 + cast:
@@ -81,15 +81,36 @@ class VersionAndTable(unittest.TestCase):
         self.assertEqual(rose_conv.SKELCAP_REV, 1)
         for n in ("zant", "eldeon"):          # w27 zonefix: SKEL <= 64 (rose_cartvis skeleton budget), only these two were over it
             want[n] += 1
+        self.assertEqual(rose_conv.AIDROP_REV, 1)
+        aidrop = ("adventurersplain", "zant", "elverloondesert", "animalake", "forestofwisdom", "kenjibeach", "gorgeofsilence", "junonpolis", "luna", "eldeon", "arumicvalley",
+                  "crystalsnowfields", "freezingplateau", "junonclanfield", "lunaclanfield")          # ROSE w46 CONTENT: AIP action 18 item lists in AIPS (rose_aidrop.py; retail survey)
+        self.assertEqual(rose_conv.AIDROP_PACKS, aidrop)
+        for n in aidrop:
+            want[n] += 1
+        self.assertEqual(rose_conv.AISPEECH_REV, 1)
+        speech = ("birthisland", "adventurersplain", "zant", "gorgeofsilence", "luna", "manasnowfields", "arumicvalley", "shadyjungle")          # ROSE w47: AI speech trailer / transform actors (rose_aispeech.py)
+        self.assertEqual(rose_conv.AISPEECH_PACKS, speech)
+        for n in speech:
+            want[n] += 1
+        self.assertEqual(rose_conv.rose_skillsnd.SKILL_REV, 1)
+        for n, s in rose_conv.PACKS.items():          # ROSE w52 SKILL SOUNDS: every pack with SNDS carries the fire / hit sounds of all player skills (rose_skillsnd.py)
+            if s["kind"] != "avatar":
+                want[n] += 1
+        self.assertEqual(rose_conv.CLANMAT_REV, 1)
+        clanmat = ("clanfield", "junonclanfield", "lunaclanfield")          # ROSE w47: clan quest material drop rows (rose_clanmat.py)
+        self.assertEqual(rose_conv.CLANMAT_PACKS, clanmat)
+        for n in clanmat:
+            want[n] += 1
         self.assertEqual(rose_conv.PACK_REV, want)
         self.assertEqual(rose_conv.ZONE_MAX_SLOPE, {20: 2.0})
-        self.assertEqual(rose_conv.pack_version("birthisland"), rose_conv.VERSION + "-p6")
-        self.assertEqual(rose_conv.pack_version("avatar"), rose_conv.VERSION + "-p5")          # ROSE w14: QGLB global quest texts + EFCT effects (w17-fx: EFCT v3, w20: + zone ambient effects)
+        self.assertEqual(rose_conv.pack_version("birthisland"), rose_conv.VERSION + "-p8")
+        self.assertEqual(rose_conv.pack_version("avatar"), rose_conv.VERSION + "-p7")          # ROSE w14: QGLB global quest texts + EFCT effects (w17-fx: EFCT v3, w20: + zone ambient effects)
         for n in rose_conv.PACKS:
-            if n not in ("birthisland", "avatar", "eldeon") + tiny + amb + dun + dun2 + night:
-                self.assertEqual(rose_conv.pack_version(n), rose_conv.VERSION + ("-p2" if n == "login" else "-p3"))
-        self.assertEqual(rose_conv.pack_version("junonpolis"), rose_conv.VERSION + "-p5")
-        self.assertEqual(rose_conv.pack_version("eldeon"), rose_conv.VERSION + "-p4")          # w27 zonefix: skeleton budget
+            if n not in ("birthisland", "avatar", "eldeon") + tiny + amb + dun + dun2 + night + aidrop + speech + clanmat:
+                self.assertEqual(rose_conv.pack_version(n), rose_conv.VERSION + ("-p3" if n == "login" else "-p4"))
+        self.assertEqual(rose_conv.pack_version("junonpolis"), rose_conv.VERSION + "-p7")          # w46: + AI drop items
+        self.assertEqual(rose_conv.pack_version("eldeon"), rose_conv.VERSION + "-p6")          # w27 zonefix: skeleton budget; w46: + AI drop items
+        self.assertEqual(rose_conv.pack_version("birthisland"), rose_conv.VERSION + "-p8")          # w46: no AI drop action with an item on Birth Island; w47: + AI speech lines
         self.assertTrue(re.fullmatch(r"[0-9a-f]{40}", rose_conv.SOURCE), rose_conv.SOURCE)
 
     def test_tiny_dxt_keeps_alpha(self):
@@ -153,7 +174,7 @@ class VersionAndTable(unittest.TestCase):
         self.assertIn("rose_pack.py", listed)
         for name, h in listed.items():
             self.assertEqual(_sha(os.path.join(HERE, name)), h, "%s edited locally: change rose-vrchat and run tools/sync_rose_converter.sh" % name)
-        own = {"__init__.py", "rose_qglob.py", "rose_skilltips.py", "rose_npcskills.py", "rose_music.py", "rose_skillvis.py", "rose_zonerow.py", "rose_cartvis.py"}          # rose_qglob: companion-owned (ROSE w14 global quest texts)
+        own = {"__init__.py", "rose_qglob.py", "rose_skilltips.py", "rose_npcskills.py", "rose_music.py", "rose_skillvis.py", "rose_zonerow.py", "rose_cartvis.py", "rose_aidrop.py", "rose_aispeech.py", "rose_clanmat.py", "rose_look.py", "rose_projectiles.py", "rose_skillsnd.py"}          # w51: rose_projectiles; w46: rose_aidrop; rose_qglob: companion-owned (ROSE w14 global quest texts)
         extra = [f for f in os.listdir(HERE) if f.endswith(".py") and f not in listed and f not in own]
         self.assertEqual(extra, [], "unlisted modules in rose_conv/")
 
@@ -979,7 +1000,7 @@ class Effects(unittest.TestCase):
         self.assertIn("rose_effects.build_section(vfs, log=log)", src)
         self.assertNotIn("log('effects: %s' % e)", src)                                # not swallowed: an import / table error fails the avatar build
         self.assertLess(src.index("rose_effects.build_section"), src.index("info = dict("))
-        self.assertEqual(rose_conv.pack_version("avatar"), rose_conv.VERSION + "-p5")
+        self.assertEqual(rose_conv.pack_version("avatar"), rose_conv.VERSION + "-p7")
 
     def test_fx11_meshes_vertex_animation(self):
         """fx11: an EFT mesh part becomes real geometry (effect frame (-x, z, -y), metres) + its ZMO vertex animation as RGBAHalf texels (frame-major: frame f vertex v at
@@ -1067,7 +1088,10 @@ class Effects(unittest.TestCase):
         self.assertEqual(E.blend_mode(2, 2), E.SRC_ONE * 3 + E.DST_ONE)
         self.assertEqual(E.blend_mode(3, 6), E.SRC_COLOR * 3 + E.DST_INVALPHA)
         self.assertEqual(E.blend_mode(2, 1), E.MODE_OPAQUE)
-        self.assertEqual(E.blend_mode(5, 4), E.MODE_ADD)                              # inv src colour ("screen") drawn additive (approximation)
+        self.assertEqual(E.blend_mode(5, 4), E.MODE_ADD + rose_conv.rose_look.SCREEN_MODE)              # w38: inv src colour ("screen") = its own mode (15 + src x 3), not additive any more
+        self.assertEqual(E.blend_mode(2, 4), E.SRC_ONE * 3 + rose_conv.rose_look.SCREEN_MODE)
+        self.assertLess(E.blend_mode(4, 2), rose_conv.rose_look.SCREEN_MODE)                            # every non-screen mode stays below 15 (the shaders split at 14.5)
+        self.assertEqual(rose_conv.rose_look.SCREEN_MODE, 15)
         self.assertEqual((E.blend_op_flags(1), E.blend_op_flags(3), E.blend_op_flags(5), E.blend_op_flags(2)), (0, E.MF_REVSUB, E.MF_MAX, 0))
         nz = _fx_zms([(1.0, 2.0, 3.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)], [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], [(0, 1, 2)])
         nz = nz[:8] + struct.pack("<I", 2 | 4 | 128) + nz[12:]                         # + normals: 3 vec3 after the positions

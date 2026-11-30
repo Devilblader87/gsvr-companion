@@ -87,6 +87,12 @@ def write_gui_log(text, path=None):
         pass
 
 
+def companion_log_path():
+    """comp-status: %APPDATA%\\GSVR\\companion.log - the Log tab's lines (companion stdout + [gui] lines) kept on disk, so a hang can be
+    diagnosed afterwards (the windowed GSVR.exe has no console; before this the lines lived in the Log tab only)"""
+    return os.path.join(os.path.dirname(settings_path()), "companion.log")
+
+
 def log_exception(c, where, exc_info=None):
     """one GUI error: the full traceback to gui.log, a short line to the Log tab"""
     import traceback
@@ -149,9 +155,12 @@ def _is_old_lan_feed(url):
 class Controller:
     """Start/stop/update/status logic. All output goes to `self.log_queue` as text lines."""
 
+    log_file = None                      # comp-beta5: class default, so a subclass that skips __init__ (gui_sim.SimController) has it too
+
     def __init__(self, extra_args=None):
         self.proc = None
         self.log_queue = queue.Queue()
+        self.log_file = None             # comp-status: path of the on-disk copy of the Log tab (set by the real GUI only, never in tests)
         self.extra_args = extra_args or []
         self.settings = dict(DEFAULT_SETTINGS)
         self.active_port = None          # port where the GSVR companion answered last
@@ -190,6 +199,8 @@ class Controller:
 
     def log(self, line):
         self.log_queue.put(time.strftime("%H:%M:%S ") + line)
+        if self.log_file:
+            write_gui_log(line, self.log_file)
 
     # ---- companion process ----
     def running(self):
@@ -305,6 +316,8 @@ class Controller:
     def _pump(self, proc):
         for line in proc.stdout:
             self.log_queue.put(line.rstrip("\n"))
+            if self.log_file:
+                write_gui_log(line, self.log_file)
             self._tail.append(line.rstrip("\n"))
         code = proc.wait()
         self.log("[gui] companion exited with code %s" % code)
@@ -743,6 +756,8 @@ def run_gui(sim=None):
     # while dragged until the games were found. 1 ms keeps the main thread responsive; the scans barely slow down.
     sys.setswitchinterval(GIL_SWITCH_S)
     c = sim.controller if sim else Controller()
+    if not sim:
+        c.log_file = companion_log_path()
     i18n.set_lang((sim.lang if sim else None) or os.environ.get("GSVR_LANG") or i18n.resolve(c.settings.get("lang", "auto")))
     if not sim:
         threading.Thread(target=lambda: updater.cleanup_old(retries=20), daemon=True).start()   # *.gsvr-old of the last update

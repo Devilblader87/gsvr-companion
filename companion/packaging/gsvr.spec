@@ -43,7 +43,7 @@ MUSIC_MODULES = ["miniaudio", "_miniaudio", "_cffi_backend"]
 # every module of SOURCE_HASHES is a hidden import, rose_conv/ is on pathex so PyInstaller finds them. test_rose_packaging.py guards this list.
 ROSE_CONV = os.path.join(COMP, "rose_conv")
 with open(os.path.join(ROSE_CONV, "SOURCE_HASHES"), encoding="utf-8") as _f:
-    ROSE_MODULES = ["rose_conv", "rose_qglob", "rose_skilltips", "rose_npcskills", "rose_music", "rose_skillvis", "rose_zonerow", "rose_cartvis"] + [os.path.splitext(ln.split()[-1])[0] for ln in _f.read().splitlines() if ln.strip()]
+    ROSE_MODULES = ["rose_conv", "rose_qglob", "rose_skilltips", "rose_npcskills", "rose_music", "rose_skillvis", "rose_zonerow", "rose_cartvis", "rose_aidrop", "rose_aispeech", "rose_clanmat", "rose_look", "rose_projectiles", "rose_skillsnd"] + [os.path.splitext(ln.split()[-1])[0] for ln in _f.read().splitlines() if ln.strip()]
 ROSE_DATA = [(os.path.join(ROSE_CONV, f), "rose_conv") for f in ("VERSION_SOURCE", "lobby_default.json")]
 # Ragnarok converter (companion/ro_conv, BYOG: map + Novice sprites from the player's own data.grf; docs/design/ro_pack.md, ro_sprites.md). A real package
 # (relative imports); it reuses rpg1 / rosedds of rose_conv (already bundled through ROSE_MODULES + the rose_conv pathex). rosebuild flavor RO imports "ro_conv".

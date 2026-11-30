@@ -11,7 +11,7 @@ status.json "build": [{"kind": "map"|"models"|"hologram"|"war3", "mod": "cstrike
 pct comes from the stage weights; a converter without progress lines gets a time based estimate from the previous build of the
 same key (kind|mod|name, kept in <cache-dir>/build_times.json); eta from the rate so far, or from that previous duration.
 """
-import json, os, subprocess, threading, time
+import contextlib, json, os, subprocess, threading, time
 
 MAX_JOBS = 4
 DEFAULT_WEIGHT = 10
@@ -155,10 +155,62 @@ class Tracker:
 TRACKER = Tracker()
 
 
+class Cancelled(Exception):
+    """a converter run was aborted on request (CancelToken.cancel): the subprocess is killed, its half-written .tmp output removed"""
+
+
+class CancelToken:
+    """Abort handle of ONE background build (codprebuild item, warm models request). The thread that runs the build opens
+    cancel_scope(token); run() then watches the token and kills the converter when another thread calls cancel().
+    pct() = progress of the running converter (0-100, None = unknown), so a nearly finished build is not thrown away."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.job = None
+
+    def cancel(self):
+        self.event.set()
+
+    def is_set(self):
+        return self.event.is_set()
+
+    def pct(self):
+        j = self.job
+        try:
+            return j._pct_stages() if j is not None else None
+        except Exception:                                  # noqa: BLE001 - a progress read never matters
+            return None
+
+
+_tls = threading.local()
+
+
+@contextlib.contextmanager
+def cancel_scope(token):
+    """with cancel_scope(tok): every run() of THIS thread is abortable through tok (no change to the builders' signatures)"""
+    prev = getattr(_tls, "token", None)
+    _tls.token = token
+    try:
+        yield token
+    finally:
+        _tls.token = prev
+
+
+CANCEL_POLL_S = 0.25
+
+
 def run(argv, timeout, on_line=None, **popen_kw):
     """subprocess.run(capture_output, text) replacement that streams stdout lines into on_line while the child runs.
     Progress lines (@plan / @progress, when on_line returns True) are not part of the returned stdout.
-    -> CompletedProcess; raises subprocess.TimeoutExpired / OSError like subprocess.run."""
+    -> CompletedProcess; raises subprocess.TimeoutExpired / OSError like subprocess.run, and Cancelled when the thread's
+    cancel_scope token is cancelled (before or during the run)."""
+    token = getattr(_tls, "token", None)
+    if token is not None:
+        if token.is_set():
+            raise Cancelled()
+        j = getattr(on_line, "__self__", None)
+        if isinstance(j, Job):
+            token.job = j
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                          errors="replace", **popen_kw)
     out, err = [], []
@@ -174,8 +226,24 @@ def run(argv, timeout, on_line=None, **popen_kw):
           threading.Thread(target=lambda: err.extend(ln.rstrip("\r\n") for ln in p.stderr), daemon=True)]
     for t in ts:
         t.start()
+    cancelled = False
     try:
-        p.wait(timeout=timeout)
+        if token is None:
+            p.wait(timeout=timeout)
+        else:
+            end = time.monotonic() + (timeout if timeout else 1e9)
+            while True:
+                try:
+                    p.wait(timeout=CANCEL_POLL_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    if token.is_set():
+                        cancelled = True
+                        p.kill()
+                        p.wait()
+                        break
+                    if time.monotonic() >= end:
+                        raise
     except subprocess.TimeoutExpired:
         p.kill()
         p.wait()
@@ -188,5 +256,13 @@ def run(argv, timeout, on_line=None, **popen_kw):
                 f.close()
             except OSError:
                 pass
+    if cancelled:
+        for a in argv:                                     # the converter's half-written output (<key>.tmp) goes with it
+            if isinstance(a, str) and a.endswith(".tmp"):
+                try:
+                    os.remove(a)
+                except OSError:
+                    pass
+        raise Cancelled()
     return subprocess.CompletedProcess(argv, p.returncode, "\n".join(out) + ("\n" if out else ""),
                                        "\n".join(err) + ("\n" if err else ""))

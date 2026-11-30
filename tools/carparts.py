@@ -60,7 +60,13 @@ def body_parts(parts, car, kit='KIT00'):
 
 def own_wheels(parts, car, kit='KIT00'):
     """car's own stock wheel/brake parts: -> dict(front_wheel, rear_wheel?, front_brake, rear_brake)"""
-    get = lambda s: next((p for p in parts if p['name'] == car + '_' + kit + '_' + s), None)
+    NL = max(len(p['name']) for p in parts)          # part names are cut at NL chars in GEOMETRY.BIN (long car names lose the A / B suffix)
+    def get(s):
+        key = car + '_' + kit + '_' + s
+        hit = next((p for p in parts if p['name'] == key), None)
+        if hit is None and len(key) > NL:               # nfsu2-allcars: truncated names -> the first part with the cut name is variant A
+            hit = next((p for p in parts if p['name'] == key[:NL]), None)
+        return hit
     return {'front_wheel': get('FRONT_WHEEL_A'), 'rear_wheel': get('REAR_WHEEL_A') or get('FRONT_WHEEL_A'), 'front_brake': get('FRONT_BRAKE_A'), 'rear_brake': get('REAR_BRAKE_A')}
 
 def phys_record(install, car):

@@ -208,7 +208,7 @@ class Installed(unittest.TestCase):
         V.install()                          # idempotent
         self.assertIs(CV._orig['from_sections'], V._patched_from_sections)
         self.assertEqual(rose_conv.WRAPPER_REV, 9)          # w27 CART ANIMATION bumped it again (rose_cartvis.py); 8 = these skill clips
-        self.assertEqual(rose_conv.PACK_REV["avatar"], 5)          # the ammo table rides on WRAPPER_REV 8 (VERSION of every pack changes)
+        self.assertEqual(rose_conv.PACK_REV["avatar"], 7)          # 7 = w51 projectiles; the ammo table rides on WRAPPER_REV 8 (VERSION of every pack changes)
         self.assertIn(b"SKMO", [V.TAG_SKMO])
 
 

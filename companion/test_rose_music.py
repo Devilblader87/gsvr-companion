@@ -177,7 +177,7 @@ class MusicFull(unittest.TestCase):
     def test_pack_rev(self):
         """every pack with SNDS rebuilds once for the full music; the avatar pack (no SNDS) keeps its version"""
         self.assertEqual(M.MUSIC_REV, 1)
-        self.assertEqual(rose_conv.PACK_REV["avatar"], 5)
+        self.assertEqual(rose_conv.PACK_REV["avatar"], 7)          # w51 projectiles (rose_projectiles.py)
         self.assertGreaterEqual(rose_conv.PACK_REV["breezyhills"], 2)
 
 

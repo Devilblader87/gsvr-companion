@@ -42,7 +42,7 @@ DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
 SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile)\.([a-z0-9_]{1,16})$")
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
-KEEP = 14                                  # GSN1 packs kept in the cache (cars ~0.5 MB, rooms ~11 MB, tracks ~8 MB, tune ~8.5 MB)
+KEEP = 60                                  # GSN1 packs kept in the cache (cars ~0.5 MB, rooms ~11 MB, tracks ~8 MB, tune ~8.5 MB; nfsu2-carsel: 29 cars + 29 tunes + room + tracks + sound sets)
 
 
 def _reg_read(hive, key, value):

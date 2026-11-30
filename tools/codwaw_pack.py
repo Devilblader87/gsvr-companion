@@ -169,6 +169,11 @@ FRAMES (same as the GoldSrc packs): Unity +X right, +Y up, +Z forward, metres. W
   static xmodels of mp_dome.ff (waw_room.ROOM_MODELS: bunker map table, Berlin sandbag walls, Peleliu crates, ammo box, German field
   radio + headset, lantern, tin-hat lamp) as separate meshes (Unity m, model space) + one small RGBA32 atlas (tiled blocks for repeating
   uvs). Layout: tools/waw_room.py header. The world builds its own meshes + texture from it (GsvrCodLoadRoom). --room none leaves it out.
+"CGRP" weapon GRIP FRAMES (PACK_REV 17, codwaw-gripfit, docs/gripfit.md; weapon / loadout / zombie weapons packs): per held (P) mesh the
+  grip point the closed hand holds, the grip rotation (+Z = tag_flash's barrel, +Y = up), the fore-grip point of two-handed guns, tag_flash,
+  flags, derived from the view model's idle hands (raise / first raise end frames, then a class template, when the idle hand is off the gun).
+  Layout + rules: tools/waw_grip.py header. The world (GsvrGripFit) aligns that frame with the player's (calibrated) hand. Weapons without a
+  derivable grip (satchel) have no row: the world keeps its default hold.
 """
 import argparse
 import glob
@@ -191,6 +196,7 @@ import waw_pose  # noqa: E402
 import waw_export  # noqa: E402
 import waw_weapon  # noqa: E402
 import waw_tex  # noqa: E402
+import waw_grip  # noqa: E402
 import waw_iwd  # noqa: E402
 import waw_gfx  # noqa: E402
 import waw_body  # noqa: E402
@@ -201,7 +207,7 @@ import waw_dogs  # noqa: E402
 import t4_schema as S  # noqa: E402
 
 VERSION = "cwp-1.0"
-PACK_REV = 16               # 16 (codwaw-u13): codwaw-walls3 (map pack VERSION 12: external material stubs drawn, undrawable models / shadow cards out of the collision) + codwaw-zwd (zombie weapons pack zmw_<map>), every cached 15 pack rebuilt; 15 (codwaw-u12): codwaw-loadroom (CLRM load room props) + codwaw-watch (NATION_PROPS binoculars id 60, CMPH binocular_overlay) + codwaw-mpdogs (CZAN attack dogs + dog SAL1/CAUD) in the nation pack, every cached 14 pack rebuilt; 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
+PACK_REV = 18               # 18 (codwaw-menuskin): CUIM + menu_button_backing (the menu bar image of every skinned button), every cached 17 pack rebuilt; 17 (codwaw-gripfit): CGRP weapon grip frames (tools/waw_grip.py) in every weapon / loadout / zombie weapons pack, every cached 16 pack rebuilt; 16 (codwaw-u13): codwaw-walls3 (map pack VERSION 12: external material stubs drawn, undrawable models / shadow cards out of the collision) + codwaw-zwd (zombie weapons pack zmw_<map>), every cached 15 pack rebuilt; 15 (codwaw-u12): codwaw-loadroom (CLRM load room props) + codwaw-watch (NATION_PROPS binoculars id 60, CMPH binocular_overlay) + codwaw-mpdogs (CZAN attack dogs + dog SAL1/CAUD) in the nation pack, every cached 14 pack rebuilt; 14 (codwaw-u11): codwaw-zmaps merged into u10 (Shi No Numa zm_sumpf zombie pack: hellhounds, CAUD dog sounds, donated aliases), every cached 13 pack rebuilt; 13: merge of the two 12s (codwaw-u10): zombie pack weapons + CMPH, every cached 12 pack rebuilt; 12 (codwaw-zweap): zombie pack weapons (codwaw-zweap, docs/zombie_pack.md "Weapons"): the zombie-only box / wall weapons (ray_gun, m2_flamethrower_zombie, panzerschrek_zombie) as full records with view rigs, a box model per box weapon, the teddy bear, WDF1 of the zombie weapons, the zone's weapon effects in CFX1; 12 (codwaw-mphud): CMPH MP HUD pieces in the nation pack (docs/codwaw_mphud.md: kill icons, hardpoint images, rank names, popup texts, challenge tables); 11: the NATION pack (codwaw-u7, docs/nation_pack.md): CXAN body anims + CFX1 effects moved out of the weapon / loadout packs into the per-nation audio pack (CAUD + SAL1 + CXAN + CFX1), weapon packs back under the cap; 10: CXAN MP soldier body animations (codwaw-xanim) / audio pack --audio <nation> + back referenced loaded sounds (codwaw-sound) / CFX1 the game's own effects (codwaw-fx), each lane on its own; 9: CUIM team status + class menus (rank / weapon / perk icons, flags, lobby + team menu texts); 8: CVEH MP tanks (vehicle lane, codwaw-lanec); 7: killstreak sounds + compass icons (streaks lane); 6: CNS1 normal / specular detail atlas (WaW look); 5: CUIM host panel images + texts; 2: CDUM target dummies (kind 9 meshes + hit boxes); 3: loadout packs, scope overlay image, overlay enum columns (weapons lane) / + marines + japanese soldiers (maps lane); 4: both
 MAGIC = b"GSM1"
 HEADER = 80
 GSM_VERSION = 2
@@ -372,7 +378,7 @@ UI_MAPS = ("mp_dome", "mp_makin", "mp_courtyard", "mp_asylum", "mp_castle", "mp_
            "mp_airfield", "mp_hangar", "mp_suburban", "mp_subway", "mp_outskirts", "mp_kneedeep", "mp_nachtfeuer", "mp_kwai",
            "mp_stalingrad", "mp_docks", "mp_drum", "mp_bgate", "mp_vodka", "mp_shrine", "mp_makin_day")
 UI_PREVIEW_PX = 256
-UI_IMAGES = (("menu_background_mp_tank_blurred", 256), ("menu_button_backing_highlight", 256), ("ui_host", 32),
+UI_IMAGES = (("menu_background_mp_tank_blurred", 256), ("menu_button_backing_highlight", 256), ("menu_button_backing", 256), ("ui_host", 32),
              ("loadscreen_zombie1", 256))
 # Nazi Zombies (docs/zombie_pack.md): the zombie maps' own loadscreen_zombie_<map> images live inline in <map>_load.ff (no iwd copy);
 # the SP zombie loading image of the iwds (loadscreen_zombie1) stands in for both on the world's loading screen
@@ -1443,7 +1449,8 @@ CHUNKS = {"CFX1": (enc_cfx1, dec_cfx1), "CVEH": (enc_cveh, dec_cveh), "CAUD": (e
           "SAL1": (enc_sal1, dec_sal1), "CHUD": (enc_chud, dec_chud), "CDUM": (enc_cdum, dec_cdum),
           "CUIM": (enc_cuim, dec_cuim), "CMPH": (enc_cuim, dec_cuim),
           "CNS1": (enc_cns1, dec_cns1), "CXAN": (waw_body.enc_cxan, waw_body.dec_cxan),
-          "CZAN": (waw_body.enc_cxan, waw_body.dec_cxan), "CLRM": (waw_room.enc_clrm, waw_room.dec_clrm)}
+          "CZAN": (waw_body.enc_cxan, waw_body.dec_cxan), "CLRM": (waw_room.enc_clrm, waw_room.dec_clrm),
+          "CGRP": (lambda o, name: waw_grip.enc_cgrp(o["rows"]), lambda p, s: {"rows": waw_grip.dec_cgrp(p)})}
 
 
 def encode(pk):
@@ -1864,6 +1871,7 @@ class Builder:
         self.view_poses = 4           # V mesh poses (zombie weapons pack ZMW_VIEW_POSES: the world never draws poses 1-3)
         self.streaks_on = True        # weapon pack: the killstreak / dog sounds + leader dialog (zombie weapons pack: off)
         self.meshes = []            # pending: {kind, wid, texkeys, st, poses [(P, N)], tris}
+        self.grips = []             # codwaw-gripfit: grip frames of the held (P) meshes, rows of the CGRP chunk (tools/waw_grip.py)
         self.textures = {}          # key -> (w, h, rgba)
         self.detail_src = {}        # colour key -> (normal map, specular map) of the first surface using it (CNS1)
         self.tex_missing = set()
@@ -2221,7 +2229,8 @@ class Builder:
               "chunks": [("CSK1", csk), ("WDF1", wdf), ("WDJ1", wdj),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CHUD", hud)]
               + ([("CDUM", cdum)] if cdum["dummies"] else []) + ([("CUIM", ui)] if ui["images"] or ui["strings"] else [])
-              + ([("CNS1", cns)] if cns["normals"] else []) + ([("CVEH", cveh)] if cveh["vehicles"] else [])}
+              + ([("CNS1", cns)] if cns["normals"] else []) + ([("CVEH", cveh)] if cveh["vehicles"] else [])
+              + ([("CGRP", {"rows": self.grips})] if self.grips else [])}
         # PACK_REV 11: CXAN (body anims) + CFX1 (effects) are NOT in a weapon / loadout pack any more, they travel in the nation pack
         # (run_audio, docs/nation_pack.md): together with them the weapon pack was over MAX_PACK
         progress("write", 0, 1)
@@ -2974,7 +2983,8 @@ class Builder:
               "sounds": self.sounds, "events": events,
               "chunks": [("CSK1", csk), ("WDF1", zwdf),
                          ("SAL1", {"aliases": self.aliases, "variants": self.variants}), ("CAUD", caud)]
-              + ([("CZAN", czan)] if czan else []) + ([("CFX1", cfx)] if cfx else [])}
+              + ([("CZAN", czan)] if czan else []) + ([("CFX1", cfx)] if cfx else [])
+              + ([("CGRP", {"rows": self.grips})] if self.grips else [])}
         progress("write", 0, 1)
         data = encode(pk)
         for fh_ in (512, 256):
@@ -3071,12 +3081,13 @@ class Builder:
         for wn in full if arms else []:
             if nid > MAX_WEAPONS:
                 break
-            n_ev, n_rig = len(events), len(csk["rigs"])
+            n_ev, n_rig, n_grip = len(events), len(csk["rigs"]), len(self.grips)
             try:
                 rec = self.weapon(wn, nid - 1, wdf, arms, arms_mesh, events, csk)
             except Exception as ex:      # noqa: BLE001 - one broken weapon only costs its record (the box leaves it out)
                 log(f"zombie weapon {wn}: {type(ex).__name__}: {ex}")
                 del events[n_ev:]
+                del self.grips[n_grip:]
                 if len(csk["rigs"]) > n_rig:
                     raise                # a half-written rig would break CSK1: the caller leaves every zombie weapon out
                 continue
@@ -3396,7 +3407,9 @@ class Builder:
             csk["rigs"].append(r)
             if ai == 0:
                 meshV, muzzleV, idle = self.view_mesh(rig, am, gun, gsurfs, wid, anims, slot_anim, clip_notes)
-                meshP, muzzleP = self.held_mesh(rig, na, gun, gsurfs, wid, idle, wn)
+                alt = [(k, end_pose(rig, anims[slot_anim[SLOT_OF[k]]])) for k in GRIP_ALT_SLOTS
+                       if SLOT_OF.get(k) in slot_anim and slot_anim[SLOT_OF[k]] in anims]
+                meshP, muzzleP = self.held_mesh(rig, na, gun, gsurfs, wid, idle, wn, alt_poses=alt)
         # weapon record
         reload_an, raise_an, fire_an = (slot_anim.get(SLOT_OF[k]) for k in ("reload", "raise", "fire"))
         reload_sounds = [self.first_sound(r) for _n, _s, r in clip_notes.get(reload_an, []) if r >= 0]
@@ -3450,33 +3463,109 @@ class Builder:
         muzzle = u_pos(poses[0][fl][1]) if fl is not None else (0.0, 0.0, 0.0)
         return mi, muzzle, poses[0]
 
-    def held_mesh(self, rig, na, gun, gsurfs, wid, idle, wn, park=8.0):
+    def held_mesh(self, rig, na, gun, gsurfs, wid, idle, wn, park=8.0, alt_poses=None):
         """GSM1 kind-0 P mesh (VR held gun): gun only, posed like the idle frame, in the j_gun frame (origin j_gun, barrel
         +Z). Parts the idle pose parks away from the gun (the Kar98k stripper clip waits 37 in to the left, outside the view)
-        are left out: a surface whose centre is more than `park` inches outside the box of the j_gun-only surfaces."""
-        bind = waw_pose.bind_world(rig)
-        jg = rig["byname"]["j_gun"] if "j_gun" in rig["byname"] else na
-        iq = X.qconj(X.qnorm(idle[jg][0]))
-        it = idle[jg][1]
-        rel = []
-        for q, t in idle:
-            d = (t[0] - it[0], t[1] - it[1], t[2] - it[2])
-            rel.append((X.qnorm(X.qmul(iq, q)), X.qrot(iq, d)))
-        mats = skin_mats(rel, bind)
-        posed = [(s,) + skin_surface(s, mats, na) for s in gsurfs]
-        core = [p for s, P, _N in posed if {b for wl in s["weights"] for b, _ in wl} <= {0} for p in P]
-        lo = [min(p[k] for p in core) for k in range(3)] if core else None
-        hi = [max(p[k] for p in core) for k in range(3)] if core else None
-        keep, dropped = [], []
-        for s, P, N in posed:
-            c = [sum(p[k] for p in P) / len(P) for k in range(3)]
-            out = max(max(lo[k] - c[k], c[k] - hi[k], 0.0) for k in range(3)) if core else 0.0
-            (dropped if out > park else keep).append((s, P, N) if out <= park else s["images"].get("TS_COLOR_MAP"))
+        are left out: a surface whose centre is more than `park` inches outside the box of the j_gun-only surfaces.
+        codwaw-gripfit: also the GRIP FRAME of the gun (tools/waw_grip.py, CGRP chunk) from the idle pose's hands -> self.grips."""
+        rel, keep, dropped = held_pose(rig, na, gsurfs, idle, park)
         if dropped:
             log(f"{wn}: P mesh leaves out {len(dropped)} parked surface(s) ({', '.join(sorted(set(map(str, dropped))))})")
         fl = rig["byname"].get("tag_flash")
         muzzle = u_pos(rel[fl][1]) if fl is not None else (0.0, 0.0, 0.0)
+        tris = grip_tris(keep)
+        sets = [("idle", grip_bones(rig, rel))] + [(lb, grip_bones(rig, pose_rel(rig, na, p))) for lb, p in (alt_poses or [])]
+        g = waw_grip.derive(sets, tris, (getattr(self, "files", None) or {}).get(wn))
+        if g is not None:
+            self.grips.append(dict(g, wid=wid))
+            bad = waw_grip.sanity(g, tris)
+            log(f"{wn}: grip {waw_grip.fmt(g['grip'])} cm [{g['pose']}], fwd ({g['fwd'][0]:+.3f}, {g['fwd'][1]:+.3f}, {g['fwd'][2]:+.3f}), "
+                f"fore {waw_grip.fmt(g['fore']) if g['fore'] is not None else '-'}, old hold off by {waw_grip.legacy_error(g) * 100:.1f} cm"
+                + ("" if not bad else ", NOT SANE: " + "; ".join(bad)))
+        else:
+            log(f"{wn}: no grip frame (no pose holds the gun, the class template misses it) - the world keeps its default hold")
         return self.add_mesh(K_P, wid, keep), muzzle
+
+
+def pose_rel(rig, na, pose):
+    """A rig pose relative to j_gun: per rig bone (q, t), WaW axes, inches (the P mesh frame before the Unity axis swap)."""
+    jg = rig["byname"]["j_gun"] if "j_gun" in rig["byname"] else na
+    iq = X.qconj(X.qnorm(pose[jg][0]))
+    it = pose[jg][1]
+    rel = []
+    for q, t in pose:
+        d = (t[0] - it[0], t[1] - it[1], t[2] - it[2])
+        rel.append((X.qnorm(X.qmul(iq, q)), X.qrot(iq, d)))
+    return rel
+
+
+def grip_bones(rig, rel):
+    """name -> (pos, xdir, zdir) in the P frame (Unity axes, m) for tools/waw_grip.py."""
+    return waw_grip.bones_from_rel(rig, rel, u_pos, u_dir, X.qrot)
+
+
+def grip_tris(keep):
+    """The kept held-mesh surfaces as Unity-axes triangles [(a, b, c)] (P frame, m)."""
+    out = []
+    for s, P, _N in keep:
+        pu = [u_pos(p) for p in P]
+        out.extend((pu[a], pu[b], pu[c]) for a, b, c in s["tris"])
+    return out
+
+
+def end_pose(rig, a):
+    """The last frame of a decoded xanim (the pullout's end = the gun raised in the hands)."""
+    return waw_pose.pose(rig, waw_xanim.sample(a, a["numframes"]) if a["framerate"] else waw_xanim.sample(a, 0))
+
+
+def grip_of_view(zw, am, gun, gsurfs, anim_names, wfile=None):
+    """Offline (tools/waw_grip.py table, tests): the grip frame of one view model with arms model am -> (grip dict or None, kept
+    surfaces, P-frame triangles). Same candidate poses as Builder.weapon: idle frame 0, then the raise / first raise end frames."""
+    rig = waw_pose.build_rig([(am, None), (gun, "tag_weapon")])
+    na = len(am["bones"])
+    dec = {}
+
+    def anim(key):
+        an = anim_names.get(key)
+        if not an or ("XAnimParts", an) not in zw.by_name:
+            return None
+        if an not in dec:
+            dec[an] = waw_xanim.decode(zw, an)
+        return dec[an]
+    ai = anim("idle")
+    idle = waw_pose.pose(rig, waw_xanim.sample(ai, 0)) if ai else waw_pose.pose(rig, None)
+    rel, keep, _dropped = held_pose(rig, na, gsurfs, idle)
+    tris = grip_tris(keep)
+    sets = [("idle", grip_bones(rig, rel))]
+    for key in GRIP_ALT_SLOTS:
+        a = anim(key)
+        if a:
+            sets.append((key, grip_bones(rig, pose_rel(rig, na, end_pose(rig, a)))))
+    return waw_grip.derive(sets, tris, wfile), keep, tris
+
+
+GRIP_ALT_SLOTS = ("raise", "first_raise")     # codwaw-gripfit: poses tried after idle when the idle hand is off the gun
+
+
+def held_pose(rig, na, gsurfs, idle, park=8.0):
+    """The idle pose relative to j_gun (rel: per rig bone (q, t), WaW axes, inches) + the gun surfaces posed in that frame, split into
+    kept [(s, P, N)] and dropped (texture names of parked parts, see Builder.held_mesh)."""
+    bind = waw_pose.bind_world(rig)
+    rel = pose_rel(rig, na, idle)
+    mats = skin_mats(rel, bind)
+    posed = [(s,) + skin_surface(s, mats, na) for s in gsurfs]
+    core = [p for s, P, _N in posed if {b for wl in s["weights"] for b, _ in wl} <= {0} for p in P]
+    lo = [min(p[k] for p in core) for k in range(3)] if core else None
+    hi = [max(p[k] for p in core) for k in range(3)] if core else None
+    keep, dropped = [], []
+    for s, P, N in posed:
+        c = [sum(p[k] for p in P) / len(P) for k in range(3)]
+        out = max(max(lo[k] - c[k], c[k] - hi[k], 0.0) for k in range(3)) if core else 0.0
+        if out > park:
+            dropped.append(s["images"].get("TS_COLOR_MAP"))
+        else:
+            keep.append((s, P, N))
+    return rel, keep, dropped
 
 
 # ───────────────────────────── CLI ─────────────────────────────

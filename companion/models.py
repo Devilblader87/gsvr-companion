@@ -279,9 +279,14 @@ def prewarm(state, mconv, mod, log):
         log(f"models: prewarm {mod} failed: {ex}")
 
 
-def run_job(state, mconv, job, log):
-    """Worker step for one `models=` request (called from State.worker, outside the state lock)."""
+def run_job(state, mconv, job, log, cancel=None):
+    """Worker step for one `models=` request (called from State.worker, outside the state lock).
+    cancel (comp-preempt): a buildprog.CancelToken for a WARM request ([GSVR-REQ] models=<mod> req=<id> warm=1): a live request can abort
+    the build; the slot then belongs to the live request (nothing is written for the aborted one)."""
     mod, req = job
+    if cancel is not None and cancel.is_set():
+        log(f"models: warm {mod} dropped before it started: a live request goes first")
+        return
     with state.lock:
         state.models.update(state="building", mod=mod, req=req, error=None)
         state.seq += 1
@@ -301,13 +306,29 @@ def run_job(state, mconv, job, log):
                 own = state.ownership.get(base)
         if entry is None:
             raise RuntimeError(f"mod '{base}' not allowed ({own['reason'] if own else 'unknown mod'})")
-        r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
+        if cancel is None:
+            r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
+        else:
+            with buildprog.cancel_scope(cancel):
+                r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
         with state.lock:
+            if cancel is not None and state.models.get("req") != req:      # a live request owns the slot now (same pack, or it overtook): its own job answers it
+                log(f"models: warm {mod} cached ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s), the slot belongs to a live request")
+                return
             state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"])
             state.seq += 1
         log(f"models: ready {mod} {r['size']} bytes ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s)")
+    except buildprog.Cancelled:
+        with state.lock:
+            if state.models.get("req") == req and state.models.get("state") == "building":
+                state.models.update(state="idle", error=None)      # nobody got this warm pack; a live request owns the slot next
+                state.seq += 1
+        log(f"models: warm {mod} aborted: a live request goes first")
     except Exception as ex:                     # noqa: BLE001 — surface any failure in status
         with state.lock:
+            if cancel is not None and state.models.get("req") != req:
+                log(f"models: warm {mod} failed ({ex}), the slot belongs to a live request")
+                return
             state.models.update(state="error", error=str(ex)[:300], size=0, key=None, path=None)
             state.seq += 1
         log(f"models: ERROR {mod}: {ex}")

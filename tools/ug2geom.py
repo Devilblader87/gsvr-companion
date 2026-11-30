@@ -43,7 +43,7 @@ def parse(buf):
         elif cid == 0x134B01:
             cur['vb'] = strip11(buf[body:body + size])
         elif cid == 0x134B02:
-            sb = strip11(buf[body:body + size])
+            sb = buf[body:body + size]; sb = sb[len(sb) - len(sb) // 60 * 60:]      # filler = size % 60 (a record may itself start with 0x11: FOCUS body)
             for r in range(len(sb) // 60):
                 f = struct.unpack_from('<15I', sb, r * 60)
                 cur['subs'].append((f[3], f[7], f[8], f[13]))

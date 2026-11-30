@@ -56,8 +56,20 @@ import rose_skillvis                     # noqa: E402
 rose_skillvis.install()                  # ROSE w25 SKILL VISUALS: the skills' own motions (SKMO + CANM clips, every avatar pack) + the ammo projectiles in EFCT (avatar pack), companion-owned
 import rose_zonerow                      # noqa: E402
 rose_zonerow.install()                   # ROSE w25 DROPS: the ZONE row of ITEM_DROP in DROP + the zone join / kill / dead triggers of LIST_ZONE in QUST (companion-owned, the vendored rose_gameplay.py / rose_quest.py stay as they are)
+import rose_look                         # noqa: E402
+rose_look.install()                      # ROSE w38 LOOK: effect blend "screen" (destination InvSrcColor) as its own mode 15 + x instead of additive (companion-owned; avatar pack rev 6)
 import rose_cartvis                      # noqa: E402
 rose_cartvis.install()                   # ROSE w27 CART ANIMATION: driver + vehicle clips on extended skeletons (SKMO rows, every zone + the login pack), skinned cart parts as ACRS (avatar pack), companion-owned; after rose_skillvis
+import rose_aidrop                       # noqa: E402
+rose_aidrop.install()                    # ROSE w46 CONTENT: the item list of the monsters' AI action "drop random item" (AIP action 18) in AIPS (companion-owned, the vendored rose_aips.py stays as it is)
+import rose_clanmat                      # noqa: E402
+rose_clanmat.install()                   # ROSE w47: the clan quest materials as drop rows on the clan field monsters (owner decision 2026-11-26; after rose_zonerow, companion-owned)
+import rose_aispeech                     # noqa: E402
+rose_aispeech.install()                  # ROSE w47: the AI speech texts (AI_S.STB) as a trailer of AIPS + the transform target actors; LAST wrapper of rose_aips.build_section (the trailer stays the last bytes)
+import rose_projectiles                   # noqa: E402
+rose_projectiles.install()               # ROSE w51 PROJECTILES: bullet move types (parabola arrows) in the EFCT file records, the vehicle arms table, ranged weapons' bullet hits (avatar pack rev 7); after rose_skillvis
+import rose_skillsnd                     # noqa: E402
+rose_skillsnd.install()                  # ROSE w52 SKILL SOUNDS: the fire / hit sound of every player skill in SNDS (companion-owned); after rose_music (wraps its build_clips)
 
 WRAPPER_REV = 9                          # 9 = ROSE w27 CART ANIMATION: cart / castle gear motions (driver re-parented to the seat dummy) as SKMO clips on extended skeletons in every zone + the login pack, skinned part meshes in ACRS (rose_cartvis.py; all packs rebuild); 8 = ROSE w25 SKILL VISUALS: every player skill's casting / repeat / action motion as avatar clips + SKMO (rose_skillvis.py) in every zone + the login pack (all packs rebuild); 7 = ROSE w20: monster skill table in AIPS for EVERY zone (owner 2026-11-18: all zones at once); bump when this file or lobby_default.json changes what EVERY pack contains (all packs rebuild); 6 = ROSE w15 skill tooltips (SKDB description table + TXJA skill descriptions, rose_skilltips.py); 5 = ROSE w13 weapon-class motions in the AVAT clip map (every zone pack); 4 = ROSE w12 summons (SKDB item skills + summon actors)
 # per-pack revision: bump ONE entry when only that pack changes, so only it rebuilds (pack_version). birthisland 1: the whole zone (ROSE w8 mob streaming);
@@ -175,6 +187,11 @@ for _n, _s in PACKS.items():
     if _s["kind"] != "avatar":
         PACK_REV[_n] = PACK_REV.get(_n, 0) + rose_music.MUSIC_REV
 del _n, _s
+# ROSE w52 SKILL SOUNDS: every pack with SNDS (all zones + the login pack) gains the fire / hit sounds of all player skills (rose_skillsnd.py, +1.7 MB) and rebuilds once
+for _n, _s in PACKS.items():
+    if _s["kind"] != "avatar":
+        PACK_REV[_n] = PACK_REV.get(_n, 0) + rose_skillsnd.SKILL_REV
+del _n, _s
 NO_NIGHT_MUSIC_ZONES = frozenset((56,))      # dungeon / underground zones: day track only (owner 2026-11-21)
 # ROSE w24 NIGHT MUSIC: the zones whose LIST_ZONE night track (cell 6) differs from the day track (Luna, Mana Snowfields, Arumic Valley, Crystal Snowfields, Freezing Plateau,
 # Forgotten Temple) carry a second whole track bgm/night (+8.4 .. 9.1 MB each) and rebuild once; every other pack is byte-identical and keeps its version.
@@ -198,12 +215,36 @@ SKELCAP_REV = 1
 for _n in ("zant", "eldeon"):
     PACK_REV[_n] = PACK_REV.get(_n, 0) + SKELCAP_REV
 del _n
-PACK_REV["avatar"] = 5          # ROSE w14: the avatar pack carries QGLB (global quest texts, rose_qglob.py) + EFCT (skill / npc / weapon effects, rose_effects.py); only it rebuilds.
+# ROSE w46 CONTENT (docs/design/rose_w46_content.md): the AIPS records of AI action 18 "drop random item" carry their five item numbers (rose_aidrop.py). Only the zones whose
+# monster programs use that action with an item change (retail survey: Adventurer's Plain, Zant, El Verloon, Anima Lake, Forest of Wisdom, Kenji Beach, Gorge of Silence, Junon
+# Polis, Luna, Eldeon, Arumic Valley, Crystal Snowfields, Freezing Plateau, Junon + Luna Clan Field); every other pack is byte-identical and keeps its version.
+AIDROP_REV = 1
+AIDROP_PACKS = ("adventurersplain", "zant", "elverloondesert", "animalake", "forestofwisdom", "kenjibeach", "gorgeofsilence", "junonpolis", "luna", "eldeon", "arumicvalley",
+                "crystalsnowfields", "freezingplateau", "junonclanfield", "lunaclanfield")
+for _n in AIDROP_PACKS:
+    PACK_REV[_n] = PACK_REV.get(_n, 0) + AIDROP_REV
+del _n
+# ROSE w47 SPEECH (docs/design/rose_w47_speech.md): the packs of the zones whose monster programs say lines (audit: zones 1, 20, 22, 28, 62: Zant, Birth Island, Adventurer's Plain,
+# Gorge of Silence, Shady Jungle) or transform (zones 22, 51, 52, 53: Adventurer's Plain, Luna, Mana Snowfields, Arumic Valley: the target npc becomes an actor) rebuild once;
+# the clan fields (11, 15, 59) carry the clan quest material drop rows (rose_clanmat.py). Every other pack is byte-identical and keeps its version.
+AISPEECH_REV = 1
+AISPEECH_PACKS = ("birthisland", "adventurersplain", "zant", "gorgeofsilence", "luna", "manasnowfields", "arumicvalley", "shadyjungle")
+CLANMAT_REV = 1
+CLANMAT_PACKS = ("clanfield", "junonclanfield", "lunaclanfield")
+for _n in AISPEECH_PACKS:
+    PACK_REV[_n] = PACK_REV.get(_n, 0) + AISPEECH_REV
+for _n in CLANMAT_PACKS:
+    PACK_REV[_n] = PACK_REV.get(_n, 0) + CLANMAT_REV
+del _n
+PACK_REV["avatar"] = 7          # ROSE w14: the avatar pack carries QGLB (global quest texts, rose_qglob.py) + EFCT (skill / npc / weapon effects, rose_effects.py); only it rebuilds.
 #                                 3 = fx11: EFCT version 2 (real effect meshes + ZMO vertex animation, dummy bones, status / item / level-up effects, 64 emitters per effect)
 #                                 4 = w17-fx: EFCT version 3 (textures at full resolution in variable-size cells, per-part blend / z / cull / lighting flags, part transform
 #                                     animations, cast effects on the motion frame events, the party level-up effect)
 #                                 5 = w20 OPTICS: + the zone ambient effects (morph object waves, effect object files; file ids 40000+, rose_ambient.py)
+#                                 6 = w38 look: effect blend mode 15 + x = "screen" (destination InvSrcColor, 12 retail parts), decoded by the GsvrRoseFx shaders
 #                                 (w25 SKILL VISUALS: the EFCT ammo projectile table, rose_skillvis.py, rides on WRAPPER_REV 8 - VERSION changes for every pack, the avatar pack rebuilds too)
+#                                 7 = w51 PROJECTILES (rose_projectiles.py): bullet move type in the EFCT file records (arrows fly a parabola), the vehicle arms table
+#                                     (header words 45 / 46), ranged weapons' records carry their bullet's hit effect
 
 
 # ------------------------------------------------------------------ install check
