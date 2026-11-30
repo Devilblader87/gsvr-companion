@@ -26,23 +26,28 @@ def path_segments_buf(b):
     return []
 
 
-def path_order(segs, join=3.0):
-    """Chain the segments into one lap: start with the first, then always the unused segment whose first node is nearest to the current end
-    (end-to-start joins are < 1 m on 4301). Duplicate join points (< 1 m) are dropped. -> ordered [(x, y)]; leftovers that do not join within `join`
-    metres are alternative routes and are left out."""
+def path_order(segs, join=6.0):
+    """Chain the segments into one lap. Start with the first segment, then repeatedly take the unused segment with an END POINT nearest to the current
+    end (either its first node, or its last node -> the segment is walked reversed; L4RA city events store segments in random order and some
+    reversed, 4014 verified 2026-11-30). Joins farther than `join` metres stop the chain (alternative routes are left out). The lap direction is
+    the one in which most nodes are walked in their stored order. Duplicate join points (< 1 m) are dropped. -> ordered [(x, y)]."""
     if not segs: return []
-    out = list(segs[0]); used = {0}
+    out = list(segs[0]); used = {0}; fwd = len(segs[0]); rev = 0
     while True:
         ex, ey = out[-1]; best = None
         for i, s in enumerate(segs):
             if i in used or not s: continue
-            d = (s[0][0] - ex) ** 2 + (s[0][1] - ey) ** 2
-            if best is None or d < best[0]: best = (d, i)
+            for flip, p in ((False, s[0]), (True, s[-1])):
+                d = (p[0] - ex) ** 2 + (p[1] - ey) ** 2
+                if best is None or d < best[0]: best = (d, i, flip)
         if best is None or best[0] > join * join: break
-        used.add(best[1])
-        for p in segs[best[1]]:
+        used.add(best[1]); seg = segs[best[1]][::-1] if best[2] else segs[best[1]]
+        if best[2]: rev += len(seg)
+        else: fwd += len(seg)
+        for p in seg:
             if (p[0] - out[-1][0]) ** 2 + (p[1] - out[-1][1]) ** 2 > 1.0: out.append(p)
     if len(out) > 2 and (out[-1][0] - out[0][0]) ** 2 + (out[-1][1] - out[0][1]) ** 2 < 1.0: out.pop()
+    if rev > fwd: out.reverse()
     return out
 
 
@@ -78,7 +83,8 @@ def collision_quads(buf):
         r = buf[o + 8:o + 8 + s]
         for i in range(s // 32):
             f = struct.unpack_from('<I2H4H4H4h', r, i * 32)
-            out.append((f[0], [(f[3 + j] / 8, (f[7 + j] - 65536 if f[7 + j] > 32767 else f[7 + j]) / 8, f[1] + f[11 + j] / 256) for j in range(4)]))
+            # x and y are both SIGNED /8 (L4RA city x < 0 verified 2026-11-30; L4RC only had x > 0)
+            out.append((f[0], [((f[3 + j] - 65536 if f[3 + j] > 32767 else f[3 + j]) / 8, (f[7 + j] - 65536 if f[7 + j] > 32767 else f[7 + j]) / 8, f[1] + f[11 + j] / 256) for j in range(4)]))
     return out
 
 def surface_z(quads, x, y, ref):

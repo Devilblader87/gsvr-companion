@@ -27,7 +27,7 @@ CONVERTER = "nfsu2_pack.py"
 SOURCE_FILE = "nfsu2_SOURCE.txt"
 MAX_PACK = 100 * 1024 * 1024
 ROOMS = ("crib01", "carlot01", "showroom", "paintshop01", "partsshop01", "perfshop01", "audioshop01", "megaloshop01")
-TRACKS = ("c4301",)                        # events the world knows (prototype: the L4RC drift-arena circuit); others build too if the files exist
+TRACKS = ("c4301", "a4011")               # events the world knows (L4RC drift-arena circuit, L4RA Bayview downtown circuit); others build too if the files exist
 REG = (("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\EA GAMES\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\WOW6432Node\Electronic Arts\Need for Speed Underground 2", "Install Dir"),
@@ -177,11 +177,13 @@ def input_files(root, kind, ident):
     want = [("GLOBAL", "GLOBALB.BUN")]
     if kind == "car":
         main = ("CARS", ident, "GEOMETRY.BIN")
+        want += [("GLOBAL", "InGameRace.bun"), ("GLOBAL", "InGameCommon.bun"), ("GLOBAL", "HUD_CustomTextures_00.bin")]   # HUD atlas (optional)
     elif kind == "room":
         main = ("FRONTEND", "PLATFORMS", ident + ".bin")
     else:
         main = ("TRACKS", "STREAML4R%s.BUN" % ident[0])
-        want += [("TRACKS", "ROUTESL4R%s" % ident[0], "Paths%s.bin" % ident[1:]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun")]
+        want += [("TRACKS", "ROUTESL4R%s" % ident[0], "Paths%s.bin" % ident[1:]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun"),
+                 ("TRACKS", "TRACKMAP%s.BIN" % ident[1:])]                                                                   # minimap (optional)
     if not ci_path(root, *main):
         raise RuntimeError(f"{'/'.join(main)} not in this install")
     out = []

@@ -22,6 +22,16 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
  VUV0  V x f32 2 (texture tiles; the shader takes frac())      VREC V x f32 4 atlas rect (x, y, w, h) of the vertex's texture, 0 = untextured, x = -1 = car paint
  VCOL  V x u8 4 RGBA (prelight / material colour; car glass alpha)   VNRM V x f32 3 (car only)     IDX  I x i32
  ATLS  i32 w, h, mips, then RGBA32 mip levels (row 0 = v 0 = the first image row; NFS uv are D3D style so no flip)   count = mips
+ VFLG  V x u8 4 (optional, nfsu2pack-2): [0] class. World: 0 opaque, 1 cut-out, 2 alpha = reflection mask (worldreflect.efx: rgb = 2 tex vcol + reflection x tex.a x vcol.a),
+       3 additive (TextureInfo AlphaBlendType 2: neon, flares, lit windows), 4 alpha blend (AlphaBlendType 1), 5 sky. Car: 0 solid, 1 paint, 2 headlight, 3 brake light,
+       4 chrome / metal, 5 glass, 6 tyre. [1] reserved, [2] reserved, [3] reserved. World atlas alpha: class 1 = 0 / 255, class 2 = 128 + mask / 2 (an old loader's cut-off
+       at 0.5 keeps it), classes 3 / 4 = raw alpha, else 255.
+ XMSH  extra MESH records (same 12-field layout, same vertex / index arrays; old loaders skip the tag): roles 6 world additive, 7 world alpha blend, 8 sky
+       (vertices relative to the dome centre = record origin, NFS SKYDOME with the night textures SKY_NIGHT_A / _CAP; the world draws it camera-centred)
+ HUDA  car only (optional): HUD atlas from GLOBAL InGameRace / InGameCommon / HUD_CustomTextures_00: i32 w, h, then RGBA32 (1 mip)
+ HUDR  car only: HUD rects, n x {char[24] name, f32 x, y, w, h (normalised, row 0 = v 0)}      count = n
+ MAPT  track only (optional): minimap TRACKMAP<event>.BIN: i32 w, h, then RGBA32 (1 mip, opaque), then f32 8: u = m0 x + m1 z + m2, v = m3 x + m4 z + m5 (Unity
+       track-local x / z -> normalised map uv, v 0 = image row 0; fitted: the lap path onto the map's bright route pixels), m6 = fit score (0..1), m7 = 0
  PHYS  car only, f32 x PHYS_COUNT (indices P_* below; values from GLOBALB.BUN chunk 0x34600, docs/formats.md)
  PATH  track only, nodes x f32 4: x, y, z (Unity, recentred), cumulative distance (m)       count = nodes
  TRAK  track only, f32 16: [0..2] start xyz [3] start yaw (rad, Unity: 0 = +z, + = right) [4] lap length [5] start line distance along PATH
@@ -31,11 +41,23 @@ import array, json, math, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata          # noqa: E402
 
-VERSION = "nfsu2pack-1"
+VERSION = "nfsu2pack-2"
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK = 1, 2, 3
 ROLE_BODY, ROLE_GLASS, ROLE_WHEEL, ROLE_WORLD, ROLE_TURNTABLE, ROLE_COLLIDE = 0, 1, 2, 3, 4, 5
+ROLE_ADD, ROLE_BLEND, ROLE_SKY = 6, 7, 8          # XMSH only (an old loader rejects roles > 5 in MESH)
+CL_OPAQUE, CL_CUTOUT, CL_MASK, CL_ADD, CL_BLEND, CL_SKY = 0, 1, 2, 3, 4, 5
+CAR_SOLID, CAR_PAINT, CAR_HEAD, CAR_BRAKE, CAR_METAL, CAR_GLASS, CAR_TYRE = 0, 1, 2, 3, 4, 5, 6
+CAR_CLASS = {'HEADLIGHT': CAR_HEAD, 'HEADLIGHTGLASS': CAR_HEAD, 'HEADLIGHTREFLECTOR': CAR_HEAD, 'BRAKELIGHT': CAR_BRAKE, 'BRAKELIGHTGLASS': CAR_BRAKE,
+             'CHROME': CAR_METAL, 'MAGCHROME': CAR_METAL, 'ALUMINUM': CAR_METAL, 'MAGSILVER': CAR_METAL, 'EXHAUST_TIP': CAR_METAL, 'MIRROR': CAR_METAL,
+             'USER_RIMS': CAR_METAL, 'MAGGUNMETAL': CAR_METAL, 'RUBBER': CAR_TYRE}
+SKY_NIGHT = {'SKY_SUNRISE_A': 'SKY_NIGHT_A', 'SKY_SUNRISE_A_CAP': 'SKY_NIGHT_A_CAP', 'SKY_SUNSET_A': 'SKY_NIGHT_A', 'SKY_SUNSET_A_CAP': 'SKY_NIGHT_A_CAP'}
+# HUD pieces (GLOBAL InGameRace.bun / InGameCommon.bun / HUD_CustomTextures_00.bin): tach dial art, needles, N2O arc, boost gauge, minimap frame
+HUD_TEX = ('TACH_NOS', 'TACH_NOS_ALPHA', 'TACH_NOS_BACKING', '3RDPERSON_RPMDIAL_CUSTO', '3RDPERSON_TURBODIAL_CUS', '3RDPERSON_TURBOLINES_CU',
+           '3RDPERSON_TURBOFILL_CUS', '3RDPERSON_7500LINES_CUS', '3RDPERSON_8500LINES_CUS', '3RDPERSON_9500LINES_CUS', '3RDPERSON_10500LINES_CU',
+           '3RDPERSON_REDLINE_7000', '3RDPERSON_REDLINE_7500', '3RDPERSON_REDLINE_8000', 'NOS_MASK', 'MINIMAP_BORDER', 'MINIMAP_MASK',
+           'MINIMAP_ICON_CAR', 'MINIMAP_NORTH_INDICATOR', '3RDPERSON_BOXLAPS', '3RDPERSON_BOXTIME', 'SS_NOS_GLOW')
 ROOMS = ("crib01", "carlot01", "showroom", "paintshop01", "partsshop01", "perfshop01", "audioshop01", "megaloshop01")
 # PHYS indices (GsvrNfsWorld / GsvrNfsPack read them by these numbers)
 P_VER, P_MASS, P_LEN, P_WID, P_HGT, P_IXX, P_IYY, P_IZZ, P_IDLE, P_RED, P_LIM = range(11)
@@ -47,7 +69,7 @@ P_WWIDTH = 54        # 4 tyre widths
 P_EBRAKE = 58        # 9 engine-braking torque points (Nm)
 P_AERO, P_FREQF, P_FREQR, P_DRIVE, P_CGH = 67, 68, 69, 70, 71
 PHYS_COUNT = 72
-SKIP_TEX = ("GLOW", "FLARE")         # additive light sprites: drawn opaque they are squares -> left out (prototype)
+SKIP_TEX = ()                         # nfsu2pack-2: GLOW / FLARE sprites go to the additive mesh (TextureInfo AlphaBlendType 2) instead of being dropped
 
 
 def progress(stage, done, total):
@@ -63,14 +85,14 @@ def conv(x, y, z):
 class Geo:
     def __init__(self):
         self.pos = array.array('f'); self.uv = array.array('f'); self.rect = array.array('f'); self.col = bytearray(); self.nrm = array.array('f')
-        self.idx = array.array('i'); self.meshes = []; self.has_nrm = False
+        self.idx = array.array('i'); self.meshes = []; self.has_nrm = False; self.flg = bytearray()
         self._open = None
 
     def begin(self, role, origin=(0.0, 0.0, 0.0), tag=0, flags=0):
         self._open = [len(self.pos) // 3, 0, len(self.idx), 0, role, flags, origin, tag]
 
-    def vert(self, p, uv=(0.0, 0.0), rect=(0.0, 0.0, 0.0, 0.0), rgba=(255, 255, 255, 255), n=(0.0, 1.0, 0.0)):
-        self.pos.extend(p); self.uv.extend(uv); self.rect.extend(rect); self.col.extend(bytes(rgba)); self.nrm.extend(n)
+    def vert(self, p, uv=(0.0, 0.0), rect=(0.0, 0.0, 0.0, 0.0), rgba=(255, 255, 255, 255), n=(0.0, 1.0, 0.0), flg=0):
+        self.pos.extend(p); self.uv.extend(uv); self.rect.extend(rect); self.col.extend(bytes(rgba)); self.nrm.extend(n); self.flg.extend((flg, 0, 0, 0))
         return len(self.pos) // 3 - 1 - self._open[0]
 
     def tri(self, a, b, c):
@@ -82,7 +104,7 @@ class Geo:
         if m[3] > 0:
             self.meshes.append(m)
         else:          # drop the empty mesh's vertices
-            del self.pos[m[0] * 3:]; del self.uv[m[0] * 2:]; del self.rect[m[0] * 4:]; del self.col[m[0] * 4:]; del self.nrm[m[0] * 3:]
+            del self.pos[m[0] * 3:]; del self.uv[m[0] * 2:]; del self.rect[m[0] * 4:]; del self.col[m[0] * 4:]; del self.nrm[m[0] * 3:]; del self.flg[m[0] * 4:]
 
     def nverts(self):
         return len(self.pos) // 3
@@ -104,11 +126,13 @@ def downscale(rgba, w, h):
     return out, nw, nh
 
 
-def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256):
-    """texs: {key: (w, h, rgba)} -> (W, H, mip bytes list, {key: (x, y, w, h) normalised}). Shelf packing, wrapped gutter (tiling textures)."""
+def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256, big=None):
+    """texs: {key: (w, h, rgba)} -> (W, H, mip bytes list, {key: (x, y, w, h) normalised}). Shelf packing, wrapped gutter (tiling textures).
+    big: {key: max px} overrides max_px (sky textures keep 512)."""
     items = []
     for k, (w, h, rgba) in texs.items():
-        while w > max_px or h > max_px:
+        lim = (big or {}).get(k, max_px)
+        while w > lim or h > lim:
             rgba, w, h = downscale(rgba, w, h)
         items.append((k, w, h, rgba))
     items.sort(key=lambda t: (-t[2], -t[1], str(t[0])))
@@ -145,10 +169,33 @@ def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256):
     return W, H, levels, rects
 
 
-def tex_rgba(t, force_opaque):
-    """tpk texture -> RGBA (DXT1 keeps its 1-bit alpha = cut-out; DXT3/5 alpha is a gloss mask in NFSU2 rooms/tracks -> opaque)."""
+def tex_class(t):
+    """world material class of a texture from its TextureInfo flags (docs/formats.md): AlphaBlendType 2 additive, 1 blend; AlphaUsageType 1 (or DXT1
+    1-bit alpha) cut-out, 2 = alpha is the reflection / gloss mask (worldreflect.efx); else opaque. Packs read before the flags existed: old rule."""
+    nm = t.get('name', '').upper()
+    if nm.startswith('SKY_'): return CL_SKY
+    ab, au = t.get('alpha_blend'), t.get('alpha_usage')
+    if ab is None: return CL_CUTOUT if t['fmt'] == 0x22 else CL_OPAQUE
+    if ab == 2: return CL_ADD
+    if ab == 1: return CL_BLEND
+    if au == 1 or (t['fmt'] == 0x22 and au != 2): return CL_CUTOUT
+    if au == 2: return CL_MASK
+    return CL_OPAQUE
+
+
+def tex_rgba(t, force_opaque, cls=None):
+    """tpk texture -> RGBA with the atlas alpha convention of its class (header: VFLG). force_opaque / cls None = the old rule (DXT1 keeps its
+    1-bit alpha, everything else opaque)."""
     rgba = bytearray(tpk.to_rgba(t))
-    if force_opaque or t['fmt'] != 0x22:
+    if cls is None:
+        if force_opaque or t['fmt'] != 0x22:
+            rgba[3::4] = b'\xff' * (len(rgba) // 4)
+        return rgba
+    if cls == CL_CUTOUT:
+        rgba[3::4] = bytes(255 if a >= 128 else 0 for a in rgba[3::4])
+    elif cls == CL_MASK:
+        rgba[3::4] = bytes(128 + (a >> 1) for a in rgba[3::4])
+    elif cls in (CL_OPAQUE, CL_SKY) and not (cls == CL_SKY and t['fmt'] != 0x22):
         rgba[3::4] = b'\xff' * (len(rgba) // 4)
     return rgba
 
@@ -228,7 +275,9 @@ def build_car(root, cid, paint=(200, 20, 30)):
         emit_car_part(g, q, 'wheel', paint, False, (0.0, 0.0, 0.0))
         g.end()
     name = "%s %s" % (globalb_dump.parse(rec)['make'].title(), car)
-    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'stats': {'tris': len(g.idx) // 3, 'wheels': len(order)}}
+    hud = hud_atlas(root)
+    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'hud': hud,
+            'stats': {'tris': len(g.idx) // 3, 'wheels': len(order), 'hud': len(hud[3]) if hud else 0}}
 
 
 def emit_car_part(g, p, role, paint, want_glass, off):
@@ -249,22 +298,32 @@ def emit_car_part(g, p, role, paint, want_glass, off):
                     v = V[k]
                     rect = (-1.0, 0.0, 0.0, 0.0) if kind == 'paint' else (0.0, 0.0, 0.0, 0.0)
                     col = (255, 255, 255, 255) if kind == 'paint' else (rgb[0], rgb[1], rgb[2], int(alpha * 255))
-                    remap[k] = g.vert(conv(v[0] + off[0], v[1] + off[1], v[2] + off[2]), (v[7], v[8]), rect, col, conv(v[3], v[4], v[5]))
+                    fl = CAR_PAINT if kind == 'paint' else CAR_CLASS.get(name, CAR_GLASS if kind == 'glass' else CAR_SOLID)
+                    remap[k] = g.vert(conv(v[0] + off[0], v[1] + off[1], v[2] + off[2]), (v[7], v[8]), rect, col, conv(v[3], v[4], v[5]), fl)
                 out.append(remap[k])
             g.tri(out[0], out[2], out[1])           # reflection -> reverse winding
 
 
 # ───────────────────────── textured world geometry (rooms, tracks) ─────────────────────────
-def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0)):
-    """parts in NFS world space; texrect {key: rect}; one mesh for all parts (role)."""
+ROLE_OF_CLASS = {CL_ADD: ROLE_ADD, CL_BLEND: ROLE_BLEND, CL_SKY: ROLE_SKY}
+
+
+def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0), classes=None, keymap=None):
+    """parts in NFS world space; texrect {key: rect}; one mesh for all parts (role). classes {key: CL_*} (nfsu2pack-2): only the submeshes whose
+    class maps to `role` (ROLE_OF_CLASS, others = the opaque role) are emitted, with the class in VFLG. keymap {key: key} swaps textures (sky)."""
     g.begin(role, origin)
     for p in parts:
         V = p['verts']; remap = {}
         for cnt, texi, _mati, start in p['subs']:            # submesh +0x1C texture-slot index, +0x20 material index (docs/formats.md)
             key = p['slots'][texi] if texi < len(p['slots']) else None
+            if keymap: key = keymap.get(key, key)
             if key in skip_keys: continue
+            cls = classes.get(key, CL_OPAQUE) if classes is not None else 0
+            if classes is not None and ROLE_OF_CLASS.get(cls, role if role in (ROLE_WORLD, ROLE_TURNTABLE) else -1) != role: continue
             rect = texrect.get(key, (0.0, 0.0, 0.0, 0.0))
             ix = p['idx']; remap.clear()
+            if start >= len(ix): continue
+            cnt = min(cnt, len(ix) - start)                  # a few L4RA submeshes run past their index buffer
             for t in range(start, start + cnt - 2, 3):
                 a, b, c = ix[t], ix[t + 1], ix[t + 2]
                 if a == b or b == c or a == c: continue
@@ -272,15 +331,16 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
                 for k in (a, b, c):
                     if k not in remap:
                         v = V[k]; col = v[6]
-                        rgba = ((col >> 16) & 255, (col >> 8) & 255, col & 255, 255)
-                        remap[k] = g.vert(conv(v[0] - recentre[0], v[1] - recentre[1], v[2] - recentre[2]), (v[7], v[8]), rect, rgba)
+                        rgba = ((col >> 16) & 255, (col >> 8) & 255, col & 255, (col >> 24) & 255 if classes is not None else 255)
+                        remap[k] = g.vert(conv(v[0] - recentre[0], v[1] - recentre[1], v[2] - recentre[2]), (v[7], v[8]), rect, rgba, flg=cls)
                     out.append(remap[k])
                 g.tri(out[0], out[2], out[1])
     g.end()
 
 
-def texture_set(packs, keys, max_px, stage):
-    """-> ({key: (w, h, rgba)}, skip_keys) for the slot keys used; GLOW / FLARE / SHD_ textures are skipped (additive sprites / shadow blobs)."""
+def texture_set(packs, keys, max_px, stage, classes=None):
+    """-> ({key: (w, h, rgba)}, skip_keys) for the slot keys used; SHD_ shadow blobs are skipped. classes: dict filled with {key: CL_*}
+    (atlas alpha by class, header VFLG); None = the old opaque / DXT1 rule."""
     by = {}
     for t in packs:
         if 'pix' in t and t['key'] in keys and t['key'] not in by: by[t['key']] = t
@@ -288,8 +348,10 @@ def texture_set(packs, keys, max_px, stage):
     for n, (k, t) in enumerate(sorted(by.items())):
         nm = t['name'].upper()
         if nm.startswith('SHD_') or any(w in nm for w in SKIP_TEX): skip.add(k); continue
+        cls = tex_class(t) if classes is not None else None
         try:
-            out[k] = (t['w'], t['h'], tex_rgba(t, False))
+            out[k] = (t['w'], t['h'], tex_rgba(t, False, cls))
+            if classes is not None: classes[k] = cls
         except Exception:          # noqa: BLE001 - one undecodable texture must not stop the pack (drawn untextured)
             pass
         progress(stage, n + 1, len(by))
@@ -303,13 +365,16 @@ def build_room(root, rid, max_px=256):
     parts = [trackdata.world_part(p) for p in ug2geom.parse(b) if p['verts'] and p['idx']]
     packs = [t for t in tpk.read_raw_packs(b) if t['name'] not in ('XPOS', 'XNEG', 'YPOS', 'YNEG', 'ZPOS', 'ZNEG')]
     keys = set(s for p in parts for s in p['slots'])
-    texs, skip = texture_set(packs, keys, max_px, 'textures')
+    cls = {}
+    texs, skip = texture_set(packs, keys, max_px, 'textures', cls)
     W, H, levels, rects = pack_atlas(texs, max_px)
     g = Geo()
     disc = [p for p in parts if p['name'] == 'DISC01']
     rest = [p for p in parts if not p['name'].startswith('DISC')]
-    emit_world_parts(g, rest, rects, skip, ROLE_WORLD)
-    emit_world_parts(g, disc, rects, skip, ROLE_TURNTABLE)
+    emit_world_parts(g, rest, rects, skip, ROLE_WORLD, classes=cls)
+    emit_world_parts(g, disc, rects, skip, ROLE_TURNTABLE, classes=cls)
+    emit_world_parts(g, rest + disc, rects, skip, ROLE_ADD, classes=cls)
+    emit_world_parts(g, rest + disc, rects, skip, ROLE_BLEND, classes=cls)
     return {'kind': KIND_ROOM, 'geo': g, 'atlas': (W, H, levels), 'name': os.path.splitext(fn)[0],
             'stats': {'tris': len(g.idx) // 3, 'textures': len(texs), 'atlas': '%dx%d' % (W, H)}}
 
@@ -421,7 +486,8 @@ def build_track(root, spec, max_px=256, margin=80.0):
         if max(px) - min(px) > 3000 or max(py) - min(py) > 3000: continue
         if max(px) < X0 or min(px) > X1 or max(py) < Y0 or min(py) > Y1: continue
         w['zr'] = (min(pz), max(pz)); w['xy'] = (min(px), max(px), min(py), max(py)); sel.append(w)
-    sf = next((w for w in sel if w['name'].upper() == ev + '_STARTFINGRAPHIC'), None)
+    sfn = (ev + '_STARTFINGRAPHIC', 'ZPM_' + ev + '_FW_STARTFINGRAPHIC')       # L4RC '4301_...', city events 'ZPM_<ev>_FW_...' (forward)
+    sf = next((w for w in sel if w['name'].upper() in sfn), None)
     prev = sf['zr'][0] if sf else None
     pts3 = []
     for x, y in nodes:
@@ -437,7 +503,7 @@ def build_track(root, spec, max_px=256, margin=80.0):
         x0, x1, y0, y1 = w['xy']; z0, z1 = w['zr']
         if z1 - z0 < 3.0:
             under = [gz for gx, gy, gz in gpts if x0 <= gx <= x1 and y0 <= gy <= y1]
-            if under and z0 > max(under) + 3.0 and any(x0 <= x <= x1 and y0 <= y <= y1 for x, y in nodes):
+            if under and z0 > max(under) + 3.0 and any(x0 <= x <= x1 and y0 <= y <= y1 for x, y in nodes) and 'POWERLINE' not in w['name'].upper():
                 dropped.append(w['name']); continue
         keep.append(w)
     # recentre on the start line
@@ -451,12 +517,31 @@ def build_track(root, spec, max_px=256, margin=80.0):
     for f in (('GLOBAL', 'InGameCommon.bun'), ('GLOBAL', 'GLOBALB.BUN')):
         try: packs += tpk.read_raw_packs(open(find_dir(root, *f), 'rb').read())
         except (OSError, FileNotFoundError): pass
-    texs, skip = texture_set(packs, keys, max_px, 'textures')
+    # sky: the stream's SKYDOME with the night textures (UG2 races at night; the exe names SKY_NIGHT_A / _CAP next to sunrise / sunset)
+    sky = next((trackdata.world_part(p) for p in parts if p.get('name') == 'SKYDOME' and p['verts'] and p['idx']), None)
+    keymap = {}
+    if sky is not None:
+        byname = {}
+        for t in packs:
+            if 'pix' in t: byname.setdefault(t['name'].upper(), t['key'])
+        names = {t['key']: t['name'].upper() for t in packs if 'pix' in t}
+        for k in sky['slots']:
+            n = SKY_NIGHT.get(names.get(k, ''), None)
+            if n and n in byname: keymap[k] = byname[n]
+        keys |= set(keymap.get(k, k) for k in sky['slots'])
+    cls = {}
+    texs, skip = texture_set(packs, keys, max_px, 'textures', cls)
     progress('atlas', 0, 1)
-    W, H, levels, rects = pack_atlas(texs, max_px)
+    big = {k: 512 for k, c in cls.items() if c == CL_SKY}
+    W, H, levels, rects = pack_atlas(texs, max_px, big=big)
     progress('atlas', 1, 1)
     g = Geo()
-    emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O)
+    emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
+    emit_world_parts(g, keep, rects, skip, ROLE_ADD, recentre=O, classes=cls)
+    emit_world_parts(g, keep, rects, skip, ROLE_BLEND, recentre=O, classes=cls)
+    if sky is not None:
+        m = sky['matrix']; sc = (m[12], m[13], m[14])
+        emit_world_parts(g, [sky], rects, skip, ROLE_SKY, recentre=sc, classes={k: CL_SKY for k in cls}, keymap=keymap)
     gt, wt = collision_tris(quads, gpts)
     g.begin(ROLE_COLLIDE)
     for tri_ in gt + wt:
@@ -477,11 +562,104 @@ def build_track(root, spec, max_px=256, margin=80.0):
     (p1, _), (p2, _) = point_at(pts3, cum, total, s_line - 9.0), point_at(pts3, cum, total, s_line - 7.0)
     du = conv(p2[0] - p1[0], p2[1] - p1[1], 0.0); yaw = math.atan2(du[0], du[2])
     trak = [st[0], st[1], st[2], yaw, total, s_line, O[0], O[1], O[2], float(len(pts3)), float(len(quads)), float(len(keep)), 0, 0, 0, 0]
-    return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'path': path, 'trak': trak, 'name': 'L4R%s event %s' % (reg, ev),
+    mapt = None
+    try:
+        mapt = track_map(open(find_dir(root, 'TRACKS', 'TRACKMAP%s.BIN' % ev), 'rb').read(), pts3, O)
+    except (OSError, FileNotFoundError, ValueError, IndexError):
+        pass
+    return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'path': path, 'trak': trak, 'name': 'L4R%s event %s' % (reg, ev), 'mapt': mapt,
             'stats': {'tris': len(g.idx) // 3, 'render_tris': g.meshes[0][3] // 3 if g.meshes else 0, 'collide_tris': len(gt) + len(wt),
                       'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': len(texs), 'atlas': '%dx%d' % (W, H), 'objects': len(keep),
                       'dropped_roof': dropped, 'nodes': len(pts3), 'lap_m': round(total, 1), 'start_line_m': round(s_line, 1),
-                      'start_found': sf is not None}}
+                      'start_found': sf is not None, 'sky': sky is not None, 'add_tris': sum(m[3] for m in g.meshes if m[4] == ROLE_ADD) // 3,
+                      'blend_tris': sum(m[3] for m in g.meshes if m[4] == ROLE_BLEND) // 3, 'map_fit': round(mapt[3][6], 3) if mapt else None}}
+
+
+def track_map(b, pts3, O, size=256):
+    """TRACKMAP<ev>.BIN (one raw TPK texture, alpha unused) -> (w, h, rgba, [m0..m7]) with the affine Unity track-local (x, z) -> map uv. The map
+    placement is not in the file: fit = 8 axis orientations x bright-pixel thresholds, bbox of the bright pixels onto the bbox of the lap path,
+    then a local search on scale / offset maximising the share of path samples that land on bright pixels (route highlight)."""
+    t = next(x for x in tpk.read_raw_packs(b) if 'pix' in x)
+    rgba = bytearray(tpk.to_rgba(t)); W, H = t['w'], t['h']
+    rgba[3::4] = b'\xff' * (W * H)
+    lum = [(rgba[i] * 3 + rgba[i + 1] * 6 + rgba[i + 2]) // 10 for i in range(0, len(rgba), 4)]
+    # path samples every ~4 m in Unity track-local x / z
+    P = []
+    n = len(pts3)
+    for i in range(n):
+        a = pts3[i]; c = pts3[(i + 1) % n]; L = math.hypot(c[0] - a[0], c[1] - a[1]); k = max(1, int(L / 4))
+        for j in range(k):
+            x = a[0] + (c[0] - a[0]) * j / k; y = a[1] + (c[1] - a[1]) * j / k
+            P.append((-(y - O[1]), x - O[0]))
+    xs = [p[0] for p in P]; zs = [p[1] for p in P]
+    best = None
+    for thr in (200, 150, 100, 70):
+        mask = bytearray(1 if v >= thr else 0 for v in lum)
+        cnt = sum(mask)
+        if cnt < 30 or cnt > W * H // 4: continue
+        # dilate by 2 px for scoring
+        dil = bytearray(mask)
+        for _ in range(2):
+            nd = bytearray(dil)
+            for yy in range(1, H - 1):
+                r = yy * W
+                for xx in range(1, W - 1):
+                    if not dil[r + xx] and (dil[r + xx - 1] or dil[r + xx + 1] or dil[r - W + xx] or dil[r + W + xx]): nd[r + xx] = 1
+            dil = nd
+        pix = [(i % W, i // W) for i in range(W * H) if mask[i]]
+        px0, px1 = min(p[0] for p in pix), max(p[0] for p in pix); py0, py1 = min(p[1] for p in pix), max(p[1] for p in pix)
+
+        def score(m):
+            hit = 0
+            for x, z in P:
+                u = m[0] * x + m[1] * z + m[2]; v = m[3] * x + m[4] * z + m[5]
+                if 0 <= u < W and 0 <= v < H and dil[int(v) * W + int(u)]: hit += 1
+            return hit / len(P)
+        for swap in (False, True):
+            for sx in (1, -1):
+                for sz in (1, -1):
+                    A = zs if swap else xs; B = xs if swap else zs        # A -> pixel u, B -> pixel v
+                    ra = (max(A) - min(A)) or 1.0; rb = (max(B) - min(B)) or 1.0
+                    s = ((px1 - px0) / ra + (py1 - py0) / rb) / 2
+                    ca, cb = (max(A) + min(A)) / 2, (max(B) + min(B)) / 2
+                    cu, cv = (px0 + px1) / 2, (py0 + py1) / 2
+                    def mk(s, du, dv):
+                        a = s * sx; c = s * sz
+                        if swap: return [0.0, a, cu + du - a * ca, c, 0.0, cv + dv - c * cb]
+                        return [a, 0.0, cu + du - a * ca, 0.0, c, cv + dv - c * cb]
+                    cur = (score(mk(s, 0, 0)), s, 0.0, 0.0)
+                    for step in (8.0, 4.0, 2.0, 1.0, 0.5):
+                        improved = True
+                        while improved:
+                            improved = False
+                            for ds, du, dv in ((1.03, 0, 0), (1 / 1.03, 0, 0), (1, step, 0), (1, -step, 0), (1, 0, step), (1, 0, -step)):
+                                c2 = (score(mk(cur[1] * ds, cur[2] + du, cur[3] + dv)), cur[1] * ds, cur[2] + du, cur[3] + dv)
+                                if c2[0] > cur[0] + 1e-9: cur = c2; improved = True
+                    if best is None or cur[0] > best[0]: best = (cur[0], mk(cur[1], cur[2], cur[3]))
+    if best is None: raise ValueError("no map fit")
+    m = best[1]
+    # downscale to `size` and normalise the mapping
+    img, w, h = bytes(rgba), W, H
+    while w > size: img, w, h = downscale(img, w, h)
+    mm = [m[0] / W, m[1] / W, m[2] / W, m[3] / H, m[4] / H, m[5] / H, best[0], 0.0]
+    return (w, h, bytes(img), mm)
+
+
+def hud_atlas(root):
+    """HUD textures (HUD_TEX) from GLOBAL InGameRace / InGameCommon (raw TPKs) and HUD_CustomTextures_00 (compressed) -> (W, H, rgba, {name: rect}) or None."""
+    found = {}
+    for f, comp in (('InGameRace.bun', False), ('InGameCommon.bun', False), ('HUD_CustomTextures_00.bin', True)):
+        try: b = open(find_dir(root, 'GLOBAL', f), 'rb').read()
+        except (OSError, FileNotFoundError): continue
+        try: L = tpk.read_pack(b) if comp else tpk.read_raw_packs(b)
+        except Exception: continue      # noqa: BLE001
+        for t in L:
+            if 'pix' in t and t['name'] in HUD_TEX and t['name'] not in found:
+                try: found[t['name']] = (t['w'], t['h'], bytes(tpk.to_rgba(t)))
+                except Exception: pass   # noqa: BLE001
+    if not found: return None
+    W, H, levels, rects = pack_atlas(found, 256, gutter=2, mips=1, min_w=256)
+    return W, H, levels[0], rects
 
 
 # ───────────────────────── GSN1 writer / reader ─────────────────────────
@@ -490,13 +668,17 @@ def encode(pk, spec):
     sec = []
     name = (spec + "\n" + pk.get('name', '')).encode('utf-8')
     sec.append((b'NAME', name, len(name)))
-    mb = bytearray()
+    mb = bytearray(); xb = bytearray(); nx = 0
     for fv, vc, fi, ic, role, flags, org, tag in g.meshes:
-        mb += struct.pack('<6i3fi2i', fv, vc, fi, ic, role, flags, org[0], org[1], org[2], tag, 0, 0)
-    sec.append((b'MESH', bytes(mb), len(g.meshes)))
+        rec = struct.pack('<6i3fi2i', fv, vc, fi, ic, role, flags, org[0], org[1], org[2], tag, 0, 0)
+        if role <= ROLE_COLLIDE: mb += rec
+        else: xb += rec; nx += 1
+    sec.append((b'MESH', bytes(mb), len(mb) // 48))
+    if nx: sec.append((b'XMSH', bytes(xb), nx))
     V = g.nverts()
     sec.append((b'VPOS', g.pos.tobytes(), V)); sec.append((b'VUV0', g.uv.tobytes(), V)); sec.append((b'VREC', g.rect.tobytes(), V))
     sec.append((b'VCOL', bytes(g.col), V))
+    sec.append((b'VFLG', bytes(g.flg), V))
     if pk['kind'] == KIND_CAR: sec.append((b'VNRM', g.nrm.tobytes(), V))
     sec.append((b'IDX ', g.idx.tobytes(), len(g.idx)))
     if 'atlas' in pk:
@@ -505,6 +687,13 @@ def encode(pk, spec):
     if 'phys' in pk: sec.append((b'PHYS', array.array('f', pk['phys']).tobytes(), len(pk['phys'])))
     if 'path' in pk: sec.append((b'PATH', pk['path'].tobytes(), len(pk['path']) // 4))
     if 'trak' in pk: sec.append((b'TRAK', array.array('f', pk['trak']).tobytes(), 16))
+    if pk.get('mapt'):
+        w, h, img, mm = pk['mapt']
+        sec.append((b'MAPT', struct.pack('<2i', w, h) + img + array.array('f', mm).tobytes(), 1))
+    if pk.get('hud'):
+        W, H, img, rects = pk['hud']
+        rb = b''.join(struct.pack('<24s4f', n.encode('latin1')[:23], *r) for n, r in sorted(rects.items()))
+        sec.append((b'HUDA', struct.pack('<2i', W, H) + img, 1)); sec.append((b'HUDR', rb, len(rects)))
     n = len(sec); off = 32 + 16 * n
     out = bytearray(struct.pack('<4s7i', b'GSN1', PACK_REV, pk['kind'], n, 32, 0, 0, 0))
     body = bytearray(); dirb = bytearray()
@@ -528,20 +717,28 @@ def decode(b):
         secs[tag.decode('latin1')] = (o, s, c)
     for t in ('NAME', 'MESH', 'VPOS', 'VUV0', 'VREC', 'VCOL', 'IDX '):
         if t not in secs: raise ValueError("section %s missing" % t)
-    V = secs['VPOS'][2]; I = secs['IDX '][2]; M = secs['MESH'][2]
+    V = secs['VPOS'][2]; I = secs['IDX '][2]; M = secs['MESH'][2]; X = secs.get('XMSH', (0, 0, 0))[2]
     exp = {'VPOS': V * 12, 'VUV0': V * 8, 'VREC': V * 16, 'VCOL': V * 4, 'IDX ': I * 4, 'MESH': M * 48}
     if 'VNRM' in secs: exp['VNRM'] = V * 12
+    if 'VFLG' in secs: exp['VFLG'] = V * 4
+    if 'XMSH' in secs: exp['XMSH'] = X * 48
     for t, sz in exp.items():
-        if secs[t][1] != sz or (t != 'IDX ' and t != 'MESH' and secs[t][2] != V): raise ValueError("section %s size" % t)
-    for i in range(M):
-        fv, vc, fi, ic, role = struct.unpack_from('<5i', b, secs['MESH'][0] + 48 * i)
-        if fv < 0 or vc < 0 or fv + vc > V or fi < 0 or ic < 0 or fi + ic > I or ic % 3 or role not in range(6): raise ValueError("mesh %d out of range" % i)
+        if secs[t][1] != sz or (t not in ('IDX ', 'MESH', 'XMSH') and secs[t][2] != V): raise ValueError("section %s size" % t)
+    recs = [(secs['MESH'][0] + 48 * i, range(6)) for i in range(M)] + [(secs['XMSH'][0] + 48 * i, range(6, 9)) for i in range(X)]
+    for i, (ro, roles) in enumerate(recs):
+        fv, vc, fi, ic, role = struct.unpack_from('<5i', b, ro)
+        if fv < 0 or vc < 0 or fv + vc > V or fi < 0 or ic < 0 or fi + ic > I or ic % 3 or role not in roles: raise ValueError("mesh %d out of range" % i)
         idx = struct.unpack_from('<%di' % ic, b, secs['IDX '][0] + 4 * fi)
         if idx and (min(idx) < 0 or max(idx) >= vc): raise ValueError("mesh %d index out of range" % i)
     if 'ATLS' in secs:
         o, s, c = secs['ATLS']; W, H, mips = struct.unpack_from('<3i', b, o)
         if not (8 <= W <= 4096 and 8 <= H <= 4096 and 1 <= mips <= 8) or 12 + sum((W >> l) * (H >> l) * 4 for l in range(mips)) != s: raise ValueError("atlas size")
     if kind == KIND_CAR and secs.get('PHYS', (0, 0, 0))[2] != PHYS_COUNT: raise ValueError("car without PHYS")
+    for t, extra in (('MAPT', 32), ('HUDA', 0)):
+        if t in secs:
+            o, sz, _c = secs[t]; w, h = struct.unpack_from('<2i', b, o)
+            if not (8 <= w <= 2048 and 8 <= h <= 2048) or sz != 8 + w * h * 4 + extra: raise ValueError("%s size" % t)
+    if 'HUDR' in secs and secs['HUDR'][1] != secs['HUDR'][2] * 40: raise ValueError("HUDR size")
     if kind == KIND_TRACK:
         if 'PATH' not in secs or 'TRAK' not in secs or secs['PATH'][2] < 4 or secs['PATH'][1] != secs['PATH'][2] * 16: raise ValueError("track without PATH/TRAK")
     return {'kind': kind, 'sections': secs, 'vertices': V, 'indices': I, 'meshes': M, 'size': len(b)}
@@ -551,6 +748,7 @@ def summary(b):
     d = decode(b); s = d['sections']; out = dict(d); out['sections'] = {k: v[1] for k, v in s.items()}
     o, sz, _ = s['NAME']; out['name'] = b[o:o + sz].decode('utf-8')
     out['mesh_roles'] = [struct.unpack_from('<5i', b, s['MESH'][0] + 48 * i)[4] for i in range(d['meshes'])]
+    if 'XMSH' in s: out['extra_roles'] = [struct.unpack_from('<5i', b, s['XMSH'][0] + 48 * i)[4] for i in range(s['XMSH'][2])]
     if 'PHYS' in s: out['phys'] = list(struct.unpack_from('<%df' % PHYS_COUNT, b, s['PHYS'][0]))
     if 'TRAK' in s: out['trak'] = list(struct.unpack_from('<16f', b, s['TRAK'][0]))
     return out

@@ -7,6 +7,9 @@ Decoded blob = [pixel data (mip chain)] [name pad] [120 B header at len-120]: he
 import struct, sys
 from bchunk import walk
 import jdlz, huff
+# TextureInfo (124 B; compressed blobs carry it as the 120-B tail starting at the key): key+0x0C image placement, +0x10 palette placement,
+# +0x14 image size, +0x18 palette size, +0x1C base size, +0x20/+0x22 w/h, +0x26 compression, +0x2B TilableUV, +0x31 AlphaUsageType (0 none, 1 punch-through,
+# 2 modulated), +0x32 AlphaBlendType (0 copy, 1 blend, 2 additive). Verified 2026-11-30 on L4RC (neon/flare/lit-window textures = additive).
 FMT = {0x08: 'P8', 0x20: 'BGRA', 0x22: 'DXT1', 0x24: 'DXT3', 0x26: 'DXT5'}   # 0x08 = 8-bit palettised (track road-paint RDP_*/ARC_SIDEWALK; palette NOT located -> grey ramp)
 
 def blob_decode(b):
@@ -33,15 +36,22 @@ def read_pack(buf):
         if P < 0: continue
         w, hh = struct.unpack_from('<HH', r, P + 0x20); fmt = r[P + 0x26]
         name = r[max(0, P - 40):P].rstrip(b'\0'); name = name[name.rfind(b'\0') + 1:].decode('latin1')
-        bpp = {0x20: 4}.get(fmt)
-        top = w * hh * 4 if fmt == 0x20 else max(1, w // 4) * max(1, hh // 4) * (8 if fmt == 0x22 else 16)
-        out.append({'key': key, 'name': name, 'w': w, 'h': hh, 'fmt': fmt, 'pix': r[:top], 'dec': len(r)})
+        top = w * hh * 4 if fmt == 0x20 else w * hh if fmt == 0x08 else max(1, w // 4) * max(1, hh // 4) * (8 if fmt == 0x22 else 16)
+        ip, pp, _isz, psz = struct.unpack_from('<4I', r, P + 0x0C)
+        pal = r[pp - ip:pp - ip + psz] if fmt == 0x08 and psz and 0 <= pp - ip <= P - psz else None   # P8: palette follows the mip chain in the blob
+        out.append({'key': key, 'name': name, 'w': w, 'h': hh, 'fmt': fmt, 'pix': r[:top], 'dec': len(r), 'pal': pal,
+                    'alpha_usage': r[P + 0x31], 'alpha_blend': r[P + 0x32], 'tile': r[P + 0x2B]})
     return out
 
 def to_rgba(t):
     import dxt
     f = t['fmt']
-    if f == 0x08:       # P8: palette not found in any chunk of the stream (RC) -> grey ramp of the indices (shape/contrast right, colour not)
+    if f == 0x08 and t.get('pal') and len(t['pal']) >= 1024:     # P8 + its 256 x BGRA palette (TextureInfo PalettePlacement / PaletteSize, verified 2026-11-30)
+        pal = t['pal']; o = bytearray(t['w'] * t['h'] * 4)
+        lut = [bytes((pal[i * 4 + 2], pal[i * 4 + 1], pal[i * 4], pal[i * 4 + 3])) for i in range(256)]
+        o[:] = b''.join(lut[v] for v in t['pix'][:t['w'] * t['h']])
+        return o
+    if f == 0x08:       # P8 without a palette (old callers): grey ramp of the indices (shape/contrast right, colour not)
         o = bytearray(t['w'] * t['h'] * 4); px = t['pix'][:t['w'] * t['h']]
         flat = min(t['w'], t['h']) >= 256        # asphalt patches: index order is not brightness order -> flat asphalt grey; narrow strips/markings keep the ramp
         for i, v in enumerate(px): g = 96 if flat else v; o[i * 4:i * 4 + 4] = bytes((g, g, g + 4 if flat else g, 255))
@@ -65,5 +75,8 @@ def read_raw_packs(buf):
             w, h = struct.unpack_from('<HH', raw, k + 0x20); fmt = raw[k + 0x26]
             if fmt not in FMT or not name: continue
             top = w * h * 4 if fmt == 0x20 else w * h if fmt == 0x08 else max(1, w // 4) * max(1, h // 4) * (8 if fmt == 0x22 else 16)
-            res.append({'key': key, 'name': name.decode('latin1'), 'w': w, 'h': h, 'fmt': fmt, 'pix': buf[pb + pos:pb + pos + top], 'dec': off, 'pos': pos})   # k+0x0C = byte offset in the pool (chains are 128-B aligned; NOT simply back to back)
+            ppos, = struct.unpack_from('<I', raw, k + 0x10); psz, = struct.unpack_from('<I', raw, k + 0x18)
+            pal = bytes(buf[pb + ppos:pb + ppos + psz]) if fmt == 0x08 and psz else None     # P8 palettes sit at the start of the pool (TextureInfo +0x34 / +0x3C)
+            res.append({'key': key, 'name': name.decode('latin1'), 'w': w, 'h': h, 'fmt': fmt, 'pix': buf[pb + pos:pb + pos + top], 'dec': off, 'pos': pos, 'pal': pal,
+                        'alpha_usage': raw[k + 0x31], 'alpha_blend': raw[k + 0x32], 'tile': raw[k + 0x2B]})   # k+0x0C = byte offset in the pool (chains are 128-B aligned; NOT simply back to back)
     return res
