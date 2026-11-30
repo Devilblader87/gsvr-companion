@@ -651,6 +651,50 @@ def layout(md, name):
     return L, pieces
 
 
+# ───────────────────────── electric traps (maps/<map>.gsc init_elec_trap_trigs) ─────────────────────────
+# Verrückt: two throw switches (trigger_use targetname gas_access, script_string north / south) with a damage trigger_multiple + fire
+# points on the same target. electric_trap_think: zombie_cost 1000, needs the master switch (is_available), electric_trap_fx lives
+# wait(25) s, then wait(25) before the valves are back. Numbers come from the map script; TRAP_DEFAULTS only fills what a regex misses.
+TRAP_DEFAULTS = {"cost": 1000, "active": 25.0, "cool": 25.0}
+
+
+def trap_rules(raw, name):
+    """Trap rules of the map script, None when the map has no init_elec_trap_trigs call (Shi No Numa uses other, bigger traps)."""
+    src = strip_gsc(raw.get("maps/" + name + ".gsc", ""))
+    if "init_elec_trap_trigs()" not in src or "gas_access" not in src:
+        return None
+    d = dict(TRAP_DEFAULTS)
+    th = _func_body(src, "electric_trap_think")
+    m = re.search(r"self\.zombie_cost\s*=\s*(\d+)\s*;", th)
+    if m:
+        d["cost"] = int(m.group(1))
+    m = re.search(r"elec_done\"\s*\)\s*;(?:(?!wait\().)*?wait\(\s*([\d.]+)\s*\)", th, re.S)
+    if m:
+        d["cool"] = float(m.group(1))
+    fx = _func_body(src, "electric_trap_fx")
+    m = re.search(r"wait\(\s*([\d.]+)\s*\)", fx)
+    if m:
+        d["active"] = float(m.group(1))
+    return d
+
+
+def trap_layout(ents, box_fn):
+    """The traps of a map: [(side, use_lo, use_hi, dmg_lo, dmg_hi)], sorted north first, from the trigger_use entities named gas_access
+    and the trigger_multiple sharing their target. box_fn(entity) = AABB in Unity metres."""
+    out = []
+    for e in ents:
+        if e.get("targetname") != "gas_access" or e.get("classname") != "trigger_use" or not e.get("target"):
+            continue
+        dm = [t for t in ents if t.get("targetname") == e["target"] and t.get("classname") == "trigger_multiple"]
+        if not dm:
+            continue
+        ulo, uhi = box_fn(e)
+        dlo, dhi = box_fn(dm[0])
+        out.append((e.get("script_string", ""), ulo, uhi, dlo, dhi))
+    out.sort(key=lambda t: (t[0] != "north", t[0]))
+    return out
+
+
 # ───────────────────────── hellhounds (maps/_zombiemode_dogs.gsc) ─────────────────────────
 # Shi No Numa (and Der Riese) run dog rounds: _zombiemode.gsc calls maps\_zombiemode_dogs::init(), whose init starts dog_round_tracker
 # (Verrückt ships the script too, but its _zombiemode.gsc does not call it). Every number below is read from the map's own scripts;
@@ -928,6 +972,11 @@ def plan(md, ff, name, log=print):
     perks = perk_costs(raw)
     pups = powerups(raw, name)
     L, pieces = layout(md, name)
+    trules = trap_rules(raw, name)
+    traps = trap_layout(md.ents, lambda e: trigger_box(md, e, pieces)) if trules else []
+    if trules and not traps:
+        log("  electric traps: script found but no gas_access trigger with a damage trigger, left out")
+        trules = None
     dogs = dog_rules(raw)
     if dogs is not None:
         dogs["spawns"] = dog_spawns(md)
@@ -962,7 +1011,7 @@ def plan(md, ff, name, log=print):
         f"{len(L['spawners'])} spawners, {len(pieces.items)} pieces, rig {'yes' if rig else 'no'}"
         + (f", patch {len(patched)} scripts" if patched else "")
         + (f", dog rounds ({len(dogs['spawns'])} dog spawners)" if dogs else ""))
-    zp = {"dogs": dogs, "name": name, "start": start, "vars": zv, "weapons": weapons, "perks": perks, "powerups": pups, "layout": L, "pieces": pieces, "rig": rig,
+    zp = {"traps": traps, "trap_rules": trules, "dogs": dogs, "name": name, "start": start, "vars": zv, "weapons": weapons, "perks": perks, "powerups": pups, "layout": L, "pieces": pieces, "rig": rig,
           "images": images, "patched": patched, "md": md}
     zp["est_bytes"] = estimate(zp)
     return zp
@@ -1190,6 +1239,9 @@ def czom_text(zp):
     if L["power"]:
         lo, hi, sw = L["power"]
         lines.append(f"power\t{f3(lo)}\t{f3(hi)}\t{sw}")
+    tr = zp.get("trap_rules")
+    for i, (side, ulo, uhi, dlo, dhi) in enumerate(zp.get("traps") or []):
+        lines.append(f"trap\t{i}\t{tr['cost']}\t{side}\t{f3(ulo)}\t{f3(uhi)}\t{f3(dlo)}\t{f3(dhi)}\t{tr['active']:g}\t{tr['cool']:g}")
     for nm, lo, hi in L["volumes"]:
         lines.append(f"volume\t{nm}\t{f3(lo)}\t{f3(hi)}")
     dg = zp.get("dogs")

@@ -191,6 +191,14 @@ class Packs(unittest.TestCase):
         self.assertEqual(nfsu2.parse_spec("nfsu2.car.350z"), ("car", "350z"))
         self.assertEqual(nfsu2.parse_spec("NFSU2.Room.Crib01"), ("room", "crib01"))
         self.assertEqual(nfsu2.parse_spec("nfsu2.track.c4301"), ("track", "c4301"))
+        self.assertEqual(nfsu2.parse_spec("nfsu2.tune.350z"), ("tune", "350z"))
+        with self.assertRaises(RuntimeError):
+            nfsu2.parse_spec("nfsu2.tune." + "a" * 17)
+        self.assertEqual(nfsu2.parse_spec("nfsu2.city.a"), ("city", "a"))
+        self.assertEqual(nfsu2.parse_spec("nfsu2.tile.a17"), ("tile", "a17"))
+        for bad in ("nfsu2.city.z", "nfsu2.city.ab", "nfsu2.tile.a", "nfsu2.tile.z1", "nfsu2.tile.a12345", "nfsu2.tile.1a"):
+            with self.assertRaises(RuntimeError, msg=bad):
+                nfsu2.parse_spec(bad)
         for bad in ("nfsu2", "nfsu2.car", "nfsu2.car.../x", "nfsu2.car.a b", "nfsu2.room.evil", "nfsu2.track.z4301", "nfsu2.track.c43011",
                     "nfsu2.boat.x", "codwaw.car.x", "nfsu2.car." + "a" * 17):
             with self.assertRaises(RuntimeError, msg=bad):
@@ -226,6 +234,67 @@ class Packs(unittest.TestCase):
             fh.write(N.encode({"kind": 1, "geo": g, "name": "x"}, "nfsu2.car.x"))
         with self.assertRaises(RuntimeError):
             nfsu2.validate_pack(bad)
+
+    def test_tune_pack_validate_and_inputs(self):
+        """kind 4 (tune pack): validate_pack wants TUNE + TMNT (not PHYS); the cache key covers the car geometry + the spoiler / wheel libraries"""
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+        g = N.Geo()
+        g.begin(N.ROLE_BODY, (0.0, 0.0, 0.0), N.tune_tag(N.TC_SPOILER, 1, 0))
+        g.tri(g.vert((0, 0, 0)), g.vert((1, 0, 0)), g.vert((0, 1, 0)))
+        g.end()
+        rec = struct.pack(N.TUNE_REC, b"X", N.TC_SPOILER, 1, 0, 0, 0, -1, 0, 0, 0, 0, 0.0, 0.0)
+        good = os.path.join(self.d, "tune.gsn")
+        with open(good, "wb") as fh:
+            fh.write(N.encode({"kind": N.KIND_TUNE, "geo": g, "name": "x", "tune": (rec, 1), "tmnt": [0.0] * 8}, "nfsu2.tune.x"))
+        self.assertEqual(nfsu2.validate_pack(good), os.path.getsize(good))
+        bad = os.path.join(self.d, "tune_bad.gsn")
+        with open(bad, "wb") as fh:                      # a tune pack without TUNE / TMNT
+            fh.write(N.encode({"kind": N.KIND_TUNE, "geo": g, "name": "x"}, "nfsu2.tune.x"))
+        with self.assertRaises(RuntimeError):
+            nfsu2.validate_pack(bad)
+        root = synth_install(os.path.join(self.d, "NFSU2t"), car="350Z")
+        os.makedirs(os.path.join(root, "CARS", "SPOILER")); os.makedirs(os.path.join(root, "CARS", "WHEELS"))
+        for rel in (("SPOILER", "GEOMETRY.BIN"), ("WHEELS", "GEOMETRY_BBS.BIN"), ("WHEELS", "GEOMETRY_OZ.BIN"), ("WHEELS", "TEXTURES_BBS.BIN")):
+            with open(os.path.join(root, "CARS", *rel), "wb") as fh:
+                fh.write(b"x")
+        files = [f for f, _s, _m in nfsu2.input_files(root, "tune", "350z")]
+        self.assertEqual(files[0], "CARS/350Z/GEOMETRY.BIN")
+        for want in ("GLOBAL/GLOBALB.BUN", "CARS/SPOILER/GEOMETRY.BIN", "CARS/WHEELS/GEOMETRY_BBS.BIN", "CARS/WHEELS/GEOMETRY_OZ.BIN"):
+            self.assertIn(want, files)
+        self.assertNotIn("CARS/WHEELS/TEXTURES_BBS.BIN", files)
+        with self.assertRaises(RuntimeError):
+            nfsu2.input_files(root, "tune", "nocar")
+
+    def test_validate_city_index(self):
+        """GSC1 (nfsu2_city.encode of a synthetic 3 x 3 street grid) passes validate_pack; truncation / bad counts are rejected; input_files covers every Paths file"""
+        sys.path.insert(0, TOOLS)
+        import nfsu2_city as C
+        g = C.Graph(8.0)
+        for i in range(3):
+            g.add_polyline([(100.0 * j, 100.0 * i) for j in range(3)]); g.add_polyline([(100.0 * i, 100.0 * j) for j in range(3)])
+        tiles = C.plan_tiles(g, 400.0, 20.0)
+        plan = {"region": "A", "graph": g, "tiles": tiles, "routes": [[0, 1, 2, 3]], "origin": (100.0, 100.0, 0.0), "z": {}, "sections": {}, "tile": 400.0, "margin": 20.0}
+        data = C.encode(plan)
+        p = os.path.join(self.d, "city.gsc")
+        with open(p, "wb") as fh:
+            fh.write(data)
+        self.assertEqual(nfsu2.validate_pack(p), len(data))
+        for bad in (data[:-8], data[:40], data[:4] + b"\x07\0\0\0" + data[8:]):
+            with open(p, "wb") as fh:
+                fh.write(bad)
+            with self.assertRaises(RuntimeError):
+                nfsu2.validate_pack(p)
+        root = synth_install(os.path.join(self.d, "NFSU2"))
+        os.makedirs(os.path.join(root, "TRACKS", "ROUTESL4RA"))
+        for n in ("Paths4011.bin", "Paths4012.bin"):
+            open(os.path.join(root, "TRACKS", "ROUTESL4RA", n), "wb").write(b"x")
+        with self.assertRaises(RuntimeError):                       # no STREAML4RA.BUN -> clear error
+            nfsu2.input_files(root, "city", "a")
+        open(os.path.join(root, "TRACKS", "STREAML4RA.BUN"), "wb").write(b"y")
+        rels = [r for r, _s, _m in nfsu2.input_files(root, "tile", "a3")]
+        self.assertIn("TRACKS/ROUTESL4RA/Paths4011.bin", rels)
+        self.assertIn("TRACKS/ROUTESL4RA/Paths4012.bin", rels)
 
     def test_real_converter_synthetic_install(self):
         """the vendored converter itself on generated files: a valid car pack with PHYS from the synthetic record"""

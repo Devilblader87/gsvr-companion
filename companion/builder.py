@@ -135,6 +135,55 @@ def sha1_file(path, bufsize=1 << 20):
     return h.hexdigest()
 
 
+ZFIX_SCRIPT = "zfix_pack.py"
+
+
+def zfix_version(tools):
+    """cache-key part of the z-fighting pass (tools/zfix_pack.py + tools/zfix.py content): a new pass rebuilds every pack once.
+    '' when the pass is missing or switched off (GSVR_NO_ZFIX=1)."""
+    if os.environ.get("GSVR_NO_ZFIX") == "1":
+        return ""
+    h = hashlib.sha1()
+    for fn in (ZFIX_SCRIPT, "zfix.py"):
+        p = os.path.join(tools, fn)
+        if not os.path.isfile(p):
+            return ""
+        with open(p, "rb") as fh:
+            h.update(fn.encode() + b"\0" + fh.read())
+    return "z" + h.hexdigest()[:8]
+
+
+def zfix_postpass(path, tools, python, frozen, log=print, timeout=900):
+    """docs/zfix.md layer 1: resolve coplanar overlapping faces of a finished GSV3 / GSN1 pack in place (tools/zfix_pack.py apply
+    --fast). Never fails the build: on any error the untreated pack stays (it still loads; it only z-fights like before)."""
+    script = os.path.join(tools, ZFIX_SCRIPT)
+    if not zfix_version(tools):
+        return False
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    if head not in (b"GSV3", b"GSN1"):
+        return False
+    try:
+        r = subprocess.run(runtime.script_argv(python, script, "apply", path, "--fast", frozen=frozen), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, **runtime.low_priority_kwargs())
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"  zfix: skipped ({e})")
+        return False
+    tail = (r.stdout + r.stderr).strip().splitlines()[-1:] or [""]
+    log("  zfix: " + tail[0][:300])
+    if r.returncode != 0:
+        return False
+    try:
+        validate_pack(path)
+    except RuntimeError as e:                       # must not happen (tools/test_zfix.py); keep the build alive anyway
+        log(f"  zfix: treated pack rejected ({e})")
+        return False
+    return True
+
+
 class Converter:
     def __init__(self, converter, template=None, python=None, timeout=600, frozen=None):
         self.converter = os.path.abspath(converter)
@@ -157,6 +206,9 @@ class Converter:
                 template += " --mod {mod}"
         self.template = template
         self.version = self._version()
+        self.zfix = zfix_version(os.path.dirname(self.converter))
+        if self.zfix:
+            self.version += "-" + self.zfix
 
     def _version(self):
         """'--version' output if the converter supports it, else sha1 over the converter's *.py files."""
@@ -234,5 +286,8 @@ class Converter:
         except RuntimeError as e:
             os.remove(tmp)
             raise RuntimeError(f"converter output rejected: {e}")
+        if self.zfix:
+            zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout)
+            size = os.path.getsize(tmp)
         os.replace(tmp, final)
         return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))

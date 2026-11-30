@@ -84,7 +84,8 @@ def collision_quads(buf):
         for i in range(s // 32):
             f = struct.unpack_from('<I2H4H4H4h', r, i * 32)
             # x and y are both SIGNED /8 (L4RA city x < 0 verified 2026-11-30; L4RC only had x > 0)
-            out.append((f[0], [((f[3 + j] - 65536 if f[3 + j] > 32767 else f[3 + j]) / 8, (f[7 + j] - 65536 if f[7 + j] > 32767 else f[7 + j]) / 8, f[1] + f[11 + j] / 256) for j in range(4)]))
+            zb = f[1] - 65536 if f[1] > 32767 else f[1]        # z base is SIGNED (L4RA harbour roads below 0; was read unsigned -> z 65531, 2026-11-30)
+            out.append((f[0], [((f[3 + j] - 65536 if f[3 + j] > 32767 else f[3 + j]) / 8, (f[7 + j] - 65536 if f[7 + j] > 32767 else f[7 + j]) / 8, zb + f[11 + j] / 256) for j in range(4)]))
     return out
 
 def surface_z(quads, x, y, ref):

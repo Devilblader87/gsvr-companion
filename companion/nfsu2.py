@@ -5,9 +5,15 @@ verbatim from ~/dev/decomp/nfsu2 = Gitea nfsu2-decomp, same author; tools/nfsu2_
 Route (the existing model-pack route, nothing new for the world protocol):
   [GSVR-REQ] models=nfsu2.car.<id> req=<n>     -> GET /pack/models.bin = GSN1 car pack: body + glass + 4 hub-local wheels + PHYS (GLOBALB handling
                                                   record: mass, dims, inertia, torque curve, gears, wheel mounts), e.g. models=nfsu2.car.350z
+  [GSVR-REQ] models=nfsu2.tune.<id> req=<n>    -> GSN1 kind 4 tune pack (garage options of the car: rims, spoilers, neon; docs/nfsu2_tuning.md), e.g. nfsu2.tune.350z
   [GSVR-REQ] models=nfsu2.room.<room> req=<n>  -> GSN1 room pack (FRONTEND/PLATFORMS/<Room>.BIN: atlas + prelight + turntable), e.g. nfsu2.room.crib01
+  [GSVR-REQ] models=nfsu2.sound.<set> req=<n>   -> GSNS sound pack (tools/nfsu2_sound.py: mono float32 clips decoded from SOUND/**.abk; sets skid, nos, turbo,
+                                                  shift, crash, env, fx, engine<NN>), e.g. models=nfsu2.sound.engine22
   [GSVR-REQ] models=nfsu2.track.<r><ev> req=<n> -> GSN1 track pack (TRACKS/STREAML4R<r>.BUN corridor of event <ev> + collision quads + lap path +
                                                   start line), e.g. nfsu2.track.c4301
+  [GSVR-REQ] models=nfsu2.city.<r> req=<n>      -> GSC1 open-city index of region <r> (road graph of all event routes, streaming tiles with box / size /
+                                                  neighbours, ambient traffic loop routes), e.g. nfsu2.city.a (docs/nfsu2_city.md)
+  [GSVR-REQ] models=nfsu2.tile.<r><n> req=<n>   -> GSN1 track pack of streaming tile <n> of that city plan (shared city coordinate frame), e.g. nfsu2.tile.a17
 status.json "ownership": {"nfsu2": true} once an install with SPEED2.EXE + GLOBAL/GLOBALB.BUN + CARS/ was found; /index.json "nfsu2" lists the
 cars (lower-case ids of CARS/<NAME>/GEOMETRY.BIN with a physics record), ROOMS and TRACKS the install has.
 
@@ -19,7 +25,7 @@ Nothing is copied or executed: the converter reads the files in place (never SPE
 """
 import hashlib, os, re, shlex, struct, subprocess, sys, time
 
-import buildprog, runtime
+import buildprog, builder, runtime
 
 MOD = "nfsu2"
 NAME = "Need for Speed Underground 2"
@@ -33,8 +39,10 @@ REG = (("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "
        ("HKLM", r"SOFTWARE\WOW6432Node\Electronic Arts\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "InstallDir"))
 DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
-SPEC = re.compile(r"^nfsu2\.(car|room|track)\.([a-z0-9_]{1,16})$")
-KEEP = 12                                  # GSN1 packs kept in the cache (cars ~0.5 MB, rooms ~11 MB, tracks ~8 MB)
+SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile)\.([a-z0-9_]{1,16})$")
+SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
+SOUND_CONVERTER = "nfsu2_sound.py"
+KEEP = 14                                  # GSN1 packs kept in the cache (cars ~0.5 MB, rooms ~11 MB, tracks ~8 MB, tune ~8.5 MB)
 
 
 def _reg_read(hive, key, value):
@@ -150,36 +158,84 @@ def tracks_in(root):
     return out
 
 
+def sounds_in(root):
+    """sound set ids the install can build: engineNN for every CAR_NN_ENG bank, plus the fixed sets whose folder exists"""
+    sd = ci_path(root, "SOUND")
+    if not sd:
+        return []
+    out = []
+    ed = ci_path(sd, "ENGINE")
+    if ed:
+        out += sorted({"engine" + m.group(1) for f in os.listdir(ed) for m in [re.match(r"^CAR_(\d\d)_ENG_MB_EE\.abk$", f, re.I)] if m})
+    for sid, fo in (("skid", "SKIDS"), ("nos", "NOS"), ("turbo", "TURBO"), ("shift", "SHIFTING"), ("crash", "IG_GLOBAL"), ("env", "IG_GLOBAL"), ("fx", "IG_GLOBAL")):
+        if ci_path(sd, fo):
+            out.append(sid)
+    return out
+
+
 def build_index(own):
     """-> {"nfsu2": {appid, name, game_root, maps: {}, cars, rooms, tracks}} for an allowed install (no map route: the packs go through models=)."""
     e = own.get(MOD)
     if not e or not e.get("allowed"):
         return {}
     root = e["game_root"]
-    return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "rooms": rooms_in(root), "tracks": tracks_in(root)}}
+    return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "rooms": rooms_in(root), "tracks": tracks_in(root), "sounds": sounds_in(root)}}
 
 
 def parse_spec(mod):
     """'nfsu2.car.350z' -> ('car', '350z'); anything else -> RuntimeError (the request text is untrusted)."""
     m = SPEC.match((mod or "").lower())
     if not m:
-        raise RuntimeError("bad nfsu2 pack spec (nfsu2.car.<id> / nfsu2.room.<room> / nfsu2.track.<region><event>)")
+        raise RuntimeError("bad nfsu2 pack spec (nfsu2.car.<id> / nfsu2.tune.<id> / nfsu2.room.<room> / nfsu2.track.<region><event>)")
     kind, ident = m.group(1), m.group(2)
     if kind == "room" and ident not in ROOMS:
         raise RuntimeError(f"unknown room '{ident}'")
     if kind == "track" and not re.match(r"^[abcdfghr][0-9]{4}$", ident):
         raise RuntimeError(f"bad track '{ident}'")
+    if kind == "sound" and ident not in SOUND_SETS and not re.match(r"^engine(?:[0-3][0-9]|40)$", ident):
+        raise RuntimeError(f"unknown sound set '{ident}'")
+    if kind == "city" and not re.match(r"^[abcdfghr]$", ident):
+        raise RuntimeError(f"bad city region '{ident}'")
+    if kind == "tile" and not re.match(r"^[abcdfghr][0-9]{1,4}$", ident):
+        raise RuntimeError(f"bad city tile '{ident}'")
     return kind, ident
 
 
 def input_files(root, kind, ident):
     """files the converter reads for one pack (cache key) -> [(rel, size, mtime)]; RuntimeError when the pack's own file is missing."""
+    if kind == "sound":                                  # whole SOUND/<folder>s of the set: size + mtime of every .abk in them (cheap, no GLOBALB needed)
+        sd = ci_path(root, "SOUND")
+        if not sd:
+            raise RuntimeError("SOUND/ not in this install")
+        out = []
+        folders = ("ENGINE",) if ident.startswith("engine") else {"skid": ("SKIDS",), "nos": ("NOS",), "turbo": ("TURBO",), "shift": ("SHIFTING",)}.get(ident, ("IG_GLOBAL",))
+        for fo in folders:
+            fp = ci_path(sd, fo)
+            for f in sorted(os.listdir(fp)) if fp else ():
+                if f.lower().endswith(".abk") and (not ident.startswith("engine") or ident[6:] in f):
+                    st = os.stat(os.path.join(fp, f))
+                    out.append((f"SOUND/{fo}/{f}", st.st_size, st.st_mtime_ns))
+        if not out:
+            raise RuntimeError(f"no sound files for '{ident}' in this install")
+        return out
     want = [("GLOBAL", "GLOBALB.BUN")]
-    if kind == "car":
+    if kind == "tune":
+        main = ("CARS", ident, "GEOMETRY.BIN")
+        want += [("CARS", "SPOILER", "GEOMETRY.BIN")]
+        wd = ci_path(root, "CARS", "WHEELS")
+        if wd:
+            want += [("CARS", os.path.basename(wd), f) for f in sorted(os.listdir(wd)) if f.upper().startswith("GEOMETRY_") and f.upper().endswith(".BIN")]
+    elif kind == "car":
         main = ("CARS", ident, "GEOMETRY.BIN")
         want += [("GLOBAL", "InGameRace.bun"), ("GLOBAL", "InGameCommon.bun"), ("GLOBAL", "HUD_CustomTextures_00.bin")]   # HUD atlas (optional)
     elif kind == "room":
         main = ("FRONTEND", "PLATFORMS", ident + ".bin")
+    elif kind in ("city", "tile"):
+        main = ("TRACKS", "STREAML4R%s.BUN" % ident[0])
+        want += [("TRACKS", "L4R%s.BUN" % ident[0]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun")]
+        rdir = ci_path(root, "TRACKS", "ROUTESL4R%s" % ident[0])              # every event route of the region is an input of the road graph
+        if rdir:
+            want += [("TRACKS", os.path.basename(rdir), f) for f in sorted(os.listdir(rdir)) if f.lower().startswith("paths") and f.lower().endswith(".bin")]
     else:
         main = ("TRACKS", "STREAML4R%s.BUN" % ident[0])
         want += [("TRACKS", "ROUTESL4R%s" % ident[0], "Paths%s.bin" % ident[1:]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun"),
@@ -202,10 +258,16 @@ def validate_pack(path):
         raise RuntimeError(f"pack too large for VRChat ({size} > {MAX_PACK} bytes)")
     with open(path, "rb") as fh:
         b = fh.read(32)
+        if b[:4] == b"GSNS":                                                  # sound pack (tools/nfsu2_sound.py): its own header / directory / bounds check
+            fh.close()
+            return _validate_sound(path)
+        if b[:4] == b"GSC1":
+            fh.seek(0)
+            return _validate_city(fh.read(), size)
         if len(b) < 32 or b[:4] != b"GSN1":
             raise RuntimeError("not a GSN1 pack")
         ver, kind, n, doff = struct.unpack_from("<4i", b, 4)
-        if ver != 1 or kind not in (1, 2, 3) or not 1 <= n <= 64 or doff != 32:
+        if ver != 1 or kind not in (1, 2, 3, 4) or not 1 <= n <= 64 or doff != 32:
             raise RuntimeError("bad GSN1 header")
         d = fh.read(16 * n)
     if len(d) != 16 * n:
@@ -216,10 +278,39 @@ def validate_pack(path):
         if off % 4 or off < 32 + 16 * n or sz < 0 or off + sz > size:
             raise RuntimeError(f"GSN1 section {tag!r} out of bounds")
         tags.add(tag)
-    need = [b"NAME", b"MESH", b"VPOS", b"VUV0", b"VREC", b"VCOL", b"IDX "] + ([b"PHYS"] if kind == 1 else []) + ([b"PATH", b"TRAK"] if kind == 3 else [])
+    need = [b"NAME", b"MESH", b"VPOS", b"VUV0", b"VREC", b"VCOL", b"IDX "] + ([b"PHYS"] if kind == 1 else []) + ([b"PATH", b"TRAK"] if kind == 3 else []) + ([b"TUNE", b"TMNT"] if kind == 4 else [])
     miss = [t.decode() for t in need if t not in tags]
     if miss:
         raise RuntimeError(f"GSN1 section(s) missing: {', '.join(miss)}")
+    return size
+
+
+def _validate_sound(path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("nfsu2_sound", os.path.join(runtime.tools_dir(), SOUND_CONVERTER))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        return mod.validate_header(path)
+    except mod.SoundError as e:
+        raise RuntimeError(str(e))
+def _validate_city(b, size):
+    """independent GSC1 (open-city index) check: header, directory in bounds, required tags, fixed record sizes."""
+    ver, kind, n, doff = struct.unpack_from("<4i", b, 4)
+    if ver != 1 or kind != 10 or not 1 <= n <= 32 or doff != 32 or doff + 16 * n > len(b):
+        raise RuntimeError("bad GSC1 header")
+    secs = {}
+    for i in range(n):
+        tag, off, sz, c = struct.unpack_from("<4s3i", b, 32 + 16 * i)
+        if off % 4 or off < 32 + 16 * n or sz < 0 or off + sz > len(b):
+            raise RuntimeError(f"GSC1 section {tag!r} out of bounds")
+        secs[tag] = (off, sz, c)
+    miss = [t.decode() for t in (b"NAME", b"CITY", b"NODE", b"EDGE", b"TILE", b"TNBR", b"TRFC") if t not in secs]
+    if miss:
+        raise RuntimeError(f"GSC1 section(s) missing: {', '.join(miss)}")
+    city = struct.unpack_from("<16f", b, secs[b"CITY"][0])
+    if secs[b"NODE"][1] != int(city[9]) * 16 or secs[b"EDGE"][1] != int(city[10]) * 16 or secs[b"TILE"][1] != int(city[8]) * 40:
+        raise RuntimeError("GSC1 record counts do not match CITY")
     return size
 
 
@@ -243,6 +334,9 @@ class PackBuilder:
         self.timeout = timeout
         self.template = runtime.script_prefix(self.frozen) + " build {kind} {ident} --game-root {game_root} --out {out}"
         self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template).encode()).hexdigest()[:12]
+        self.zfix = builder.zfix_version(os.path.dirname(self.converter))       # z-fighting pass (docs/zfix.md): part of the cache key
+        if self.zfix:
+            self.version += "-" + self.zfix
 
     def mod_version(self, mod):
         return self.version
@@ -286,6 +380,12 @@ class PackBuilder:
                 os.remove(final)
         tmp = os.path.join(cache_dir, key + ".tmp")
         argv = self.argv(kind=kind, ident=ident, game_root=game_root, out=tmp)
+        if kind == "sound":                                           # tools/nfsu2_sound.py build <set> (own converter script, same low priority subprocess)
+            sc = os.path.join(os.path.dirname(self.converter), SOUND_CONVERTER)
+            argv = [tok.format(python=self.python, converter=sc, ident=ident, game_root=game_root, out=tmp)
+                    for tok in shlex.split(runtime.script_prefix(self.frozen) + " build {ident} --game-root {game_root} --out {out}", posix=True)]
+            if argv and argv[0] == self.python and "-X" not in argv[1:3] and not self.frozen:
+                argv[1:1] = ["-X", "utf8"]
         log("nfsu2 build: " + " ".join(shlex.quote(a) for a in argv))
         try:
             with buildprog.TRACKER.job("models", MOD, f"{kind} {ident}") as job:
@@ -306,6 +406,9 @@ class PackBuilder:
         except RuntimeError as e:
             os.remove(tmp)
             raise RuntimeError(f"nfsu2 pack rejected: {e}")
+        if self.zfix:
+            builder.zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout)
+            size = os.path.getsize(tmp)
         os.replace(tmp, final)
         self.prune(cache_dir, final, log)
         return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))
