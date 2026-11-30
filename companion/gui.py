@@ -40,8 +40,9 @@ DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war
                     "lang": "auto", "first_run_done": False, "view": "simple",
                     "codwaw_prebuild": True}                                                           # cod8: CoD background pre-build                             # "" = default cache folder
 CHANNELS = ("stable", "beta")      # 0.9.67: update channel; beta = also pre-releases (test builds v<core>-beta.N for new games)
-# "channel" replaced the "prereleases" checkbox (0.9.67): a gui.json with the old key and no "channel" keeps the test builds (beta),
-# unless the old checkbox was explicitly off; new installs start on stable. "prereleases" is still written for older builds.
+# "channel" replaced the "prereleases" checkbox (0.9.67). Without a saved "channel" the channel follows the installed build: a pre-release
+# build (0.9.67-beta.1, installed from GSVR-Setup-beta.exe) starts on beta, a regular build on stable; an old checkbox that was explicitly
+# off always means stable. Beta builds are tagged beta/<version>, which <= 0.9.66 updaters cannot parse (stable users never see them). "prereleases" is still written for older builds.
 # "view" is kept for old gui.json files only: the window ALWAYS opens in the simple view (firstrun.start_view)
 
 
@@ -50,14 +51,14 @@ def channel_prereleases(settings):
     return settings.get("channel") == "beta"
 
 
-def migrate_channel(saved, settings):
-    """gui.json of <= 0.9.66 (checkbox "prereleases", default on; the GUI always saved it) -> settings["channel"]"""
+def migrate_channel(saved, settings, version=VERSION):
+    """no valid saved "channel" (new install, or gui.json of <= 0.9.66 with the "prereleases" checkbox) -> settings["channel"]"""
     if saved.get("channel") in CHANNELS:
         return
-    if "prereleases" in saved:
-        settings["channel"] = "stable" if saved.get("prereleases") is False else "beta"
-    else:
+    if saved.get("prereleases") is False:
         settings["channel"] = "stable"
+    else:
+        settings["channel"] = "beta" if updater.parse_version(version)[1] == 0 else "stable"     # [1] == 0: a pre-release build
 
 
 def settings_path():
@@ -166,6 +167,7 @@ class Controller:
 
     # ---- settings ----
     def load_settings(self):
+        migrate_channel({}, self.settings)          # no gui.json yet: the channel of this build (beta build -> beta)
         try:
             with open(settings_path(), encoding="utf-8") as fh:
                 d = json.load(fh)

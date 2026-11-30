@@ -73,11 +73,17 @@ The Windows build also runs under Wine/Proton. Since 0.9.42.1 it looks for VRCha
 - **A Warcraft III map behaves like before an update:** update the companion; a new version rebuilds the maps by itself the next time they are played.
 - **No update banner on 0.9.49 / 0.9.49.1:** switch to the **Advanced view** once (button at the top); the yellow "Update available" bar appears there. Later versions show updates in both views and update automatically.
 
+## CoD: World at War (test)
+
+A separate test build of the companion for the Call of Duty: World at War shooting range: original map Dome with the Thompson, Kar98k and M1 Garand, original soldier dummies and a hit marker. Bring your own game: you need your own Call of Duty: World at War (Steam). Test build, multiplayer comes later; it includes everything of 0.9.65. Download: [CoD: World at War test build (0.9.66-cod1)](https://github.com/Devilblader87/gsvr-companion/releases/tag/cod-waw-test-11). The normal releases are not affected.
+
+**CoD: World at War(テスト)** Call of Duty: World at War の射撃場用の、別枠のテストビルドです(原作のマップ Dome、トンプソン、Kar98k、M1ガーランド、原作の兵士ターゲット、ヒットマーカー)。ゲームは各自でご用意ください(Steam 版の Call of Duty: World at War が必要です)。テストビルドで、マルチプレイは後日対応します。0.9.65 のすべての機能を含みます。ダウンロード:[CoD: World at War テストビルド(0.9.66-cod1)](https://github.com/Devilblader87/gsvr-companion/releases/tag/cod-waw-test-11)。通常のリリースには影響しません。
+
 ## Beta channel (test builds)
 
-Test builds for new games (right now Call of Duty: World at War and Need for Speed Underground 2) are published as pre-releases tagged `v<version>-beta.N`. To get them, open **Settings -> Update channel -> Beta** (Advanced view); the companion then updates itself to the newest test build. **Stable** stays the default and only gets regular releases. Beta builds can be unfinished; switch back to Stable at any time (you keep the installed version until the next stable release is newer).
+Test builds for new games (right now Call of Duty: World at War and Need for Speed Underground 2) are published as pre-releases tagged `beta/<version>` (from 0.9.67-beta.1 on). To get them, install `GSVR-Setup-beta.exe` from the newest beta release once (it starts on the Beta channel), or switch an installed 0.9.67+ companion to **Settings -> Update channel -> Beta** (Advanced view); the companion then updates itself to the newest test build. **Stable** stays the default and only gets regular releases. Beta builds can be unfinished; switch back to Stable at any time (you keep the installed version until the next stable release is newer).
 
-**Deutsch:** Testversionen für neue Spiele (derzeit Call of Duty: World at War und Need for Speed Underground 2) erscheinen als Vorabversionen mit dem Tag `v<Version>-beta.N`. Du bekommst sie über **Einstellungen -> Update-Kanal -> Beta** (erweiterte Ansicht); der Companion aktualisiert sich dann selbst auf die neueste Testversion. **Stabil** bleibt der Standard und bekommt nur reguläre Versionen. Beta-Versionen können unfertig sein; du kannst jederzeit zurück auf Stabil wechseln (die installierte Version bleibt, bis eine neuere stabile Version erscheint).
+**Deutsch:** Testversionen für neue Spiele (derzeit Call of Duty: World at War und Need for Speed Underground 2) erscheinen ab 0.9.67-beta.1 als Vorabversionen mit dem Tag `beta/<Version>`. Du bekommst sie, indem du einmal `GSVR-Setup-beta.exe` aus der neuesten Beta-Version installierst (startet im Beta-Kanal) oder in einem Companion ab 0.9.67 **Einstellungen -> Update-Kanal -> Beta** wählst (erweiterte Ansicht); der Companion aktualisiert sich dann selbst auf die neueste Testversion. **Stabil** bleibt der Standard und bekommt nur reguläre Versionen. Beta-Versionen können unfertig sein; du kannst jederzeit zurück auf Stabil wechseln (die installierte Version bleibt, bis eine neuere stabile Version erscheint).
 
 ## Releases & changelog
 

@@ -46,9 +46,26 @@ class UpdateError(Exception):
 
 
 # ---------------------------------------------------------------------------------------------- versions
+BETA_TAG = "beta/"      # 0.9.67: beta-channel tags "beta/<version>" (beta/0.9.67-beta.2); <= 0.9.66 updaters cannot parse them, so they never see betas
+
+
+def tag_version(tag):
+    """release tag -> version string: 'v0.9.65' -> '0.9.65', 'beta/0.9.67-beta.1' -> '0.9.67-beta.1'"""
+    t = str(tag).strip()
+    if t.lower().startswith(BETA_TAG):
+        t = t[len(BETA_TAG):]
+    return t[1:] if t[:1] in ("v", "V") else t
+
+
+def is_beta_tag(tag):
+    return str(tag).strip().lower().startswith(BETA_TAG)
+
+
 def parse_version(s):
-    """'v1.2.3', '1.2', '0.4.0-rc1' → comparable tuple. A pre-release sorts below its release. ValueError if bad."""
+    """'v1.2.3', '1.2', '0.4.0-rc1', 'beta/0.9.67-beta.1' → comparable tuple. A pre-release sorts below its release. ValueError if bad."""
     s = str(s).strip()
+    if s.lower().startswith(BETA_TAG):
+        s = s[len(BETA_TAG):]
     if s[:1] in ("v", "V"):
         s = s[1:]
     core, _, pre = s.partition("-")
@@ -225,8 +242,8 @@ class Client:
         for r in lst:
             if not isinstance(r, dict) or r.get("draft") or r.get("id") in seen:
                 continue
-            if r.get("prerelease") and not prereleases:
-                continue
+            if (r.get("prerelease") or is_beta_tag(r.get("tag_name", ""))) and not prereleases:
+                continue                       # stable channel: no pre-releases and never a beta/ tag
             try:
                 parse_version(r.get("tag_name", ""))
             except ValueError:
@@ -251,7 +268,7 @@ def check_for_update(base=None, token=None, prereleases=True, current=VERSION, k
         return res
     r = rels[0]
     tag = r["tag_name"]
-    res.update(latest=tag, version=tag[1:] if tag[:1] in "vV" else tag, name=r.get("name") or tag,
+    res.update(latest=tag, version=tag_version(tag), name=r.get("name") or tag,
                notes=(r.get("body") or "")[:4000])
     if compare_versions(tag, current) <= 0:
         res.update(status="current", message=f"up to date (installed {current}, latest {tag})")

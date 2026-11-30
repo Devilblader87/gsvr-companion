@@ -217,13 +217,26 @@ def test_versions():
     check(all(cv(a, b) == -1 for i, a in enumerate(order) for b in order[i + 1:]),
           "natural pre-release order (beta.2 < beta.10 < release, cod9b < cod10, release above its pre-releases)")
     check(cv("v0.9.67-beta.2", "0.9.67-beta.2") == 0 and cv("v0.9.67-Beta.3", "v0.9.67-beta.2") == 1, "same / case-insensitive beta tags")
-    old_pv = lambda s: (lambda c, p: (tuple(int(x) for x in c.split(".")) + (0,) * (4 - len(c.split("."))), 0 if p else 1, p))(
-        *s.lstrip("vV").partition("-")[::2])                                       # <= 0.9.66 parse_version (pre-release = plain string)  # noqa: E731
-    for inst in ("0.9.66-cod10-nfs1", "0.9.66-cod11", "0.9.66-cod9b", "0.9.66", "0.9.65"):
-        check(old_pv("v0.9.67-beta.1") > old_pv(inst) and cv("v0.9.67-beta.1", inst) == 1,
-              f"v0.9.67-beta.1 is newer than {inst} for old AND new companions")
-    check(old_pv("v0.9.67-beta.1") < old_pv("v0.9.67") and old_pv("v0.9.67-beta.1") == (old_pv("0.9.67-beta.1")),
-          "old compare: the 0.9.67 release stays above beta.1")
+    def old_pv(s):                                    # <= 0.9.66 parse_version verbatim (pre-release = plain string)
+        s = str(s).strip()
+        if s[:1] in ("v", "V"):
+            s = s[1:]
+        core, _, pre = s.partition("-")
+        parts = core.split(".")
+        if not 1 <= len(parts) <= 4 or not all(p.isdigit() for p in parts):
+            raise ValueError(s)
+        return tuple(int(p) for p in parts) + (0,) * (4 - len(parts)), (0 if pre else 1), pre
+    for tag in ("beta/0.9.67-beta.1", "beta/0.9.67-beta.10", "BETA/0.9.68-beta.1"):
+        try:
+            old_pv(tag)
+            check(False, f"old updaters must not parse {tag}")
+        except ValueError:
+            pass
+    check(True, "beta/<version> tags are invisible to <= 0.9.66 updaters (their parse_version rejects them)")
+    check(pv("beta/0.9.67-beta.2") == pv("v0.9.67-beta.2") and cv("beta/0.9.67-beta.10", "beta/0.9.67-beta.2") == 1
+          and cv("beta/0.9.67-beta.1", "0.9.66-cod10-nfs1") == 1 and cv("v0.9.67", "beta/0.9.67-beta.10") == 1,
+          "beta/ tags parse and order like v tags (beta.10 > beta.2, > cod10-nfs1, below the 0.9.67 release)")
+    check(updater.tag_version("beta/0.9.67-beta.1") == "0.9.67-beta.1" and updater.tag_version("v0.9.65") == "0.9.65", "tag_version")
     bad = 0
     for s in ("", "latest", "v1.x", "1..2", "v1.2.3.4.5"):
         try:
@@ -322,25 +335,31 @@ def test_channel(tmp):
     """0.9.67: Settings "Update channel" Stable / Beta replaces the pre-release checkbox (gui.json "channel")"""
     print("[update] update channel stable / beta")
     import gui
-    for saved, want in (({}, "stable"), ({"worlds": "wrld_x"}, "stable"), ({"prereleases": True}, "beta"),
-                        ({"prereleases": False}, "stable"), ({"prereleases": True, "channel": "stable"}, "stable"),
-                        ({"prereleases": False, "channel": "beta"}, "beta"), ({"prereleases": True, "channel": "bogus"}, "beta")):
+    for saved, ver, want in (({}, "0.9.67", "stable"), ({}, "0.9.67-beta.1", "beta"), ({"worlds": "wrld_x"}, "0.9.68", "stable"),
+                             ({"prereleases": True}, "0.9.67", "stable"), ({"prereleases": True}, "0.9.67-beta.1", "beta"),
+                             ({"prereleases": False}, "0.9.67-beta.1", "stable"), ({"prereleases": True, "channel": "stable"}, "0.9.67-beta.1", "stable"),
+                             ({"prereleases": False, "channel": "beta"}, "0.9.67", "beta"), ({"channel": "bogus"}, "0.9.67-beta.2", "beta")):
         st = dict(gui.DEFAULT_SETTINGS)
         st.update({k: v for k, v in saved.items() if k in gui.DEFAULT_SETTINGS})
-        gui.migrate_channel(saved, st)
-        check(st["channel"] == want and gui.channel_prereleases(st) == (want == "beta"), f"gui.json {saved} -> channel {want}")
+        gui.migrate_channel(saved, st, version=ver)
+        check(st["channel"] == want and gui.channel_prereleases(st) == (want == "beta"), f"gui.json {saved} on {ver} -> channel {want}")
     check(gui.DEFAULT_SETTINGS["channel"] == "stable" and "prereleases" not in gui.DEFAULT_SETTINGS, "new installs default to stable")
     fake = FakeGitea()
     try:
         key = "source"
-        for tag, pre in (("v0.9.65", False), ("cod-waw-test-11", True), ("v0.9.67-beta.2", True), ("v0.9.67-beta.10", True)):
-            data, sha = build_archive(tmp, key, tag[1:] if tag[0] == "v" else "0.0.0", {"companion/a.py": tag})
+        for tag, pre in (("v0.9.65", False), ("cod-waw-test-11", True), ("beta/0.9.67-beta.2", True), ("beta/0.9.67-beta.10", False)):
+            data, sha = build_archive(tmp, key, updater.tag_version(tag) if tag[0] in "vb" else "0.0.0", {"companion/a.py": tag})
             publish(fake, tag, key, data, sha, prerelease=pre)
         cl = updater.Client(fake.base)
         st = updater.check_for_update(client=cl, key=key, prereleases=False, current="0.9.64")
         be = updater.check_for_update(client=cl, key=key, prereleases=True, current="0.9.66-cod10-nfs1")
         check(st["latest"] == "v0.9.65" and st["status"] == "available", "stable channel: latest stable only (%s)" % st["latest"])
-        check(be["latest"] == "v0.9.67-beta.10" and be["status"] == "available", "beta channel: newest test build beta.10 (%s)" % be["latest"])
+        check(be["latest"] == "beta/0.9.67-beta.10" and be["status"] == "available" and be["version"] == "0.9.67-beta.10",
+              "beta channel: newest test build beta.10 (%s); stable skips beta/ tags even if not flagged pre-release" % be["latest"])
+        inst = os.path.join(tmp, "chan_inst"); os.makedirs(inst)
+        updater.write_manifest(inst, "0.9.66-cod10-nfs1", key, [])
+        updater.install(be, root=inst, kind="source", client=cl, log=lambda *_a: None)
+        check(open(os.path.join(inst, "companion", "a.py")).read() == "beta/0.9.67-beta.10", "beta/ release installs (manifest version check passes)")
         cur = updater.check_for_update(client=cl, key=key, prereleases=False, current="0.9.67-beta.10")
         check(cur["status"] == "current", "a beta install switched to stable never downgrades to an older stable")
     finally:
