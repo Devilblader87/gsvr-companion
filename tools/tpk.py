@@ -67,7 +67,7 @@ def read_raw_packs(buf):
     ent = [x for x in ch if x[2] == 0x33310004]; pools = [x for x in ch if x[2] == 0x33320002]
     for e, pool in zip(ent, pools):
         raw = buf[e[1] + 8:e[1] + 8 + e[3]]; pb = pool[1] + 8
-        while buf[pb] == 0x11: pb += 1          # pool leaf starts with 0x11 alignment filler
+        while buf[pb] == 0x11 and pb % 0x80: pb += 1    # 0x11 alignment filler up to the 128-B boundary only (InGameCommon's first texture starts with 0x11 bytes: skipping all of them shifted the pool by 3 B -> garbage DXT, cyan/white barrier neon)
         for i in range(len(raw) // 124):
             s0 = i * 124; k = s0 + 36
             name = raw[s0 + 12:s0 + 36].split(b'\0')[0]

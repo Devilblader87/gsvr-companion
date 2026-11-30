@@ -32,6 +32,12 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
  HUDR  car only: HUD rects, n x {char[24] name, f32 x, y, w, h (normalised, row 0 = v 0)}      count = n
  MAPT  track only (optional): minimap TRACKMAP<event>.BIN: i32 w, h, then RGBA32 (1 mip, opaque), then f32 8: u = m0 x + m1 z + m2, v = m3 x + m4 z + m5 (Unity
        track-local x / z -> normalised map uv, v 0 = image row 0; fitted: the lap path onto the map's bright route pixels), m6 = fit score (0..1), m7 = 0
+ XMS2  (nfsu2pack-3, docs/look2.md) more extra MESH records (nfsu2pack-2 loaders skip the tag): 9 far ring opaque (the game's LOD Z models of the
+       buildings 80-700 m from the lap path), 10 far ring additive, 11 direction-aid marker MARKER_DIRECTION_AID (model local, NFS axes converted)
+ RSPN  track only (nfsu2pack-3): respawn grid, n x f32 5 {s along PATH (every RSPN_STEP m from 0), x, y, z (Unity, recentred, on flat road clear of
+       medians / walls), yaw (Unity)}                                                                                     count = n
+ PNTL  car only (nfsu2pack-3): the game's body paint table, n x 32 B {char[24] name, u8 r, g, b, type (0 gloss 1 metal 2 pearl 3 other), u8 r2, g2,
+       b2 (2nd colour), u8 flags (bit 0 has 2nd colour, bit 1 = the car's default paint (preset ride), bits 4-5 upgrade level)}   count = n
  PHYS  car only, f32 x PHYS_COUNT (indices P_* below; values from GLOBALB.BUN chunk 0x34600, docs/formats.md)
  PATH  track only, nodes x f32 4: x, y, z (Unity, recentred), cumulative distance (m)       count = nodes
  TRAK  track only, f32 16: [0..2] start xyz [3] start yaw (rad, Unity: 0 = +z, + = right) [4] lap length [5] start line distance along PATH
@@ -39,14 +45,15 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
 """
 import array, json, math, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata          # noqa: E402
+import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints          # noqa: E402
 
-VERSION = "nfsu2pack-2"
+VERSION = "nfsu2pack-3"
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK = 1, 2, 3
 ROLE_BODY, ROLE_GLASS, ROLE_WHEEL, ROLE_WORLD, ROLE_TURNTABLE, ROLE_COLLIDE = 0, 1, 2, 3, 4, 5
 ROLE_ADD, ROLE_BLEND, ROLE_SKY = 6, 7, 8          # XMSH only (an old loader rejects roles > 5 in MESH)
+ROLE_FAR, ROLE_FAR_ADD, ROLE_MARKER = 9, 10, 11  # XMS2 only (nfsu2pack-3; nfsu2pack-2 loaders reject roles > 8 in XMSH)
 CL_OPAQUE, CL_CUTOUT, CL_MASK, CL_ADD, CL_BLEND, CL_SKY = 0, 1, 2, 3, 4, 5
 CAR_SOLID, CAR_PAINT, CAR_HEAD, CAR_BRAKE, CAR_METAL, CAR_GLASS, CAR_TYRE = 0, 1, 2, 3, 4, 5, 6
 CAR_CLASS = {'HEADLIGHT': CAR_HEAD, 'HEADLIGHTGLASS': CAR_HEAD, 'HEADLIGHTREFLECTOR': CAR_HEAD, 'BRAKELIGHT': CAR_BRAKE, 'BRAKELIGHTGLASS': CAR_BRAKE,
@@ -126,7 +133,11 @@ def downscale(rgba, w, h):
     return out, nw, nh
 
 
-def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256, big=None):
+class AtlasFull(RuntimeError):
+    pass
+
+
+def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256, big=None, max_w=4096, max_h=None):
     """texs: {key: (w, h, rgba)} -> (W, H, mip bytes list, {key: (x, y, w, h) normalised}). Shelf packing, wrapped gutter (tiling textures).
     big: {key: max px} overrides max_px (sky textures keep 512)."""
     items = []
@@ -148,9 +159,12 @@ def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256, big=None):
         used = y + shelf
         if ok and used <= W: break
         W *= 2
-        if W > 4096: raise RuntimeError("atlas does not fit 4096")
+        if W > max_w: raise AtlasFull("atlas does not fit %d" % max_w)
     H = W
     while H // 2 >= used and H > 8: H //= 2
+    if max_h is not None:
+        H = min(H, max(256, (used + 255) // 256 * 256))           # track atlases: rows in steps of 256 (mips stay whole down to level 3)
+        if H > max_h: raise AtlasFull("atlas %dx%d over %d rows" % (W, H, max_h))
     base = bytearray(W * H * 4)
     rects = {}
     for k, w, h, rgba in items:
@@ -276,8 +290,17 @@ def build_car(root, cid, paint=(200, 20, 30)):
         g.end()
     name = "%s %s" % (globalb_dump.parse(rec)['make'].title(), car)
     hud = hud_atlas(root)
-    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'hud': hud,
-            'stats': {'tris': len(g.idx) // 3, 'wheels': len(order), 'hud': len(hud[3]) if hud else 0}}
+    pl = None
+    try:
+        gb = open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
+        db = paints.PartDB(gb); plist = paints.body_paints(gb, db)
+        if plist:
+            dflt, preset = paints.default_paint(gb, car, plist, db); pl = (plist, dflt)
+    except (OSError, FileNotFoundError, KeyError, struct.error, IndexError):
+        pl = None
+    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'hud': hud, 'paints': pl,
+            'stats': {'tris': len(g.idx) // 3, 'wheels': len(order), 'hud': len(hud[3]) if hud else 0, 'paints': len(pl[0]) if pl else 0,
+                      'default_paint': ('%s %s (%s)' % (pl[0][pl[1]]['name'], pl[0][pl[1]]['rgb'], preset or 'first gloss')) if pl else None}}
 
 
 def emit_car_part(g, p, role, paint, want_glass, off):
@@ -308,7 +331,7 @@ def emit_car_part(g, p, role, paint, want_glass, off):
 ROLE_OF_CLASS = {CL_ADD: ROLE_ADD, CL_BLEND: ROLE_BLEND, CL_SKY: ROLE_SKY}
 
 
-def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0), classes=None, keymap=None):
+def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0), classes=None, keymap=None, role_of=None):
     """parts in NFS world space; texrect {key: rect}; one mesh for all parts (role). classes {key: CL_*} (nfsu2pack-2): only the submeshes whose
     class maps to `role` (ROLE_OF_CLASS, others = the opaque role) are emitted, with the class in VFLG. keymap {key: key} swaps textures (sky)."""
     g.begin(role, origin)
@@ -319,7 +342,9 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
             if keymap: key = keymap.get(key, key)
             if key in skip_keys: continue
             cls = classes.get(key, CL_OPAQUE) if classes is not None else 0
-            if classes is not None and ROLE_OF_CLASS.get(cls, role if role in (ROLE_WORLD, ROLE_TURNTABLE) else -1) != role: continue
+            if classes is not None:
+                want = role_of(cls) if role_of else ROLE_OF_CLASS.get(cls, role if role in (ROLE_WORLD, ROLE_TURNTABLE) else -1)
+                if want != role: continue
             rect = texrect.get(key, (0.0, 0.0, 0.0, 0.0))
             ix = p['idx']; remap.clear()
             if start >= len(ix): continue
@@ -390,8 +415,20 @@ def point_in_quad(q, x, y):
 
 
 def is_wall(q):
+    """infinite walls (z +-127) and quads steeper than ~55 deg. nfsu2pack-2 called every quad with > 1 m height range a wall: long ramps
+    (L4RA 4011 s 1465-1495: 4.4 m over 40 m) lost their ground (respawn / path height had nothing to stand on)."""
     zs = [p[2] for p in q]
-    return max(abs(z) for z in zs) >= 126.0 or max(zs) - min(zs) > 1.0
+    if max(abs(z) for z in zs) >= 126.0: return True
+    if max(zs) - min(zs) <= 1.0: return False
+    nx = ny = nz = 0.0
+    for i in range(1, len(q) - 1):
+        a, b, c = q[0], q[i], q[i + 1]
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]; vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        if cz < 0: cx, cy, cz = -cx, -cy, -cz
+        nx += cx; ny += cy; nz += cz
+    L = math.sqrt(nx * nx + ny * ny + nz * nz)
+    return L < 1e-9 or nz / L < 0.57
 
 
 def node_z(ground, x, y, prev):
@@ -464,28 +501,273 @@ def collision_tris(quads, ground_for_walls):
     return ground, walls
 
 
-def build_track(root, spec, max_px=256, margin=80.0):
+# ── nfsu2pack-3 track scenery tiers (docs/look2.md) ──
+FAR_R = 700.0          # far ring radius around the lap path (m): big buildings with the game's far-view LOD Z models
+NEAR_PROP_A = 20.0     # small props (lights, trees, signs): LOD A within this distance of the path, LOD B up to PROP_R (tall ones: PROP_TALL_R)
+PROP_R = 40.0
+PROP_TALL_R = 60.0
+FAR_MIN_H = 18.0       # far ring: instances at least this tall (skyline), trees excluded
+STRUCT_PREFIX = ('TRN', 'XB', 'XW', 'ZPM', 'TEMP', 'PAN', 'UC', 'OSH', 'MEMARCH', 'MODERN', 'THE', 'CUSTOM', 'OBJECT', 'ON')
+RSPN_STEP = 5.0        # respawn points along the lap (m)
+PACK_BUDGET = 34 * 1024 * 1024 + 512 * 1024      # track pack target (bytes): the atlas size follows from what the geometry leaves
+ATLAS_SHRINK = [(1, 1, 1, 1), (1, 1, 2, 2), (1, 2, 2, 4), (1, 2, 4, 4), (1, 4, 4, 8), (2, 2, 4, 8), (2, 4, 4, 8), (2, 4, 8, 8), (2, 4, 8, 16), (4, 4, 8, 16), (4, 8, 16, 16)]
+MARKER_MODEL = 'MARKER_DIRECTION_AID'     # GLOBAL/InGameCommon.bun: the blue 3D direction arrow (ARROW_MARKERA + SFX_NEONBARA neon edge)
+
+
+class PathDist:
+    """distance (m, xy) from a point to the closed lap polyline; 16 m grid of candidate segments."""
+    def __init__(self, nodes, reach):
+        self.segs = [(nodes[i], nodes[(i + 1) % len(nodes)]) for i in range(len(nodes))]
+        self.reach = reach
+
+    def __call__(self, x, y):
+        best = 1e18
+        for (ax, ay), (bx, by) in self.segs:
+            dx, dy = bx - ax, by - ay; L2 = dx * dx + dy * dy or 1e-9
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2)); px, py = ax + dx * t - x, ay + dy * t - y
+            d = px * px + py * py
+            if d < best: best = d
+        return math.sqrt(best)
+
+
+def select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, margin, far):
+    """scenery instances -> (near [(part world, name, inst, tier)], far [(part world, name)], barriers [(inst, model)], stats).
+    tier: 0 road / terrain / structure, 1 prop. Hidden instances (flag 0x200) only when one of the event's groups shows them; the BW (reverse)
+    start banner stays hidden (the lap runs forward)."""
+    near, farl, bar = [], [], []
+    st = {'hidden': 0, 'shown': 0, 'near': 0, 'far': 0, 'tiny': 0}
+    for sec in secs:
+        for it in sec['insts']:
+            bb = it['bb']
+            if bb[3] < X0 - far or bb[0] > X1 + far or bb[4] < Y0 - far or bb[1] > Y1 + far: continue
+            key = (sec['id'], it['idx'])
+            on = key in shown
+            if it['flags'] & scenery.HIDDEN and not on: st['hidden'] += 1; continue
+            name, hA, hB, hZ, _r = sec['infos'][it['info']]
+            nu = name.upper()
+            if nu.startswith('SKYDOME') or (on and '_BW_' in nu): continue
+            if on: st['shown'] += 1
+            dx, dy, dz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
+            cx, cy = (bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2
+            d = max(0.0, dist(cx, cy) - math.hypot(dx, dy) / 2)
+            struct_ = on or nu.startswith(STRUCT_PREFIX) or (max(dx, dy) > 12.0 and not nu.startswith('XT_'))
+            if d <= margin and (bb[3] >= X0 and bb[0] <= X1 and bb[4] >= Y0 and bb[1] <= Y1):
+                if struct_: p = byh.get(hA) or byh.get(hB)
+                else:
+                    if max(dx, dy, dz) < 0.8: st['tiny'] += 1; continue
+                    if d <= NEAR_PROP_A: p = byh.get(hA) or byh.get(hB)
+                    elif d <= PROP_R or (dz >= 8.0 and d <= PROP_TALL_R): p = byh.get(hB) or byh.get(hA)
+                    else: continue
+                if p is None: continue
+                w = scenery.place(p, it); w['name'] = p['name']
+                near.append((w, nu, it, 0 if struct_ else 1)); st['near'] += 1
+                if on and 'BARRIER' in nu: bar.append((it, p))
+            elif d <= far and dz >= FAR_MIN_H and nu.startswith(('XB', 'TRN', 'PAN', 'UC')):
+                p = byh.get(hZ) or (byh.get(hB) if not nu.startswith('TRN') else None) or (byh.get(hA) if nu.startswith('XB') else None)
+                if p is None: continue
+                w = scenery.place(p, it); w['name'] = p['name']
+                farl.append((w, nu)); st['far'] += 1
+    return near, farl, bar, st
+
+
+def barrier_walls(bar, ground_q_pts):
+    """race barrier instances -> double-sided collision walls (NFS world space) along the model's long axis, ground - 1 m .. top of the model."""
+    out = []
+    for it, p in bar:
+        (x0, y0, z0), (x1, y1, z1) = p['bmin'], p['bmax']
+        if x1 - x0 < y1 - y0:  # long axis = local y
+            a, b = scenery.local_to_world(it, (x0 + x1) / 2, y0, 0.0), scenery.local_to_world(it, (x0 + x1) / 2, y1, 0.0)
+        else:
+            a, b = scenery.local_to_world(it, x0, (y0 + y1) / 2, 0.0), scenery.local_to_world(it, x1, (y0 + y1) / 2, 0.0)
+        zb = it['pos'][2]
+        A, B, C, D = (a[0], a[1], zb - 1.0), (b[0], b[1], zb - 1.0), (b[0], b[1], zb + z1), (a[0], a[1], zb + z1)
+        out.append(((a[0], a[1]), (b[0], b[1]), (A, B, C, D)))
+    return out
+
+
+def seg_cross(p, q, r, s):
+    """2D segments pq and rs intersect."""
+    def o(a, b, c): return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    d1, d2, d3, d4 = o(r, s, p), o(r, s, q), o(p, q, r), o(p, q, s)
+    return (d1 > 0) != (d2 > 0) and (d3 > 0) != (d4 > 0)
+
+
+class Ground:
+    """drivable ground quads + wall segments of the collision, 8 m grid. height(x, y, ref) = z of the ground quad containing (x, y) closest to ref."""
+    def __init__(self, quads, extra_walls=()):
+        self.g = {}; self.w = {}; self.gq = []; self.walls = []
+        for f, q in quads:
+            xs = [p[0] for p in q]; ys = [p[1] for p in q]
+            if is_wall(q):
+                xy = []
+                for p in q:
+                    if not any(abs(p[0] - a) + abs(p[1] - b) < 1e-3 for a, b in xy): xy.append((p[0], p[1]))
+                if len(xy) < 2: continue
+                zs = [p[2] for p in q]
+                if max(abs(z) for z in zs) >= 126.0:
+                    self._addw(xy[0], xy[1], None)
+                else:
+                    self._addw(xy[0], xy[1], q)      # steep quad: sliced at the probe heights (an arch / sign above the road does not block)
+                continue
+            k = len(self.gq); self.gq.append((f, q))
+            for gx in range(int(min(xs) // 8), int(max(xs) // 8) + 1):
+                for gy in range(int(min(ys) // 8), int(max(ys) // 8) + 1): self.g.setdefault((gx, gy), []).append(k)
+        for a, b, _quad in extra_walls: self._addw(a, b, None)
+
+    def _addw(self, a, b, q):
+        k = len(self.walls); self.walls.append((a, b, q))
+        xs = [a[0], b[0]] + ([p[0] for p in q] if q else []); ys = [a[1], b[1]] + ([p[1] for p in q] if q else [])
+        for gx in range(int(min(xs) // 8), int(max(xs) // 8) + 1):
+            for gy in range(int(min(ys) // 8), int(max(ys) // 8) + 1): self.w.setdefault((gx, gy), []).append(k)
+
+    def height(self, x, y, ref, tol=2.5):
+        best = None
+        for k in self.g.get((int(x // 8), int(y // 8)), ()):
+            f, q = self.gq[k]
+            if not point_in_quad(q, x, y): continue
+            z = quad_z(q, x, y)
+            if abs(z - ref) <= tol and (best is None or abs(z - ref) < abs(best - ref)): best = z
+        return best
+
+    def wall_hit(self, poly, zc):
+        """a wall segment crosses the closed 2D polygon (or lies inside it) at height zc .. zc + 1.2."""
+        cells = set()
+        xs = [p[0] for p in poly]; ys = [p[1] for p in poly]
+        for gx in range(int(min(xs) // 8), int(max(xs) // 8) + 1):
+            for gy in range(int(min(ys) // 8), int(max(ys) // 8) + 1): cells.update(self.w.get((gx, gy), ()))
+        pq = [(p[0], p[1], 0) for p in poly]
+        for k in cells:
+            a, b, q = self.walls[k]
+            segs = [(a, b)] if q is None else [sg for sg in (quad_slice(q, zc + h) for h in (0.3, 0.9)) if sg]
+            for a, b in segs:
+                for i in range(len(poly)):
+                    if seg_cross(a, b, poly[i], poly[(i + 1) % len(poly)]): return True
+                if point_in_quad(pq, a[0], a[1]): return True
+        return False
+
+
+def quad_slice(q, h):
+    """horizontal cross-section of a (steep) quad at height h: the 2D segment between the edge crossings, None when h misses it."""
+    pts = []
+    n = len(q)
+    for i in range(n):
+        a, b = q[i], q[(i + 1) % n]
+        if (a[2] - h) * (b[2] - h) <= 0 and a[2] != b[2]:
+            t = (h - a[2]) / (b[2] - a[2]); pts.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+    if len(pts) < 2: return None
+    return pts[0], pts[-1]
+
+
+def quad_z(q, x, y):
+    """height of the quad's plane at (x, y): barycentric on the triangle (q0, qi, qi+1) containing the point, else the mean."""
+    for i in range(1, len(q) - 1):
+        a, b, c = q[0], q[i], q[i + 1]
+        det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if abs(det) < 1e-9: continue
+        l1 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / det
+        l2 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / det
+        l3 = 1 - l1 - l2
+        if l1 >= -1e-6 and l2 >= -1e-6 and l3 >= -1e-6: return l1 * a[2] + l2 * b[2] + l3 * c[2]
+    return sum(p[2] for p in q) / len(q)
+
+
+CAR_HALF_L, CAR_HALF_W = 2.4, 1.1          # respawn footprint (a little larger than a 350Z: 4.3 x 1.8 m)
+
+
+def respawn_points(pts3, cum, total, ground, step=RSPN_STEP, svals=None, zref=None):
+    """every `step` m along the lap: a spot whose car footprint (heading = the path) lies on flat drivable ground (all 15 probes within 0.2 m of the
+    centre, no curb / median step), crosses no wall and is not raised above the road (medians and sidewalks are curbs above it: among the valid
+    lateral offsets in the road layer the lowest surface wins, then the one closest to the AI path). -> list of (s, x, y, z, heading) NFS space, and
+    the number of samples that needed a fallback (no valid spot within 12 m: the previous point)."""
+    out = []; fails = 0
+    if zref is None: zref = pts3[0][2]
+    svals = list(svals) if svals is not None else [i * step for i in range(int(math.ceil(total / step - 1e-6)))]
+    offs = [0.0] + [k * 0.5 * sg for k in range(1, 25) for sg in (1, -1)]
+    for s in svals:
+        (x, y, z0), _h = point_at(pts3, cum, total, s)
+        (xa, ya, _), _ = point_at(pts3, cum, total, s - 1.0)
+        (xb, yb, _), _ = point_at(pts3, cum, total, s + 1.0)
+        fx, fy = xb - xa, yb - ya; L = math.hypot(fx, fy) or 1.0; fx, fy = fx / L, fy / L
+        nx, ny = -fy, fx
+        layer = ground.height(x, y, zref, 3.0)
+        ref = layer if layer is not None else zref
+        cands = []
+        for o in offs:
+            cx, cy = x + nx * o, y + ny * o
+            zc = ground.height(cx, cy, ref, 1.5)
+            if zc is None: continue
+            ok = True; probe = {}
+            for lf in (-CAR_HALF_L, -CAR_HALF_L / 2, 0.0, CAR_HALF_L / 2, CAR_HALF_L):
+                for ll in (-CAR_HALF_W, 0.0, CAR_HALF_W):
+                    zz = ground.height(cx + fx * lf + nx * ll, cy + fy * lf + ny * ll, zc, 0.8)
+                    if zz is None: ok = False; break
+                    probe[(lf, ll)] = zz
+                if not ok: break
+            if not ok: continue
+            # flat enough: grade <= 25 %, cross slope <= 12 %, every probe within 8 cm of that plane (a curb / median edge is a step)
+            gf = (probe[(CAR_HALF_L, 0.0)] - probe[(-CAR_HALF_L, 0.0)]) / (2 * CAR_HALF_L)
+            gl = (probe[(0.0, CAR_HALF_W)] - probe[(0.0, -CAR_HALF_W)]) / (2 * CAR_HALF_W)
+            if abs(gf) > 0.25 or abs(gl) > 0.12: continue
+            if any(abs(zz - zc - gf * lf - gl * ll) > 0.08 for (lf, ll), zz in probe.items()): continue
+            poly = [(cx + fx * a + nx * b, cy + fy * a + ny * b) for a, b in ((-CAR_HALF_L - 0.3, -CAR_HALF_W - 0.3), (CAR_HALF_L + 0.3, -CAR_HALF_W - 0.3),
+                                                                             (CAR_HALF_L + 0.3, CAR_HALF_W + 0.3), (-CAR_HALF_L - 0.3, CAR_HALF_W + 0.3))]
+            if ground.wall_hit(poly, zc): continue
+            cands.append((o, cx, cy, zc))
+        if cands:
+            zmin = min(c[3] for c in cands)
+            low = [c for c in cands if c[3] <= zmin + 0.12]
+            o, cx, cy, zc = min(low, key=lambda c: abs(c[0]))
+            out.append((s, cx, cy, zc, math.atan2(fx, fy))); zref = zc
+        else:
+            fails += 1
+            if out: out.append((s,) + out[-1][1:])
+            else: out.append((s, x, y, ref, math.atan2(fx, fy)))
+    return out, fails
+
+
+def marker_model(root):
+    """GLOBAL/InGameCommon.bun MARKER_DIRECTION_AID (model local, NFS axes) + its raw TPKs, or (None, [])."""
+    try:
+        b = open(find_dir(root, 'GLOBAL', 'InGameCommon.bun'), 'rb').read()
+    except (OSError, FileNotFoundError):
+        return None, []
+    p = next((q for q in ug2geom.parse(b) if q['name'] == MARKER_MODEL and q['verts'] and q['idx']), None)
+    try: packs = tpk.read_raw_packs(b)
+    except Exception: packs = []        # noqa: BLE001
+    return p, packs
+
+
+def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R):
     reg, ev = spec[0].upper(), spec[1:]
-    tdir = find_dir(root, 'TRACKS')
     pb = open(find_dir(root, 'TRACKS', 'ROUTESL4R' + reg, 'Paths%s.bin' % ev), 'rb').read()
     nodes = trackdata.path_order(trackdata.path_segments_buf(pb))
     if not nodes or len(nodes) < 4: raise RuntimeError("event %s: no path nodes" % spec)
     buf = open(find_dir(root, 'TRACKS', 'STREAML4R%s.BUN' % reg), 'rb').read()
     progress('parse', 0, 1)
     parts = ug2geom.parse(buf); progress('parse', 1, 1)
+    byh = {}
+    for p in parts:
+        if p['verts'] and p['idx']: byh.setdefault(p['hash'], p)
+    secs = scenery.sections(buf)
+    try: grp, _n = scenery.groups(open(find_dir(root, 'TRACKS', 'L4R%s.BUN' % reg), 'rb').read())
+    except (OSError, FileNotFoundError): grp = {}
+    shown = scenery.event_shown(grp, ev)
     xs = [a for a, b in nodes]; ys = [b for a, b in nodes]
     X0, X1, Y0, Y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
     quads = [q for q in trackdata.collision_quads(buf) if any(X0 - 20 < p[0] < X1 + 20 and Y0 - 20 < p[1] < Y1 + 20 for p in q[1])]
+    # collision WALLS with a non-zero low flag byte belong to the race barriers of SOME event (L4RA: 1,759 steep quads, 48 ids, duplicated per
+    # event, across side streets and through intersections of other events' routes). The id -> event map is not decoded: drop them all and wall
+    # the current event's own barrier instances instead (barrier_walls).
+    n_ev_walls = sum(1 for f, q in quads if f & 0xFF and is_wall(q))
+    quads = [(f, q) for f, q in quads if not (f & 0xFF and is_wall(q))]          # (L4RC stadium GROUND quads carry ids 6..11 too: kept)
     ground_q = [(f, q) for f, q in quads if not is_wall(q)]
     gpts = [(sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4, sum(p[2] for p in q) / 4) for f, q in ground_q]
-    # path heights (continuity from the start graphic or the highest surface)
+    dist = PathDist(nodes, far)
+    near, farl, bar, ist = select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, margin, far)
     sel = []
-    for p in parts:
-        if not p['verts'] or not p['idx']: continue
-        w = trackdata.world_part(p); px = [v[0] for v in w['verts']]; py = [v[1] for v in w['verts']]; pz = [v[2] for v in w['verts']]
-        if max(px) - min(px) > 3000 or max(py) - min(py) > 3000: continue
-        if max(px) < X0 or min(px) > X1 or max(py) < Y0 or min(py) > Y1: continue
-        w['zr'] = (min(pz), max(pz)); w['xy'] = (min(px), max(px), min(py), max(py)); sel.append(w)
+    for w, nu, it, tier in near:
+        px = [v[0] for v in w['verts']]; py = [v[1] for v in w['verts']]; pz = [v[2] for v in w['verts']]
+        w['zr'] = (min(pz), max(pz)); w['xy'] = (min(px), max(px), min(py), max(py)); w['tier'] = tier; sel.append(w)
     sfn = (ev + '_STARTFINGRAPHIC', 'ZPM_' + ev + '_FW_STARTFINGRAPHIC')       # L4RC '4301_...', city events 'ZPM_<ev>_FW_...' (forward)
     sf = next((w for w in sel if w['name'].upper() in sfn), None)
     prev = sf['zr'][0] if sf else None
@@ -510,14 +792,28 @@ def build_track(root, spec, max_px=256, margin=80.0):
     (sx, sy, sz), _h = point_at(pts3, cum, total, s_line)
     O = (sx, sy, sz)
     # textures: stream TPKs + LOC4DYNTEX (compressed) + InGameCommon / GLOBALB raw TPKs
-    keys = set(s for w in keep for s in w['slots'])
+    marker, mpacks = marker_model(root)
     packs = tpk.read_raw_packs(buf)
     try: packs += tpk.read_pack(open(find_dir(root, 'TRACKS', 'LOC4DYNTEX.BIN'), 'rb').read())
     except (OSError, FileNotFoundError, ValueError): pass
-    for f in (('GLOBAL', 'InGameCommon.bun'), ('GLOBAL', 'GLOBALB.BUN')):
-        try: packs += tpk.read_raw_packs(open(find_dir(root, *f), 'rb').read())
-        except (OSError, FileNotFoundError): pass
-    # sky: the stream's SKYDOME with the night textures (UG2 races at night; the exe names SKY_NIGHT_A / _CAP next to sunrise / sunset)
+    packs += mpacks
+    try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read())
+    except (OSError, FileNotFoundError): pass
+    # per texture size limit + shrink category: 0 road / terrain (max_px), 1 structures (max_px), 2 props (max_px / 2), 3 far ring only (max_px / 4),
+    # sky 512 and the marker 128 never shrink. The atlas (RGBA32 + 3 mips) gets what the geometry leaves of PACK_BUDGET; categories shrink
+    # in the order far -> props -> structures -> road until it fits.
+    lim = {}; cat = {}
+    def want(k, px, c):
+        if lim.get(k, 0) < px: lim[k] = px
+        cat[k] = min(cat.get(k, 9), c)
+    for w in keep:
+        nm = w['name'].upper()
+        c = 0 if nm.startswith(('TRN', 'TEMP', 'ZPM')) else (1 if w['tier'] == 0 else 2)
+        for k in w['slots']: want(k, max_px if c < 2 else max(16, max_px // 2), c)
+    for w, _nu in farl:
+        for k in w['slots']: want(k, max(16, max_px // 4), 3)
+    if marker is not None:
+        for k in marker['slots']: want(k, 128, -1)
     sky = next((trackdata.world_part(p) for p in parts if p.get('name') == 'SKYDOME' and p['verts'] and p['idx']), None)
     keymap = {}
     if sky is not None:
@@ -528,12 +824,26 @@ def build_track(root, spec, max_px=256, margin=80.0):
         for k in sky['slots']:
             n = SKY_NIGHT.get(names.get(k, ''), None)
             if n and n in byname: keymap[k] = byname[n]
-        keys |= set(keymap.get(k, k) for k in sky['slots'])
+        for k in sky['slots']: want(keymap.get(k, k), 512, -1)
     cls = {}
-    texs, skip = texture_set(packs, keys, max_px, 'textures', cls)
+    texs, skip = texture_set(packs, set(lim), max_px, 'textures', cls)
+    if os.environ.get('NFSU2_ATLAS_DEBUG'):
+        import collections as _c
+        dd = _c.Counter((cat.get(k), min(lim[k], max(t[0], t[1]))) for k, t in texs.items())
+        print('atlas debug', sorted(dd.items()), file=sys.stderr)
     progress('atlas', 0, 1)
-    big = {k: 512 for k, c in cls.items() if c == CL_SKY}
-    W, H, levels, rects = pack_atlas(texs, max_px, big=big)
+    geo_bytes = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w in keep) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl) \
+        + len(quads) * (4 * 44 + 2 * 12) + (len(sky['verts']) * 44 if sky else 0) + 300000
+    max_h = 2048
+    while max_h > 256 and geo_bytes + 2048 * max_h * 4 * 4 // 3 > PACK_BUDGET: max_h -= 256
+    shrink = None
+    for sch in ATLAS_SHRINK:
+        big = {k: (v if cat.get(k, 0) < 0 else max(8, v // sch[cat.get(k, 0)])) for k, v in lim.items()}
+        try:
+            W, H, levels, rects = pack_atlas(texs, max_px, big=big, max_w=2048, max_h=max_h); shrink = sch; break
+        except AtlasFull:
+            continue
+    if shrink is None: raise AtlasFull("track textures do not fit a 2048 x %d atlas" % max_h)
     progress('atlas', 1, 1)
     g = Geo()
     emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
@@ -542,37 +852,70 @@ def build_track(root, spec, max_px=256, margin=80.0):
     if sky is not None:
         m = sky['matrix']; sc = (m[12], m[13], m[14])
         emit_world_parts(g, [sky], rects, skip, ROLE_SKY, recentre=sc, classes={k: CL_SKY for k in cls}, keymap=keymap)
+    fparts = [w for w, _nu in farl]
+    far_role = lambda c: ROLE_FAR_ADD if c == CL_ADD else (-1 if c in (CL_BLEND, CL_SKY) else ROLE_FAR)
+    emit_world_parts(g, fparts, rects, skip, ROLE_FAR, recentre=O, classes=cls, role_of=far_role)
+    emit_world_parts(g, fparts, rects, skip, ROLE_FAR_ADD, recentre=O, classes=cls, role_of=far_role)
+    if marker is not None:
+        emit_world_parts(g, [marker], rects, skip, ROLE_MARKER, classes=cls, role_of=lambda c: ROLE_MARKER)
+    walls = barrier_walls(bar, gpts)
+    on_path = [wl for wl in walls if any(seg_cross(wl[0], wl[1], nodes[i], nodes[(i + 1) % len(nodes)]) for i in range(len(nodes)))]
+    walls = [wl for wl in walls if wl not in on_path]
     gt, wt = collision_tris(quads, gpts)
+    for _a, _b, (A, B, C, D) in walls: wt += [(A, B, C), (A, C, D), (A, C, B), (A, D, C)]
     g.begin(ROLE_COLLIDE)
-    for tri_ in gt + wt:
+    vid = {}
+    def cv(p):
+        k = (round(p[0], 3), round(p[1], 3), round(p[2], 3))
+        if k not in vid: vid[k] = g.vert(conv(p[0] - O[0], p[1] - O[1], p[2] - O[2]))
+        return vid[k]
+    nw = len(gt)
+    for i, tri_ in enumerate(gt + wt):
         P = [conv(p[0] - O[0], p[1] - O[1], p[2] - O[2]) for p in tri_]
         # ground: face up in Unity (cross(b-a, c-a).y > 0 with Unity's clockwise front face -> normal = cross(c-a, b-a)) ; walls keep both orders
         a, b, c = P
         ny = (c[2] - a[2]) * (b[0] - a[0]) - (c[0] - a[0]) * (b[2] - a[2])
-        ia = g.vert(a); ib = g.vert(b); ic = g.vert(c)
-        if tri_ in wt or ny >= 0: g.tri(ia, ib, ic)
+        ia = cv(tri_[0]); ib = cv(tri_[1]); ic = cv(tri_[2])         # shared vertices (nfsu2pack-3: 3x smaller collision section)
+        if ia == ib or ib == ic or ia == ic: continue
+        if i >= nw or ny >= 0: g.tri(ia, ib, ic)
         else: g.tri(ia, ic, ib)
     g.end()
     path = array.array('f')
     for (x, y, z), c in zip(pts3, cum):
         u = conv(x - O[0], y - O[1], z - O[2]); path.extend((u[0], u[1], u[2], c))
+    progress('respawn', 0, 1)
+    gr = Ground(quads, walls)
+    rsp, rfail = respawn_points(pts3, cum, total, gr)
+    rspn = array.array('f')
+    for s, x, y, z, hd in rsp:
+        u = conv(x - O[0], y - O[1], z - O[2]); du = conv(math.sin(hd), math.cos(hd), 0.0)
+        rspn.extend((s, u[0], u[1], u[2], math.atan2(du[0], du[2])))
+    progress('respawn', 1, 1)
     (bx, by, bz), hdg = point_at(pts3, cum, total, s_line - 8.0)
     st = conv(bx - O[0], by - O[1], bz - O[2])
     # heading in Unity: direction (dx_u, dz_u) = conv(dx, dy, 0) = (-dy, 0, dx) -> yaw = atan2(dx_u, dz_u)
     (p1, _), (p2, _) = point_at(pts3, cum, total, s_line - 9.0), point_at(pts3, cum, total, s_line - 7.0)
     du = conv(p2[0] - p1[0], p2[1] - p1[1], 0.0); yaw = math.atan2(du[0], du[2])
+    # the start pose: 8 m before the line, moved like a respawn point off a median / island onto flat road
+    sp, sfail = respawn_points(pts3, cum, total, gr, svals=[(s_line - 8.0) % total], zref=bz)
+    if not sfail: st = conv(sp[0][1] - O[0], sp[0][2] - O[1], sp[0][3] - O[2])
     trak = [st[0], st[1], st[2], yaw, total, s_line, O[0], O[1], O[2], float(len(pts3)), float(len(quads)), float(len(keep)), 0, 0, 0, 0]
     mapt = None
     try:
         mapt = track_map(open(find_dir(root, 'TRACKS', 'TRACKMAP%s.BIN' % ev), 'rb').read(), pts3, O)
     except (OSError, FileNotFoundError, ValueError, IndexError):
         pass
+    roles = lambda r: sum(m[3] for m in g.meshes if m[4] == r) // 3
     return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'path': path, 'trak': trak, 'name': 'L4R%s event %s' % (reg, ev), 'mapt': mapt,
-            'stats': {'tris': len(g.idx) // 3, 'render_tris': g.meshes[0][3] // 3 if g.meshes else 0, 'collide_tris': len(gt) + len(wt),
-                      'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': len(texs), 'atlas': '%dx%d' % (W, H), 'objects': len(keep),
+            'rspn': rspn,
+            'stats': {'tris': len(g.idx) // 3, 'render_tris': roles(ROLE_WORLD), 'collide_tris': len(gt) + len(wt),
+                      'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': len(texs), 'missing_textures': len(set(lim) - set(texs) - skip),
+                      'atlas': '%dx%d' % (W, H), 'atlas_shrink': list(shrink), 'geo_estimate_mb': round(geo_bytes / 1048576, 1), 'objects': len(keep),
+                      'instances': ist, 'event_walls_dropped': n_ev_walls, 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
                       'dropped_roof': dropped, 'nodes': len(pts3), 'lap_m': round(total, 1), 'start_line_m': round(s_line, 1),
-                      'start_found': sf is not None, 'sky': sky is not None, 'add_tris': sum(m[3] for m in g.meshes if m[4] == ROLE_ADD) // 3,
-                      'blend_tris': sum(m[3] for m in g.meshes if m[4] == ROLE_BLEND) // 3, 'map_fit': round(mapt[3][6], 3) if mapt else None}}
+                      'start_found': sf is not None, 'sky': sky is not None, 'add_tris': roles(ROLE_ADD), 'blend_tris': roles(ROLE_BLEND),
+                      'far_tris': roles(ROLE_FAR) + roles(ROLE_FAR_ADD), 'marker_tris': roles(ROLE_MARKER),
+                      'respawn_points': len(rsp), 'respawn_fallbacks': rfail, 'map_fit': round(mapt[3][6], 3) if mapt else None}}
 
 
 def track_map(b, pts3, O, size=256):
@@ -668,13 +1011,15 @@ def encode(pk, spec):
     sec = []
     name = (spec + "\n" + pk.get('name', '')).encode('utf-8')
     sec.append((b'NAME', name, len(name)))
-    mb = bytearray(); xb = bytearray(); nx = 0
+    mb = bytearray(); xb = bytearray(); x2 = bytearray()
     for fv, vc, fi, ic, role, flags, org, tag in g.meshes:
         rec = struct.pack('<6i3fi2i', fv, vc, fi, ic, role, flags, org[0], org[1], org[2], tag, 0, 0)
         if role <= ROLE_COLLIDE: mb += rec
-        else: xb += rec; nx += 1
+        elif role <= ROLE_SKY: xb += rec
+        else: x2 += rec
     sec.append((b'MESH', bytes(mb), len(mb) // 48))
-    if nx: sec.append((b'XMSH', bytes(xb), nx))
+    if xb: sec.append((b'XMSH', bytes(xb), len(xb) // 48))
+    if x2: sec.append((b'XMS2', bytes(x2), len(x2) // 48))
     V = g.nverts()
     sec.append((b'VPOS', g.pos.tobytes(), V)); sec.append((b'VUV0', g.uv.tobytes(), V)); sec.append((b'VREC', g.rect.tobytes(), V))
     sec.append((b'VCOL', bytes(g.col), V))
@@ -687,6 +1032,12 @@ def encode(pk, spec):
     if 'phys' in pk: sec.append((b'PHYS', array.array('f', pk['phys']).tobytes(), len(pk['phys'])))
     if 'path' in pk: sec.append((b'PATH', pk['path'].tobytes(), len(pk['path']) // 4))
     if 'trak' in pk: sec.append((b'TRAK', array.array('f', pk['trak']).tobytes(), 16))
+    if pk.get('rspn'): sec.append((b'RSPN', pk['rspn'].tobytes(), len(pk['rspn']) // 5))
+    if pk.get('paints'):
+        pl, dflt = pk['paints']
+        pb = b''.join(struct.pack('<24s8B', p['name'].encode('latin1')[:23], p['rgb'][0], p['rgb'][1], p['rgb'][2], p['type'],
+                                  *(p['rgb2'] or (0, 0, 0)), (1 if p['rgb2'] else 0) | (2 if i == dflt else 0) | (p['level'] << 4)) for i, p in enumerate(pl))
+        sec.append((b'PNTL', pb, len(pl)))
     if pk.get('mapt'):
         w, h, img, mm = pk['mapt']
         sec.append((b'MAPT', struct.pack('<2i', w, h) + img + array.array('f', mm).tobytes(), 1))
@@ -717,14 +1068,16 @@ def decode(b):
         secs[tag.decode('latin1')] = (o, s, c)
     for t in ('NAME', 'MESH', 'VPOS', 'VUV0', 'VREC', 'VCOL', 'IDX '):
         if t not in secs: raise ValueError("section %s missing" % t)
-    V = secs['VPOS'][2]; I = secs['IDX '][2]; M = secs['MESH'][2]; X = secs.get('XMSH', (0, 0, 0))[2]
+    V = secs['VPOS'][2]; I = secs['IDX '][2]; M = secs['MESH'][2]; X = secs.get('XMSH', (0, 0, 0))[2]; X2 = secs.get('XMS2', (0, 0, 0))[2]
     exp = {'VPOS': V * 12, 'VUV0': V * 8, 'VREC': V * 16, 'VCOL': V * 4, 'IDX ': I * 4, 'MESH': M * 48}
     if 'VNRM' in secs: exp['VNRM'] = V * 12
     if 'VFLG' in secs: exp['VFLG'] = V * 4
     if 'XMSH' in secs: exp['XMSH'] = X * 48
+    if 'XMS2' in secs: exp['XMS2'] = X2 * 48
     for t, sz in exp.items():
-        if secs[t][1] != sz or (t not in ('IDX ', 'MESH', 'XMSH') and secs[t][2] != V): raise ValueError("section %s size" % t)
-    recs = [(secs['MESH'][0] + 48 * i, range(6)) for i in range(M)] + [(secs['XMSH'][0] + 48 * i, range(6, 9)) for i in range(X)]
+        if secs[t][1] != sz or (t not in ('IDX ', 'MESH', 'XMSH', 'XMS2') and secs[t][2] != V): raise ValueError("section %s size" % t)
+    recs = [(secs['MESH'][0] + 48 * i, range(6)) for i in range(M)] + [(secs['XMSH'][0] + 48 * i, range(6, 9)) for i in range(X)] \
+        + [(secs['XMS2'][0] + 48 * i, range(9, 12)) for i in range(X2)]
     for i, (ro, roles) in enumerate(recs):
         fv, vc, fi, ic, role = struct.unpack_from('<5i', b, ro)
         if fv < 0 or vc < 0 or fv + vc > V or fi < 0 or ic < 0 or fi + ic > I or ic % 3 or role not in roles: raise ValueError("mesh %d out of range" % i)
@@ -739,9 +1092,15 @@ def decode(b):
             o, sz, _c = secs[t]; w, h = struct.unpack_from('<2i', b, o)
             if not (8 <= w <= 2048 and 8 <= h <= 2048) or sz != 8 + w * h * 4 + extra: raise ValueError("%s size" % t)
     if 'HUDR' in secs and secs['HUDR'][1] != secs['HUDR'][2] * 40: raise ValueError("HUDR size")
+    if 'PNTL' in secs and (secs['PNTL'][1] != secs['PNTL'][2] * 32 or secs['PNTL'][2] < 1): raise ValueError("PNTL size")
+    if 'RSPN' in secs and (secs['RSPN'][1] != secs['RSPN'][2] * 20 or secs['RSPN'][2] < 1): raise ValueError("RSPN size")
     if kind == KIND_TRACK:
         if 'PATH' not in secs or 'TRAK' not in secs or secs['PATH'][2] < 4 or secs['PATH'][1] != secs['PATH'][2] * 16: raise ValueError("track without PATH/TRAK")
     return {'kind': kind, 'sections': secs, 'vertices': V, 'indices': I, 'meshes': M, 'size': len(b)}
+
+
+def secs_count(b, tag):
+    return decode(b)['sections'][tag][2]
 
 
 def summary(b):
@@ -749,6 +1108,9 @@ def summary(b):
     o, sz, _ = s['NAME']; out['name'] = b[o:o + sz].decode('utf-8')
     out['mesh_roles'] = [struct.unpack_from('<5i', b, s['MESH'][0] + 48 * i)[4] for i in range(d['meshes'])]
     if 'XMSH' in s: out['extra_roles'] = [struct.unpack_from('<5i', b, s['XMSH'][0] + 48 * i)[4] for i in range(s['XMSH'][2])]
+    if 'XMS2' in s: out['extra2_roles'] = [struct.unpack_from('<5i', b, s['XMS2'][0] + 48 * i)[4] for i in range(s['XMS2'][2])]
+    if 'PNTL' in s: out['paints'] = secs_count(b, 'PNTL')
+    if 'RSPN' in s: out['respawn_points'] = secs_count(b, 'RSPN')
     if 'PHYS' in s: out['phys'] = list(struct.unpack_from('<%df' % PHYS_COUNT, b, s['PHYS'][0]))
     if 'TRAK' in s: out['trak'] = list(struct.unpack_from('<16f', b, s['TRAK'][0]))
     return out
