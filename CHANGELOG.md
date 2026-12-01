@@ -2,6 +2,16 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.7 (beta channel test build)
+
+- Need for Speed Underground 2 (test): car look fixes - wheels sit on the right mounts and follow the body height, dark reflective window glass, a soft shadow under the car, licence plate and exhaust tips in place. Car packs rebuild once.
+- Need for Speed Underground 2 (test): support for the ghost cars of other players in multiplayer races.
+- Need for Speed Underground 2 (test): the career data (events, prizes, car unlocks, part prices) is read from your own install.
+- Need for Speed Underground 2 (test): several packs travel in one download, so rooms, tracks and cars load faster; every race event of the game is available as a track.
+- Ragnarok Online (test): spell effects use less texture memory.
+- Save backup / import (experimental): see the README.
+- Beta only: Stable installs stay on stable (v0.9.65).
+
 ## 0.9.67-beta.6 (beta channel test build)
 
 - Need for Speed Underground 2 (test): cars look like in the game - textured grille, badges, door handles, tyres, rims and lights, glossy paint with clear coat, metallic flakes and pearl colours. Every NFS car pack rebuilds once.
