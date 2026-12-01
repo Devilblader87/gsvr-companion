@@ -43,6 +43,13 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
        b2 (2nd colour), u8 flags (bit 0 has 2nd colour, bit 1 = the car's default paint (preset ride), bits 4-5 upgrade level)}   count = n
  GRID / RACE / RSPD  track only (lane nfs-race, nfsu2pack-3 additive: older loaders skip them): start grid, event / race header, AI speed per PATH node
        (layout + sources in tools/nfsu2_race.py)
+ CATL / XMS3 / PNTM  car only (nfsu2pack-5 carlook, docs/carlook.md; older loaders skip the tags, older shaders ignore the new VREC / VFLG values):
+       CATL = the car's own textures (same layout as ATLS: i32 w, h, mips, RGBA32 levels; skin overlay, badging, tyre, light lenses, chrome ...);
+       VREC on car vertices = the CATL rect (non-paint: x >= 0 as before; PAINT vertices: x = -1 - rect x, so x < 0 still means paint; (-1, 0, 0, 0)
+       = paint without texture); car VFLG [1] bit 0 = alpha cut-out texture, [2] / [3] = envmap min / range x 100 of the submesh's light material
+       (GLOBALB 0x135200; 0 / 0 = class default), class 7 = decal; XMS3 = extra MESH records, role 12 car decals (badges, alpha blended, same
+       vertex / index arrays); PNTM = per PNTL paint 12 f32 (cartex.paint_params: grazing rgb, facing rgb, env min, env range, env power, flake,
+       spec power, 0) from the paint's light material.
  TUNE  tune pack only (kind 4, nfsu2pack-4, docs/tuning.md): garage options of one car, n x 48 B {char[24] name, u8 cat (1 rim, 2 spoiler, 3 neon), u8 level
        (0 stock, 1..3 upgrade level), u8 flags (bit 0 = the stock option, bit 1 = pulsing neon), u8 inch (rim size), i32 meshA, i32 meshB (indices into MESH,
        -1 = none; rim: A = left hand wheel, B = right hand wheel, both hub-local like the car pack's role 2; spoiler: A), u8 r, g, b, 0 (neon colour / 0),
@@ -56,17 +63,20 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
 """
 import array, json, math, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning          # noqa: E402
+import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex          # noqa: E402
 
-VERSION = "nfsu2pack-4"
+VERSION = "nfsu2pack-5"
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
 ROLE_BODY, ROLE_GLASS, ROLE_WHEEL, ROLE_WORLD, ROLE_TURNTABLE, ROLE_COLLIDE = 0, 1, 2, 3, 4, 5
 ROLE_ADD, ROLE_BLEND, ROLE_SKY = 6, 7, 8          # XMSH only (an old loader rejects roles > 5 in MESH)
 ROLE_FAR, ROLE_FAR_ADD, ROLE_MARKER = 9, 10, 11  # XMS2 only (nfsu2pack-3; nfsu2pack-2 loaders reject roles > 8 in XMSH)
+ROLE_DECAL = 12                                  # XMS3 only (nfsu2pack-5 carlook; nfsu2pack-3/-4 loaders reject roles > 11 in XMS2)
 CL_OPAQUE, CL_CUTOUT, CL_MASK, CL_ADD, CL_BLEND, CL_SKY = 0, 1, 2, 3, 4, 5
-CAR_SOLID, CAR_PAINT, CAR_HEAD, CAR_BRAKE, CAR_METAL, CAR_GLASS, CAR_TYRE = 0, 1, 2, 3, 4, 5, 6
+CAR_SOLID, CAR_PAINT, CAR_HEAD, CAR_BRAKE, CAR_METAL, CAR_GLASS, CAR_TYRE, CAR_DECAL = 0, 1, 2, 3, 4, 5, 6, 7
+CAR_ATLAS_PX, CAR_SKIN_PX, CAR_MIPS = 256, 512, 5
+PAINT_PARAMS = 12
 CAR_CLASS = {'HEADLIGHT': CAR_HEAD, 'HEADLIGHTGLASS': CAR_HEAD, 'HEADLIGHTREFLECTOR': CAR_HEAD, 'BRAKELIGHT': CAR_BRAKE, 'BRAKELIGHTGLASS': CAR_BRAKE,
              'CHROME': CAR_METAL, 'MAGCHROME': CAR_METAL, 'ALUMINUM': CAR_METAL, 'MAGSILVER': CAR_METAL, 'EXHAUST_TIP': CAR_METAL, 'MIRROR': CAR_METAL,
              'USER_RIMS': CAR_METAL, 'MAGGUNMETAL': CAR_METAL, 'RUBBER': CAR_TYRE}
@@ -110,7 +120,7 @@ class Geo:
         self._open = [len(self.pos) // 3, 0, len(self.idx), 0, role, flags, origin, tag]
 
     def vert(self, p, uv=(0.0, 0.0), rect=(0.0, 0.0, 0.0, 0.0), rgba=(255, 255, 255, 255), n=(0.0, 1.0, 0.0), flg=0):
-        self.pos.extend(p); self.uv.extend(uv); self.rect.extend(rect); self.col.extend(bytes(rgba)); self.nrm.extend(n); self.flg.extend((flg, 0, 0, 0))
+        self.pos.extend(p); self.uv.extend(uv); self.rect.extend(rect); self.col.extend(bytes(rgba)); self.nrm.extend(n); self.flg.extend((flg, 0, 0, 0) if isinstance(flg, int) else bytes(flg))
         return len(self.pos) // 3 - 1 - self._open[0]
 
     def tri(self, a, b, c):
@@ -275,6 +285,21 @@ def phys_values(rec):
     return P, order
 
 
+def car_texture_keys(items, tx):
+    """texture keys (cartex) of the body / wheel / brake submeshes that are drawn textured (glass stays untextured)."""
+    keys = set()
+    for p, role in items:
+        for si, (cnt, texi, mati, start) in enumerate(p['subs']):
+            name = carparts.mat_of(p, si)
+            _rgb, _a, kind = carparts.mat_style(name, (0, 0, 0))
+            if kind == 'glass': continue
+            if kind == 'skip' and name != 'DECAL': continue
+            slot = p['slots'][texi] if texi < len(p['slots']) else None
+            k = tx.key_for(slot, name) if slot is not None else None
+            if k is not None: keys.add(k)
+    return keys
+
+
 def build_car(root, cid, paint=(200, 20, 30)):
     car = cid.upper()
     items, _m = carparts.build(root, car, paint)
@@ -282,59 +307,99 @@ def build_car(root, cid, paint=(200, 20, 30)):
     P, order = phys_values(rec)
     g = Geo()
     body = [(p, r) for p, r in items if r in ('body', 'brake')]
-    wheels = [p for p, r in items if r == 'wheel']
+    ow = carparts.own_wheels(ug2geom.parse(open(find_dir(root, 'CARS', car, 'GEOMETRY.BIN'), 'rb').read()), car)
+    try: gb = open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
+    except (OSError, FileNotFoundError): gb = b''
+    # carlook (nfsu2pack-5, docs/carlook.md): the car's own textures in a car atlas (CATL), per-vertex rects in VREC (paint: x = -1 - rect x),
+    # light-material envmap levels in VFLG [2] / [3], badges as decal mesh (XMS3 role 12), paint material params (PNTM)
+    tx = cartex.CarTextures.load(root, car, find_dir, gb)
+    lmats = cartex.materials(gb) if gb else {}
+    wheel_items = [(ow['front_wheel'], 'wheel')] + ([(ow['rear_wheel'], 'wheel')] if ow['rear_wheel'] is not ow['front_wheel'] else [])
+    keys = car_texture_keys(body + [(q, r) for q, r in wheel_items if q is not None], tx)
+    texs, cut = {}, set()
+    for k in sorted(keys, key=str):
+        try: texs[k] = tx.rgba(k)
+        except Exception:          # noqa: BLE001 - an undecodable texture is drawn untextured
+            continue
+        if tx.cutout(k): cut.add(k)
+    catl, rects = None, {}
+    if texs:
+        W, H, levels, rects = pack_atlas(texs, CAR_ATLAS_PX, mips=CAR_MIPS, big={cartex.SKIN: CAR_SKIN_PX}, max_w=2048, max_h=2048)
+        catl = (W, H, levels)
+    tc = {'tex': tx, 'rects': rects, 'cut': cut, 'mats': lmats}
     # opaque + glass of the body
     for want_glass in (False, True):
         g.begin(ROLE_GLASS if want_glass else ROLE_BODY)
         for p, role in body:
-            emit_car_part(g, p, role, paint, want_glass, (0.0, 0.0, 0.0))
+            emit_car_part(g, p, role, paint, want_glass, (0.0, 0.0, 0.0), tc)
         g.end()
     # wheels: hub-local (rebuild the part at the origin; carparts.build placed it at the mount)
-    ow = carparts.own_wheels(ug2geom.parse(open(find_dir(root, 'CARS', car, 'GEOMETRY.BIN'), 'rb').read()), car)
     for i, m in enumerate(order):
         wp = ow['front_wheel'] if m['front'] else ow['rear_wheel']
         if wp is None: continue
         q = carparts.xform_part(wp, (0.0, 0.0, 0.0), not m['left'])
         x, y, _z = m['pos']; o = conv(x, y, m['radius'])
         g.begin(ROLE_WHEEL, o, i)
-        emit_car_part(g, q, 'wheel', paint, False, (0.0, 0.0, 0.0))
+        emit_car_part(g, q, 'wheel', paint, False, (0.0, 0.0, 0.0), tc)
         g.end()
+    # badges / logos (DECAL submeshes, DXT3 alpha): alpha-blended over the body (old loaders never see XMS3)
+    g.begin(ROLE_DECAL)
+    for p, role in body:
+        emit_car_part(g, p, role, paint, False, (0.0, 0.0, 0.0), tc, decal=True)
+    g.end()
     name = "%s %s" % (globalb_dump.parse(rec)['make'].title(), car)
     hud = hud_atlas(root)
-    pl = None
+    pl = None; pm = None
     try:
-        gb = open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
         db = paints.PartDB(gb); plist = paints.body_paints(gb, db)
         if plist:
             dflt, preset = paints.default_paint(gb, car, plist, db); pl = (plist, dflt)
+            pm = [cartex.paint_params(lmats.get(p['material'])) for p in plist]
     except (OSError, FileNotFoundError, KeyError, struct.error, IndexError):
-        pl = None
-    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'hud': hud, 'paints': pl,
+        pl = None; pm = None
+    dec = sum(m[3] for m in g.meshes if m[4] == ROLE_DECAL) // 3
+    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'hud': hud, 'paints': pl, 'pntm': pm, 'catl': catl,
             'stats': {'tris': len(g.idx) // 3, 'wheels': len(order), 'hud': len(hud[3]) if hud else 0, 'paints': len(pl[0]) if pl else 0,
+                      'car_textures': len(texs), 'car_atlas': ('%dx%d' % catl[:2]) if catl else None, 'decal_tris': dec,
+                      'skin': cartex.SKIN in texs,
                       'default_paint': ('%s %s (%s)' % (pl[0][pl[1]]['name'], pl[0][pl[1]]['rgb'], preset or 'first gloss')) if pl else None}}
 
 
-def emit_car_part(g, p, role, paint, want_glass, off):
+def emit_car_part(g, p, role, paint, want_glass, off, tc=None, decal=False):
+    """tc None = the pre-carlook output (untextured, VFLG [1..3] 0: tune packs); decal = only the DECAL submeshes (badges) with their texture."""
     V = p['verts']; remap = {}
     for si, (cnt, texi, mati, start) in enumerate(p['subs']):
         name = carparts.mat_of(p, si)
         rgb, alpha, kind = carparts.mat_style(name, paint)
-        if kind == 'skip': continue
+        if decal:
+            if name != 'DECAL' or tc is None: continue
+        elif kind == 'skip': continue
         if role in ('wheel', 'brake') and name in ('PLAINNOTHING', 'WHEELBLUR'): continue
         if (kind == 'glass') != want_glass: continue
+        rect = (0.0, 0.0, 0.0, 0.0); fl = CAR_PAINT if kind == 'paint' else CAR_CLASS.get(name, CAR_GLASS if kind == 'glass' else CAR_SOLID)
+        flg = fl
+        if tc is not None:
+            slot = p['slots'][texi] if texi < len(p['slots']) else None
+            k = tc['tex'].key_for(slot, name) if (slot is not None and kind != 'glass') else None
+            r = tc['rects'].get(k) if k is not None else None
+            if decal and r is None: continue
+            if r is not None: rect = r
+            emin, erng = cartex.env_bytes(tc['mats'].get(name))
+            if decal: fl = CAR_DECAL
+            flg = (fl, 1 if (k in tc['cut']) else 0, emin, erng)
+        if kind == 'paint': rect = (-1.0 - rect[0], rect[1], rect[2], rect[3]) if rect[2] > 0 else (-1.0, 0.0, 0.0, 0.0)
+        # vertex colour stays the MAT colour (old shaders draw it; the carlook shader takes the texture where the rect is set)
+        col = (255, 255, 255, 255) if (kind == 'paint' or decal) else (rgb[0], rgb[1], rgb[2], int(alpha * 255))
         ix = p['idx']; remap.clear()
         for t in range(start, start + cnt - 2, 3):
             a, b, c = ix[t], ix[t + 1], ix[t + 2]
             if a == b or b == c or a == c: continue
             out = []
-            for k in (a, b, c):
-                if k not in remap:
-                    v = V[k]
-                    rect = (-1.0, 0.0, 0.0, 0.0) if kind == 'paint' else (0.0, 0.0, 0.0, 0.0)
-                    col = (255, 255, 255, 255) if kind == 'paint' else (rgb[0], rgb[1], rgb[2], int(alpha * 255))
-                    fl = CAR_PAINT if kind == 'paint' else CAR_CLASS.get(name, CAR_GLASS if kind == 'glass' else CAR_SOLID)
-                    remap[k] = g.vert(conv(v[0] + off[0], v[1] + off[1], v[2] + off[2]), (v[7], v[8]), rect, col, conv(v[3], v[4], v[5]), fl)
-                out.append(remap[k])
+            for k2 in (a, b, c):
+                if k2 not in remap:
+                    v = V[k2]
+                    remap[k2] = g.vert(conv(v[0] + off[0], v[1] + off[1], v[2] + off[2]), (v[7], v[8]), rect, col, conv(v[3], v[4], v[5]), flg)
+                out.append(remap[k2])
             g.tri(out[0], out[2], out[1])           # reflection -> reverse winding
 
 
@@ -562,6 +627,20 @@ def point_at(pts3, cum, total, s):
             t = (s - a) / ((b - a) or 1e-9); p, q = pts3[i], pts3[(i + 1) % n]
             return tuple(p[k] + (q[k] - p[k]) * t for k in range(3)), math.atan2(q[0] - p[0], q[1] - p[1])
     return pts3[0], 0.0
+
+
+def split_event_walls(quads, ev_ids):
+    """collision quads -> (base quads, the event's own barrier walls, number of other events' barrier walls dropped). A barrier wall = a wall
+    quad with a non-zero low flag byte (= its barrier group id, trackdata.barrier_groups); ground quads keep their id (L4RC stadium ground
+    carries ids 6..11 too) and stay."""
+    base, ev, dropped = [], [], 0
+    for f, q in quads:
+        i = f & 0xFF
+        if i and is_wall(q):
+            if i in ev_ids: ev.append((f, q))
+            else: dropped += 1
+        else: base.append((f, q))
+    return base, ev, dropped
 
 
 def collision_tris(quads, ground_for_walls):
@@ -859,17 +938,28 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     for p in parts:
         if p['verts'] and p['idx']: byh.setdefault(p['hash'], p)
     secs = scenery.sections(buf)
-    try: grp, _n = scenery.groups(open(find_dir(root, 'TRACKS', 'L4R%s.BUN' % reg), 'rb').read())
-    except (OSError, FileNotFoundError): grp = {}
+    try:
+        l4r = open(find_dir(root, 'TRACKS', 'L4R%s.BUN' % reg), 'rb').read()
+        grp, _n = scenery.groups(l4r); bnames = trackdata.barrier_groups(l4r)
+    except (OSError, FileNotFoundError): grp = {}; bnames = []
     shown = scenery.event_shown(grp, ev)
     xs = [a for a, b in nodes]; ys = [b for a, b in nodes]
     X0, X1, Y0, Y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
     quads = [q for q in trackdata.collision_quads(buf) if any(X0 - 20 < p[0] < X1 + 20 and Y0 - 20 < p[1] < Y1 + 20 for p in q[1])]
-    # collision WALLS with a non-zero low flag byte belong to the race barriers of SOME event (L4RA: 1,759 steep quads, 48 ids, duplicated per
-    # event, across side streets and through intersections of other events' routes). The id -> event map is not decoded: drop them all and wall
-    # the current event's own barrier instances instead (barrier_walls).
-    n_ev_walls = sum(1 for f, q in quads if f & 0xFF and is_wall(q))
-    quads = [(f, q) for f, q in quads if not (f & 0xFF and is_wall(q))]          # (L4RC stadium GROUND quads carry ids 6..11 too: kept)
+    # collision WALLS with a non-zero low flag byte = the barrier group with that id (L4R?.BUN 0x3412f, trackdata.barrier_groups; L4RA 125 groups,
+    # L4RC 11). The game switches on the running event's groups (BARRIERS_<ev> + PLAYER_BARRIERS_<ev>): those walls stay solid, every other
+    # event's walls are dropped (they stand across side streets and intersections of other routes; free roam / city tiles: all dropped).
+    # A pack without the table (older install layout): the nfsu2pack-3 fallback = drop all and wall the shown barrier instances (barrier_walls).
+    ev_ids = trackdata.event_barrier_ids(bnames, ev) if (bnames and route is None) else set()
+    quads, ev_walls, n_ev_walls = split_event_walls(quads, ev_ids)
+    def _wseg(q):
+        xy = []
+        for p in q:
+            if not any(abs(p[0] - a) + abs(p[1] - b) < 1e-3 for a, b in xy): xy.append((p[0], p[1]))
+        return xy
+    ev_on_path = [(f, q) for f, q in ev_walls if any(seg_cross(a, b, nodes[i], nodes[(i + 1) % len(nodes)])
+                                                     for xy in [_wseg(q)] for j, a in enumerate(xy) for b in xy[j + 1:] for i in range(len(nodes)))]
+    quads += [fq for fq in ev_walls if fq not in ev_on_path]
     ground_q = [(f, q) for f, q in quads if not is_wall(q)]
     gpts = [(sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4, sum(p[2] for p in q) / 4) for f, q in ground_q]
     dist = PathDist(nodes, far)
@@ -968,7 +1058,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     emit_world_parts(g, fparts, rects, skip, ROLE_FAR_ADD, recentre=O, classes=cls, role_of=far_role)
     if marker is not None:
         emit_world_parts(g, [marker], rects, skip, ROLE_MARKER, classes=cls, role_of=lambda c: ROLE_MARKER)
-    walls = barrier_walls(bar, gpts)
+    walls = barrier_walls(bar, gpts) if not bnames else []        # the real barrier collision (above) replaces the instance walls
     on_path = [wl for wl in walls if any(seg_cross(wl[0], wl[1], nodes[i], nodes[(i + 1) % len(nodes)]) for i in range(len(nodes)))]
     walls = [wl for wl in walls if wl not in on_path]
     gt, wt = collision_tris(quads, gpts)
@@ -1030,7 +1120,8 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
             'stats': {'tris': len(g.idx) // 3, 'render_tris': roles(ROLE_WORLD), 'collide_tris': len(gt) + len(wt),
                       'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': len(texs), 'missing_textures': len(set(lim) - set(texs) - skip),
                       'atlas': '%dx%d' % (W, H), 'atlas_shrink': list(shrink), 'geo_estimate_mb': round(geo_bytes / 1048576, 1), 'objects': len(keep),
-                      'instances': ist, 'event_walls_dropped': n_ev_walls, 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
+                      'instances': ist, 'event_walls_dropped': n_ev_walls, 'event_walls': len(ev_walls) - len(ev_on_path), 'event_walls_on_path': len(ev_on_path),
+                      'event_barrier_groups': sorted(bnames[i] for i in ev_ids), 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
                       'dropped_roof': dropped, 'nodes': len(pts3), 'lap_m': round(total, 1), 'start_line_m': round(s_line, 1),
                       'start_found': sf is not None, 'sky': sky is not None, 'add_tris': roles(ROLE_ADD), 'blend_tris': roles(ROLE_BLEND),
                       'far_tris': roles(ROLE_FAR) + roles(ROLE_FAR_ADD), 'marker_tris': roles(ROLE_MARKER),
@@ -1130,15 +1221,17 @@ def encode(pk, spec):
     sec = []
     name = (spec + "\n" + pk.get('name', '')).encode('utf-8')
     sec.append((b'NAME', name, len(name)))
-    mb = bytearray(); xb = bytearray(); x2 = bytearray()
+    mb = bytearray(); xb = bytearray(); x2 = bytearray(); x3 = bytearray()
     for fv, vc, fi, ic, role, flags, org, tag in g.meshes:
         rec = struct.pack('<6i3fi2i', fv, vc, fi, ic, role, flags, org[0], org[1], org[2], tag, 0, 0)
         if role <= ROLE_COLLIDE: mb += rec
         elif role <= ROLE_SKY: xb += rec
-        else: x2 += rec
+        elif role <= ROLE_MARKER: x2 += rec
+        else: x3 += rec
     sec.append((b'MESH', bytes(mb), len(mb) // 48))
     if xb: sec.append((b'XMSH', bytes(xb), len(xb) // 48))
     if x2: sec.append((b'XMS2', bytes(x2), len(x2) // 48))
+    if x3: sec.append((b'XMS3', bytes(x3), len(x3) // 48))
     V = g.nverts()
     sec.append((b'VPOS', g.pos.tobytes(), V)); sec.append((b'VUV0', g.uv.tobytes(), V)); sec.append((b'VREC', g.rect.tobytes(), V))
     sec.append((b'VCOL', bytes(g.col), V))
@@ -1148,6 +1241,9 @@ def encode(pk, spec):
     if 'atlas' in pk:
         W, H, levels = pk['atlas']
         sec.append((b'ATLS', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
+    if pk.get('catl'):
+        W, H, levels = pk['catl']
+        sec.append((b'CATL', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
     if 'phys' in pk: sec.append((b'PHYS', array.array('f', pk['phys']).tobytes(), len(pk['phys'])))
     if 'path' in pk: sec.append((b'PATH', pk['path'].tobytes(), len(pk['path']) // 4))
     if 'trak' in pk: sec.append((b'TRAK', array.array('f', pk['trak']).tobytes(), 16))
@@ -1160,6 +1256,8 @@ def encode(pk, spec):
         pb = b''.join(struct.pack('<24s8B', p['name'].encode('latin1')[:23], p['rgb'][0], p['rgb'][1], p['rgb'][2], p['type'],
                                   *(p['rgb2'] or (0, 0, 0)), (1 if p['rgb2'] else 0) | (2 if i == dflt else 0) | (p['level'] << 4)) for i, p in enumerate(pl))
         sec.append((b'PNTL', pb, len(pl)))
+        if pk.get('pntm') and len(pk['pntm']) == len(pl):
+            sec.append((b'PNTM', b''.join(array.array('f', m).tobytes() for m in pk['pntm']), len(pl)))
     if pk.get('tune'): sec.append((b'TUNE', pk['tune'][0], pk['tune'][1]))
     if pk.get('tmnt'): sec.append((b'TMNT', array.array('f', pk['tmnt']).tobytes(), 8))
     if pk.get('mapt'):
@@ -1192,24 +1290,26 @@ def decode(b):
         secs[tag.decode('latin1')] = (o, s, c)
     for t in ('NAME', 'MESH', 'VPOS', 'VUV0', 'VREC', 'VCOL', 'IDX '):
         if t not in secs: raise ValueError("section %s missing" % t)
-    V = secs['VPOS'][2]; I = secs['IDX '][2]; M = secs['MESH'][2]; X = secs.get('XMSH', (0, 0, 0))[2]; X2 = secs.get('XMS2', (0, 0, 0))[2]
+    V = secs['VPOS'][2]; I = secs['IDX '][2]; M = secs['MESH'][2]; X = secs.get('XMSH', (0, 0, 0))[2]; X2 = secs.get('XMS2', (0, 0, 0))[2]; X3 = secs.get('XMS3', (0, 0, 0))[2]
     exp = {'VPOS': V * 12, 'VUV0': V * 8, 'VREC': V * 16, 'VCOL': V * 4, 'IDX ': I * 4, 'MESH': M * 48}
     if 'VNRM' in secs: exp['VNRM'] = V * 12
     if 'VFLG' in secs: exp['VFLG'] = V * 4
     if 'XMSH' in secs: exp['XMSH'] = X * 48
     if 'XMS2' in secs: exp['XMS2'] = X2 * 48
+    if 'XMS3' in secs: exp['XMS3'] = X3 * 48
     for t, sz in exp.items():
-        if secs[t][1] != sz or (t not in ('IDX ', 'MESH', 'XMSH', 'XMS2') and secs[t][2] != V): raise ValueError("section %s size" % t)
+        if secs[t][1] != sz or (t not in ('IDX ', 'MESH', 'XMSH', 'XMS2', 'XMS3') and secs[t][2] != V): raise ValueError("section %s size" % t)
     recs = [(secs['MESH'][0] + 48 * i, range(6)) for i in range(M)] + [(secs['XMSH'][0] + 48 * i, range(6, 9)) for i in range(X)] \
-        + [(secs['XMS2'][0] + 48 * i, range(9, 12)) for i in range(X2)]
+        + [(secs['XMS2'][0] + 48 * i, range(9, 12)) for i in range(X2)] + [(secs['XMS3'][0] + 48 * i, range(12, 13)) for i in range(X3)]
     for i, (ro, roles) in enumerate(recs):
         fv, vc, fi, ic, role = struct.unpack_from('<5i', b, ro)
         if fv < 0 or vc < 0 or fv + vc > V or fi < 0 or ic < 0 or fi + ic > I or ic % 3 or role not in roles: raise ValueError("mesh %d out of range" % i)
         idx = struct.unpack_from('<%di' % ic, b, secs['IDX '][0] + 4 * fi)
         if idx and (min(idx) < 0 or max(idx) >= vc): raise ValueError("mesh %d index out of range" % i)
-    if 'ATLS' in secs:
-        o, s, c = secs['ATLS']; W, H, mips = struct.unpack_from('<3i', b, o)
-        if not (8 <= W <= 4096 and 8 <= H <= 4096 and 1 <= mips <= 8) or 12 + sum((W >> l) * (H >> l) * 4 for l in range(mips)) != s: raise ValueError("atlas size")
+    for t in ('ATLS', 'CATL'):
+        if t in secs:
+            o, s, c = secs[t]; W, H, mips = struct.unpack_from('<3i', b, o)
+            if not (8 <= W <= 4096 and 8 <= H <= 4096 and 1 <= mips <= 8) or 12 + sum((W >> l) * (H >> l) * 4 for l in range(mips)) != s: raise ValueError("atlas size")
     if kind == KIND_CAR and secs.get('PHYS', (0, 0, 0))[2] != PHYS_COUNT: raise ValueError("car without PHYS")
     for t, extra in (('MAPT', 32), ('HUDA', 0)):
         if t in secs:
@@ -1217,6 +1317,7 @@ def decode(b):
             if not (8 <= w <= 2048 and 8 <= h <= 2048) or sz != 8 + w * h * 4 + extra: raise ValueError("%s size" % t)
     if 'HUDR' in secs and secs['HUDR'][1] != secs['HUDR'][2] * 40: raise ValueError("HUDR size")
     if 'PNTL' in secs and (secs['PNTL'][1] != secs['PNTL'][2] * 32 or secs['PNTL'][2] < 1): raise ValueError("PNTL size")
+    if 'PNTM' in secs and (secs['PNTM'][1] != secs['PNTM'][2] * PAINT_PARAMS * 4 or secs['PNTM'][2] != secs.get('PNTL', (0, 0, -1))[2]): raise ValueError("PNTM size")
     if 'TUNE' in secs:
         o, sz, c = secs['TUNE']
         if sz != c * 48 or not 1 <= c <= TUNE_MAX_OPTIONS: raise ValueError("TUNE size")

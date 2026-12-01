@@ -5,7 +5,7 @@ Ragnarok showed 73 % for ever: 42 of its 161 packs (dungeons, job maps, extra to
 so "fresh / all" can never reach 100 % from the background pre-build, and a finished pre-build looked like a hang (2026-11-30).
 The companion knows the difference, so it says it:
 
-  "hub": {"rev": 1, "up": <companion uptime s>, "g": {"ro": G, "rose": G, "codwaw": G}}   ("g", not "games": the world finds the top-level "games" list by key search)
+  "hub": {"rev": 1, "up": <companion uptime s>, "g": {"ro": G, "rose": G, "codwaw": G, "nfsu2": G}}   ("g", not "games": the world finds the top-level "games" list by key search)
   G = {"st": state, "ready": n, "total": n, "stale": n, "missing": n, "err": n, "od": n, "od_ready": n, "stall_s": n, "age": n}
     ready / total = the BACKGROUND set only (NO_PREBUILD packs excluded); a pack counts as ready only when it is fresh (same converter
       version + same install fingerprint + same size as the build recorded), so a converter / PACK_REV bump drops it back to stale;
@@ -64,16 +64,18 @@ def game(st, no_prebuild=(), stall_s=STALL_S, pause=None):
 
 
 def cod(pub):
-    """codprebuild.Prebuilder.public() -> G (od = 0: CoD has no on-demand set in the plan)"""
+    """codprebuild.Prebuilder.public() / nfsprebuild.Prebuilder.public() -> G (od = 0: no on-demand set in the plan; stale = packs of an
+    older converter version that the update made outdated, missing = never built)"""
     if not isinstance(pub, dict):
         return {"st": "noinst", "ready": 0, "total": 0, "stale": 0, "missing": 0, "err": 0, "od": 0, "od_ready": 0, "stall_s": 0, "age": 0}
     ready, total = int(pub.get("ready") or 0), int(pub.get("total") or 0)
-    return {"st": pub.get("state") or ("ready" if pub.get("done") else "idle"), "ready": ready, "total": total, "stale": 0,
-            "missing": max(0, total - ready), "err": int(pub.get("failed") or 0), "od": 0, "od_ready": 0,
+    stale = max(0, min(int(pub.get("stale") or 0), total - ready))      # comp-conv: had a pack of an older converter (an update), not built again yet
+    return {"st": pub.get("state") or ("ready" if pub.get("done") else "idle"), "ready": ready, "total": total, "stale": stale,
+            "missing": max(0, total - ready - stale), "err": int(pub.get("failed") or 0), "od": 0, "od_ready": 0,
             "stall_s": int(pub.get("stalled_s") or 0), "age": 0}
 
 
-def build(ro=None, rose=None, codwaw=None, up=0):
+def build(ro=None, rose=None, codwaw=None, up=0, nfsu2=None):
     games = {}
     if ro is not None:
         games["ro"] = ro
@@ -81,4 +83,6 @@ def build(ro=None, rose=None, codwaw=None, up=0):
         games["rose"] = rose
     if codwaw is not None:
         games["codwaw"] = codwaw
+    if nfsu2 is not None:
+        games["nfsu2"] = nfsu2
     return {"rev": 1, "up": int(up), "g": games}

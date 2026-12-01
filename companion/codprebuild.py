@@ -36,7 +36,8 @@ IDLE_S = 2.0                                    # paused / nothing to do: look a
 STALL_S = 900.0                                 # comp-status: the item running now shows no converter progress change for this long = "stuck"
 PREEMPT_KEEP_PCT = 70.0                         # comp-preempt: a live request aborts the running item only below this progress (else it finishes: <30 % left)
 ALL_READY_S = 60.0                              # everything ready: re-check the plan (index rescans, new converter) this often
-MAP_TAIL = re.compile(r"-(v-[0-9a-f]{12})\.bin$")
+MAP_TAIL = re.compile(r"-(v-[0-9a-f]{12}(?:-z[0-9a-f]{8})?)\.bin$")     # + the z-fighting pass tail of MapConverter.version (-z<8 hex>)
+MAP_FILE = re.compile(r"^codwaw-(.+?)-[0-9a-f]{16}-(v-[0-9a-f]{12}(?:-z[0-9a-f]{8})?)\.bin$")
 WEAPON_TAIL = re.compile(r"-(v-[0-9a-f]{12})\.gsm$")
 
 
@@ -93,6 +94,33 @@ def pinned_specs(items):
     return frozenset(codwaw.split_mod(n)[1] for k, n in items if k == "models" and codwaw.split_mod(n)[1])
 
 
+def stale_items(cache_dir, items, map_version, weapon_version):
+    """comp-conv: the plan items that have a cached pack of an OLDER converter version -> set of items (hub "stale": built once, outdated by an
+    update; "missing" = never built). Called before prune_stale deletes those files. A pack of the current version does not count."""
+    out = set()
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return out
+    for fn in names:
+        if not fn.startswith(codwaw.MOD + "-"):
+            continue
+        if fn.startswith(codwaw.MOD + "-weapons-"):
+            m = WEAPON_TAIL.search(fn)
+            if not m or not weapon_version or m.group(1) == weapon_version:
+                continue
+            spec = codwaw.pack_spec(fn)
+            item = ("models", codwaw.MOD + ("." + spec if spec else ""))
+        else:
+            m = MAP_FILE.match(fn)
+            if not m or not map_version or m.group(2) == map_version:
+                continue
+            item = ("map", m.group(1))
+        if item in items:
+            out.add(item)
+    return out
+
+
 def prune_stale(cache_dir, map_version, weapon_version, log=print):
     """Delete CoD packs of older converter versions: codwaw-<map>-<sha>-<v>.bin with another map version and
     codwaw-weapons-...-<v>.gsm with another weapon version. -> (files, bytes)."""
@@ -147,6 +175,7 @@ class Prebuilder:
         self.preempted = 0          # items aborted for a live request (status / tests)
         self.pct_seen_key = None
         self.pct_seen, self.pct_t = None, None      # comp-status: last converter progress seen by public() + when it changed
+        self.stale = set()          # comp-conv: plan items that had a pack of an older converter version (found when the converter version changed)
         self.classes = []           # codwaw-clsp: the player's custom class specs (want_classes), first in the plan, pinned
 
     def want_classes(self, value):
@@ -192,7 +221,8 @@ class Prebuilder:
                 state = "idle"
             return {"enabled": self.enabled, "ready": ready, "total": total, "bytes": int(sum(self.done.values())),
                     "current": (cur[1] if cur else None), "paused": self.paused, "failed": failed,
-                    "done": done, "state": state, "stalled_s": stalled}
+                    "done": done, "state": state, "stalled_s": stalled,
+                    "stale": len([k for k in self.stale if k not in self.done])}
 
     def preempt(self, kind, name):
         """comp-preempt: a LIVE request (not warm) for (kind, name) arrived. -> "same" (the pre-build builds exactly that item: the
@@ -242,6 +272,9 @@ class Prebuilder:
         vers = (getattr(mc, "version", None), getattr(wb, "version", None))
         if self.pruned_for != vers:
             self.pruned_for = vers
+            found = stale_items(self.cache_dir, items, vers[0], vers[1])
+            with self.cond:
+                self.stale |= found
             prune_stale(self.cache_dir, vers[0], vers[1], self.log)
         now = self.clock()
         with self.cond:

@@ -324,14 +324,43 @@ def map_title(name):
     return " ".join(w[:1].upper() + w[1:] for w in t.split("_")) or name
 
 
-def source_version():
+def source_version(tools=None):
     """sha1 over tools/codwaw_SOURCE.txt (codwaw commit + per-file sha256 of the vendored converter) -> 'c-<12 hex>'; the cache
-    version of both codwaw packs, so only a converter sync rebuilds them (not an unrelated tools/ change)."""
+    version of both codwaw packs, so only a converter sync rebuilds them (not an unrelated tools/ change).
+    The frozen build did not bundle codwaw_SOURCE.txt (0.9.67-beta.5: the key was the constant 'c-unknown', every converter update
+    was a cache hit on the packs of the older converter: no CGRP grip frames); without the file the converter files themselves are
+    hashed (codwaw_pack.py, waw_*.py, t4_schema.py), so a changed converter always changes the key."""
+    tools = tools or runtime.tools_dir()
     try:
-        with open(os.path.join(runtime.tools_dir(), SOURCE_FILE), "rb") as fh:
+        with open(os.path.join(tools, SOURCE_FILE), "rb") as fh:
             return "c-" + hashlib.sha1(fh.read()).hexdigest()[:12]
     except OSError:
+        pass
+    try:
+        names = sorted(f for f in os.listdir(tools) if f == WEAPON_CONVERTER or f == "t4_schema.py" or (f.startswith("waw_") and f.endswith(".py")))
+        if WEAPON_CONVERTER not in names:
+            return "c-unknown"
+        h = hashlib.sha1()
+        for f in names:
+            with open(os.path.join(tools, f), "rb") as fh:
+                h.update(f.encode() + b"\0" + hashlib.sha256(fh.read()).digest())
+        return "c-" + h.hexdigest()[:12]
+    except OSError:
         return "c-unknown"
+
+
+def conv_rev(tools=None):
+    """comp-conv: the converter's pack revision (tools/codwaw_pack.py PACK_REV, 19 in 0.9.67-beta.6) = what a world can require with
+    "[GSVR-REQ] ... minrev=<n>": 0 = unknown. Read from the bundled converter source (frozen: tools/ is a real folder in _internal/)."""
+    try:
+        with open(os.path.join(tools or runtime.tools_dir(), WEAPON_CONVERTER), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"PACK_REV\s*=\s*(\d+)", line)
+                if m:
+                    return int(m.group(1))
+    except OSError:
+        pass
+    return 0
 
 
 class MapConverter(builder.Converter):

@@ -86,6 +86,28 @@ class Vendored(unittest.TestCase):
         # GPL attribution of the OpenAssetTools-derived schema stays in the copy
         self.assertIn("GNU General Public License v3.0", open(os.path.join(TOOLS, "t4_schema.py")).read(2000))
 
+    def test_source_version_without_source_file(self):
+        """the frozen 0.9.67-beta.5 had no codwaw_SOURCE.txt: the key was a constant, a converter update hit the old packs (no CGRP). Now the
+        converter files are hashed: a changed converter = a new key, the same files = the same key."""
+        d = tempfile.mkdtemp(prefix="srcver")
+        try:
+            for f in (codwaw.WEAPON_CONVERTER, "waw_grip.py", "t4_schema.py"):
+                shutil.copy(os.path.join(TOOLS, f), d)
+            v1 = codwaw.source_version(d)
+            self.assertNotEqual(v1, "c-unknown")
+            self.assertEqual(v1, codwaw.source_version(d))
+            with open(os.path.join(d, "waw_grip.py"), "ab") as fh:
+                fh.write(b"\n# converter update\n")
+            self.assertNotEqual(v1, codwaw.source_version(d))
+            self.assertEqual(codwaw.source_version(tempfile.mkdtemp(prefix="srcver0")), "c-unknown")
+            # the real tools dir: with the file the key is its hash
+            self.assertEqual(codwaw.source_version(TOOLS)[:2], "c-")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        # the frozen spec bundles the key file
+        spec = open(os.path.join(os.path.dirname(TOOLS), "companion", "packaging", "gsvr.spec")).read()
+        self.assertIn("codwaw_SOURCE.txt", spec)
+
     def test_converter_runs(self):
         r = subprocess.run(runtime.script_argv(sys.executable, os.path.join(TOOLS, codwaw.WEAPON_CONVERTER), "--version", frozen=False),
                            capture_output=True, text=True, timeout=120)

@@ -12,6 +12,10 @@ one RGBA32 lightmap, the entity text, and these sections:
         welded, internal brush faces removed. Unity metres. The loader appends it to the map collider and chunks it.
   SKY6  6 RGBA faces rendered from the map's skybox xmodel (GoldSrc face order rt bk lf ft up dn)
   CSRF  (CoD extension, older loaders skip it) uint8 per CLIP triangle = WaW SURF_TYPE_* index (footsteps/impacts)
+  CCLS  (CoD extension, v13, older loaders skip it = every CLIP triangle stops everything, as before) uint8 per CLIP triangle: what stops
+        at it in the game (waw_map.collision_class of the brush / terrain material / xmodel contents): 1 = players, 2 = bullets (MASK_SHOT
+        0x280e833), 4 = grenades / rockets (MASK_MISSILE 0x280e893). 1 alone = movement-only player clip (clip / clip_player / clip_nosight
+        brushes: zombie windows, MP window frames): the world puts those on a player-only collider that its bullet traces do not see
   CODI  (CoD extension) JSON: source map, converter version, stats, spawn class counts
   CMAP  (CoD extension, v3) compass minimap: int32 4 (version, w, h, 0), float32 8 (north-west x, y, south-east x, y in game
         units = setMiniMap's corners from _compass.gsc setupMiniMap, northyaw, 0, 0, 0), then w x h RGBA (top row first) of
@@ -73,7 +77,7 @@ import waw_lightgrid  # noqa: E402
 import waw_map as wm  # noqa: E402
 import waw_zombies  # noqa: E402
 
-VERSION = 12     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
+VERSION = 13     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map script keys on worldspawn (gametype objectives)
 #                  3: CMAP (the map's compass minimap: setupMiniMap bounds + compass_map_<map> image) and DNAV (the map's own AI
 #                     pathnode graph from GameWorldMp.path: dog navigation for the killstreak dogs); codwaw_compassmaxrange /
 #                     codwaw_minimap worldspawn keys from the map script (docs/map_pack.md "Killstreak data")
@@ -110,6 +114,11 @@ VERSION = 12     # 2: gsvr_mins / gsvr_maxs on trigger brushes, gsvr_<team> map 
 #                 12 (walls3, merged in codwaw-u13 with PACK_REV 16): ',name' material stubs
 #                     resolved from the zones loaded before the map (barrels, rubble, lanterns drawn); undrawable models lose their
 #                     collision; shadow-card (_gobo) surfaces leave the model collision
+#                 13 (codwaw-bulletclip, PACK_REV 19; gfxwave's planned "13" must renumber to 14): CCLS = per CLIP triangle what stops at
+#                     it (players / bullets / grenades). Owner VR: "I cannot shoot through open windows, the zombies at the windows only get
+#                     hit when I push the gun through the wall" - the windows' clip / clip_player brushes (movement only in WaW: MASK_SHOT
+#                     has no playerclip) were in the one CLIP collider the bullets trace against. Internal brush faces only cancel within
+#                     one class
 CMAP_VERSION = 1
 DNAV_VERSION = 1
 CMAP_MAX_PX = 256        # the compass image (512 px DXT in iw_02 / iw_2x.iwd) is drawn on a wrist / HUD minimap: 256 px is plenty
@@ -752,10 +761,15 @@ def inv3(m):
 
 
 def surf_type_of_material(mi):
+    """SURF_TYPES index of a model material. Material.surfaceTypeBits is 1 << (type - 1) (0 = default): the same material in the
+    clipMap has surface flags type << 20 one higher than the bit (berlin_trim_metal bits 0x1000 / flags 13 << 20 metal, wood 0x100000 /
+    21, glass 0x100 / 9, concrete 0x10 / 5 on nazi_zombie_asylum). Before conv19 the bit index itself was taken: every static-model /
+    prop CLIP triangle was one type too low (metal -> ice, wood -> water, glass -> foliage): wrong footsteps / impacts, and glass models
+    (window panes) were never glass, so shot_class kept them bullet-solid."""
     bits = mi.get("surfaceTypeBits", 0) if mi else 0
     for k in range(32):
         if bits >> k & 1:
-            return k
+            return k + 1 if k + 1 < len(SURF_TYPES) else 0
     return 0
 
 
@@ -783,15 +797,58 @@ def collides(mi):
     return not any(p in n or p in ts for p in NO_COLLISION_PARTS)
 
 
-def collision(md, log, extra=(), boxes=(), tags=None):
+SURF_GLASS = 9      # SURF_TYPES index of "glass"
+
+
+def shot_class(bc, st):
+    """CCLS of a collision triangle of surface type st: glass lets bullets through. WaW's BULLET_PEN_TABLE (info/bullet_penetration_mp,
+    GsvrCodPerks.PenText) gives glass 72 in for every penetrateType: a bullet loses about 1 / 72 of its damage per inch of pane and flies
+    on (0x4e20b0). The world has no per-surface penetration for bullets into the map, so glass is not bullet-solid at all (the ~2 % damage
+    loss is dropped); players and grenades still stop at it."""
+    return bc & ~wm.CLS_SHOT if st == SURF_GLASS else bc
+
+
+SEE_THROUGH_PARTS = ("chainlink", "chain_link", "fence", "grate", "wire", "mesh", "grill", "netting")
+
+
+def see_through(mi):
+    """True for a see-through grate material (conv19): alpha-tested and named like a chain-link / fence / barbed wire / grate / netting
+    (wc/chainlink_fence, wc/trans_barbedfence_3b, wc/trans_barbedwire_1, wc/mtl_sumpf_netting_tile, wc/berlin_decal_trim_metal_grate)."""
+    n = ((mi or {}).get("name") or "").lower()
+    return bool((mi or {}).get("alpha_test")) and any(p in n for p in SEE_THROUGH_PARTS)
+
+
+def see_through_cmaterials(md):
+    """clipMap material indices whose drawn material (same name, 'wc/' prefix) is see_through. Where such a grate has collision of its own
+    (mp_airfield / mp_drum / mp_subway / Shi No Numa: chainlink_fence + trans_barbedfence_3b patches, contents solid, surface metal, flags
+    noimpact | nomarks 0x30) WaW's bullet penetration (0x4e20b0: thickness at least 1 in vs the table depth, metal 12 / 20 / 20 in, cloth
+    netting 72 in) lets every penetrating bullet through a zero-thickness fence at ~1 / 12 damage loss. The world has no per-surface
+    penetration into the map (like glass, shot_class): these triangles keep players + grenades, not bullets."""
+    mats = getattr(md, "materials", None) or {}
+    names = set()
+    for n, mi in mats.items():
+        if see_through(mi):
+            names.add((n or "").split("/", 1)[-1].lower())
+    return set(i for i, cm in enumerate(getattr(md, "cmaterials", None) or ()) if (cm[0] or "").lower() in names)
+
+
+def collision(md, log, extra=(), boxes=(), tags=None, cls=None):
     """-> (verts in game units, tris [(a, b, c, surftype)], stats). Wound like the render mesh (outward normals).
     extra = [(xmodel, origin, axis)] and boxes = [((x, y, z) size, origin, axis)] from the map script's spawncollision.
     tags (a list, tools/waw_reach.py --invisible): gets one source string per triangle ("brush:<material>", "terrain:<material>",
-    "smodel:<xmodel>", "extra:<xmodel>", "box:<size>")."""
+    "smodel:<xmodel>", "extra:<xmodel>", "box:<size>").
+    cls (a list, v13 CCLS): gets one waw_map.collision_class byte per triangle (CLS_PLAYER | CLS_SHOT | CLS_MISSILE): what stops at it in
+    the game. Two touching brush faces only cancel out (internal face) when both are of the same class: a playerclip brush against a wall
+    must not take the wall's face with it (bullets would enter the wall through the hole and leave through its back faces). Glass faces
+    (surface type glass) are not bullet-solid (shot_class), nor are see-through grates with collision of their own (conv19,
+    see_through_cmaterials / see_through)."""
     stats = {}
-    polys = []           # (points, outward normal, surftype, source)
+    seemat = see_through_cmaterials(md)
+    nsee = 0
+    polys = []           # (points, outward normal, surftype, source, class)
     nb = 0
     nsub = 0
+    nmove = 0
     for b in md.brushes:
         if b.get("submodel"):
             nsub += 1                   # brush entity (trigger / script_brushmodel) in local space: never world collision
@@ -799,18 +856,28 @@ def collision(md, log, extra=(), boxes=(), tags=None):
         if not wm.blocks_player(b):
             continue
         nb += 1
+        bc = wm.collision_class(b["contents"])
+        if not bc & wm.CLS_SHOT:
+            nmove += 1
         for pi, poly in wm.brush_polys(b["planes"]):
             mn = b["mats"][pi] if pi < len(b["mats"]) else None
             st = (md.cmaterials[mn][1] >> 20) & 0x1F if mn is not None and 0 <= mn < len(md.cmaterials) else 0
-            polys.append((poly, b["planes"][pi][0], st, "brush:" + (md.cmaterials[mn][0] if mn is not None and 0 <= mn < len(md.cmaterials) else "?")))
+            fc = shot_class(bc, st)
+            if mn in seemat and fc & wm.CLS_SHOT:
+                fc &= ~wm.CLS_SHOT
+                nsee += 1
+            polys.append((poly, b["planes"][pi][0], st, "brush:" + (md.cmaterials[mn][0] if mn is not None and 0 <= mn < len(md.cmaterials) else "?"),
+                          fc))
     stats["brushes_player_solid"] = nb
+    stats["brushes_movement_only"] = nmove     # v13: player clip the bullets fly through (CCLS without CLS_SHOT)
+    stats["brush_faces_glass"] = sum(1 for p in polys if p[2] == SURF_GLASS)
     stats["brushes_submodel_skipped"] = nsub
     stats["brush_faces"] = len(polys)
     # internal faces: two brush faces with the same (rounded) outline and opposite normals touch -> drop both
     q = 1.0 / 8.0
     keyed = {}
-    for i, (poly, n, st, src) in enumerate(polys):
-        key = tuple(sorted((round(p[0] / q), round(p[1] / q), round(p[2] / q)) for p in poly))
+    for i, (poly, n, st, src, bc) in enumerate(polys):
+        key = (bc,) + tuple(sorted((round(p[0] / q), round(p[1] / q), round(p[2] / q)) for p in poly))
         keyed.setdefault(key, []).append(i)
     drop = set()
     for key, ids in keyed.items():
@@ -839,7 +906,7 @@ def collision(md, log, extra=(), boxes=(), tags=None):
             verts.append((key[0] / 16.0, key[1] / 16.0, key[2] / 16.0))
         return i
 
-    def add_tri(A, B, C, n_out, st, tag=None):
+    def add_tri(A, B, C, n_out, st, tag=None, bc=wm.CLS_PLAYER | wm.CLS_SHOT | wm.CLS_MISSILE):
         a, b, c = vid(A), vid(B), vid(C)
         if a == b or b == c or a == c:
             return
@@ -851,12 +918,14 @@ def collision(md, log, extra=(), boxes=(), tags=None):
         tris.append((a, b, c, st))
         if tags is not None:
             tags.append(tag)
+        if cls is not None:
+            cls.append(shot_class(bc, st))
 
-    for i, (poly, n, st, src) in enumerate(polys):
+    for i, (poly, n, st, src, bc) in enumerate(polys):
         if i in drop:
             continue
         for k in range(1, len(poly) - 1):
-            add_tri(poly[0], poly[k], poly[k + 1], n, st, src)
+            add_tri(poly[0], poly[k], poly[k + 1], n, st, src, bc)
     stats["brush_tris"] = len(tris)
     # collision triangles (terrain / patches): surface type through the aabb trees (leaf -> partition -> material)
     part_mat = {}
@@ -889,15 +958,23 @@ def collision(md, log, extra=(), boxes=(), tags=None):
     for k, (a, b, c) in enumerate(md.ctris):
         m = tri_mat.get(k)
         st = 0
+        tc = None
         if m is not None and 0 <= m < len(md.cmaterials):
             if not md.cmaterials[m][2] & wm.PLAYER_SOLID:
                 skipped_nonsolid += 1
                 continue
             st = (md.cmaterials[m][1] >> 20) & 0x1F
+            tc = md.cmaterials[m][2]
         A, B, C = V[a], V[b], V[c]
         n = _cross(_sub(B, A), _sub(C, A)) if ccw_out else _cross(_sub(C, A), _sub(B, A))
-        add_tri(A, B, C, n, st, "terrain:" + (md.cmaterials[m][0] if m is not None and 0 <= m < len(md.cmaterials) else "?"))
+        tcls = wm.collision_class(tc)
+        if m in seemat and tcls & wm.CLS_SHOT:
+            tcls &= ~wm.CLS_SHOT
+            nsee += 1
+        add_tri(A, B, C, n, st, "terrain:" + (md.cmaterials[m][0] if m is not None and 0 <= m < len(md.cmaterials) else "?"),
+                tcls)
     stats["collision_tris"] = len(tris) - n0
+    stats["see_through_faces"] = nsee       # conv19: brush faces + collision triangles of see-through grates (not bullet-solid)
     stats["collision_tris_nonsolid_skipped"] = skipped_nonsolid
     stats["collision_tris_with_material"] = sum(1 for k in range(len(md.ctris)) if tri_mat.get(k) is not None)
     # static models: their collision LOD (XModel.collLod), placed by inverse(invScaledAxis)
@@ -918,6 +995,7 @@ def collision(md, log, extra=(), boxes=(), tags=None):
             continue
         nsm += 1
         o = x["origin"]
+        mc = wm.collision_class(xm["contents"])
         for mi, vs, ts in xmodel_lod_geom(md, xm, min(xm["collLod"], xm["numLods"] - 1)):
             if not collides(mi):
                 stats["model_surfaces_no_collision"] = stats.get("model_surfaces_no_collision", 0) + 1
@@ -927,7 +1005,7 @@ def collision(md, log, extra=(), boxes=(), tags=None):
             N = [rot(m, nn) for _, _, nn in vs]
             for a, b, c in ts:
                 nn = (N[a][0] + N[b][0] + N[c][0], N[a][1] + N[b][1] + N[c][1], N[a][2] + N[b][2] + N[c][2])
-                add_tri(P[a], P[b], P[c], nn, st, "smodel:" + str(wm.kstr(xm["name"])))
+                add_tri(P[a], P[b], P[c], nn, st, "smodel:" + str(wm.kstr(xm["name"])), mc & ~wm.CLS_SHOT if see_through(mi) else mc)
     stats["static_models_with_collision"] = nsm
     stats["static_model_tris"] = len(tris) - n0
     # map script spawncollision(): the named collision xmodel (its collision LOD, else LOD 0), or a box from the name
@@ -937,6 +1015,8 @@ def collision(md, log, extra=(), boxes=(), tags=None):
             stats["props_undrawn_skipped"] = stats.get("props_undrawn_skipped", 0) + 1
             continue
         lod = xm["collLod"] if 0 <= xm.get("collLod", -1) < xm["numLods"] else 0
+        # map props: their xmodel contents; spawncollision's collision_* models stay solid (the script entity, not the xmodel, decides)
+        xc = wm.collision_class(None if str(xm.get("name") or "").startswith("collision_") else xm.get("contents"))
         for mi, vs, ts in xmodel_lod_geom(md, xm, lod):
             if not collides(mi):
                 stats["model_surfaces_no_collision"] = stats.get("model_surfaces_no_collision", 0) + 1
@@ -945,7 +1025,7 @@ def collision(md, log, extra=(), boxes=(), tags=None):
             N = [rot(ax, nn) for _, _, nn in vs]
             for a, b, c in ts:
                 nn = (N[a][0] + N[b][0] + N[c][0], N[a][1] + N[b][1] + N[c][1], N[a][2] + N[b][2] + N[c][2])
-                add_tri(P[a], P[b], P[c], nn, surf_type_of_material(mi), "extra:" + str(wm.kstr(xm["name"])))
+                add_tri(P[a], P[b], P[c], nn, surf_type_of_material(mi), "extra:" + str(wm.kstr(xm["name"])), xc & ~wm.CLS_SHOT if see_through(mi) else xc)
     for (sx, sy, sz), o, ax in boxes:
         hx, hy = sx / 2.0, sy / 2.0
         hz = sz / 2.0
@@ -1810,8 +1890,10 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
 
     # collision (+ the map script's spawncollision models + the map props)
     sc_models, sc_boxes, n_prop_coll = collision_inputs(md, script)
-    cverts, ctris, cstats = collision(md, log, extra=sc_models, boxes=sc_boxes)
+    ccls = []
+    cverts, ctris, cstats = collision(md, log, extra=sc_models, boxes=sc_boxes, cls=ccls)
     cstats["props_colliding"] = n_prop_coll
+    cstats["tris_movement_only"] = sum(1 for c in ccls if not c & wm.CLS_SHOT)       # v13 CCLS: player clip the bullets fly through
     stats["collision"] = cstats
     log(f"collision {cstats['total_tris']} tris {cstats['verts']} verts ({time.time() - t0:.1f} s)")
 
@@ -1834,7 +1916,7 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
 
     # atlas: fit into what is left of the pack budget
     E = len(etext)
-    fixed = HEADER + V_stored * 44 + I_stored * 4 + S * LH * 4 + E + 4 + 16 * 12 + len(ctris) * 13 + len(cverts) * 12 + \
+    fixed = HEADER + V_stored * 44 + I_stored * 4 + S * LH * 4 + E + 4 + 16 * 12 + len(ctris) * 14 + len(cverts) * 12 + \
         (6 * sky_side * sky_side * 4 + 8 if faces else 0) + len(etable) * 16 + 16 * sum(len(kv) for _, kv in etable) + \
         32 + 16 * len(ptab) + 60 * len(placed) + 8192 + len(cmap or b"") + len(dnav or b"") + len(clgr or b"") + 32 + (zp["est_bytes"] if zp else 0)
     # gfx: the detail atlas (CDET, half resolution, 3 mips) costs about a fifth of the colour atlas: fit both
@@ -1913,6 +1995,8 @@ def build(ff, out_path, iwd=wm.IWD_DIR, max_tex=256, lm_size=1024, sky_side=256,
     secs.append((b"CLIP", cp.tobytes() + ci.tobytes(), len(ctris)))
     cs = bytes(t[3] for t in ctris)
     secs.append((b"CSRF", cs + b"\0" * (-len(cs) % 4), len(ctris)))
+    cc = bytes(ccls)
+    secs.append((b"CCLS", cc + b"\0" * (-len(cc) % 4), len(ctris)))
     if faces:
         secs.append((b"SKY6", sky_section(faces, sky_side), 6))
     if cmap:

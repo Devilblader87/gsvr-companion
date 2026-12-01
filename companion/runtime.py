@@ -95,9 +95,21 @@ def _nice():
         pass
 
 
+BUILD_THREADS = 2          # comp-throttle: numeric libraries inside a converter (numpy / BLAS / OpenMP) use at most this many threads
+
+
+def build_env(base=None):
+    """environment of a converter subprocess: the parent's, with the thread pools of the numeric libraries capped at BUILD_THREADS
+    (a build must not take every core from VRChat; the converters themselves are single-process)."""
+    env = dict(os.environ if base is None else base)
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        env[k] = str(BUILD_THREADS)
+    return env
+
+
 def low_priority_kwargs():
-    """subprocess.run / Popen keyword arguments that start the child below normal priority."""
+    """subprocess.run / Popen keyword arguments that start the child below normal priority (and with capped thread pools)."""
     if sys.platform == "win32":
-        return {"creationflags": BELOW_NORMAL_PRIORITY_CLASS}
-    return {"preexec_fn": _nice}
+        return {"creationflags": BELOW_NORMAL_PRIORITY_CLASS, "env": build_env()}
+    return {"preexec_fn": _nice, "env": build_env()}
 

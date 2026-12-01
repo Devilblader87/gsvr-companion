@@ -88,6 +88,28 @@ def collision_quads(buf):
             out.append((f[0], [((f[3 + j] - 65536 if f[3 + j] > 32767 else f[3 + j]) / 8, (f[7 + j] - 65536 if f[7 + j] > 32767 else f[7 + j]) / 8, zb + f[11 + j] / 256) for j in range(4)]))
     return out
 
+def barrier_groups(buf):
+    """L4R?.BUN chunk 0x3412f = the collision barrier group table (verified 2026-12-01 on L4RA / L4RC: names match the scenery groups, and every
+    group's walls lie under that group's barrier instances): 32-B records {u32 name hash, u32 n, u8 1, char name[23]}. Record k names the group
+    whose collision quads carry k in the low flag byte (k = 0 'NONE' = always solid). The game enables the groups of the running event
+    (BARRIERS_<ev> + PLAYER_BARRIERS_<ev>); every other group's walls are off (free roam drives through them).
+    -> [name per id] ([] when the chunk is missing)."""
+    for d, o, cid, s, k in walk(buf):
+        if cid != 0x3412f: continue
+        out = []
+        for i in range(s // 32):
+            r = buf[o + 8 + i * 32:o + 8 + (i + 1) * 32]
+            out.append(r[9:32].split(b'\0')[0].decode('latin1'))
+        return out
+    return []
+
+
+def event_barrier_ids(names, ev):
+    """ids (low flag byte of a collision quad) of the event's own barrier groups."""
+    want = ('BARRIERS_' + ev).upper(), ('PLAYER_BARRIERS_' + ev).upper()
+    return {i for i, n in enumerate(names) if i and n.upper() in want}
+
+
 def surface_z(quads, x, y, ref):
     """collision surface height at (x, y) closest to ref (flat ground quads only)."""
     best = None

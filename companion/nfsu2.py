@@ -42,7 +42,12 @@ DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
 SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile)\.([a-z0-9_]{1,16})$")
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
-KEEP = 60                                  # GSN1 packs kept in the cache (cars ~0.5 MB, rooms ~11 MB, tracks ~8 MB, tune ~8.5 MB; nfsu2-carsel: 29 cars + 29 tunes + room + tracks + sound sets)
+PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.gsn$")
+KEEP = 100                                 # GSN1 packs kept in the cache besides the pinned garage packs (car ~4.6 MB, room ~11 MB, track ~8 MB, tune ~8.5 MB, sound sets)
+# nfsu2-preload: the cars of the world's car lot (GsvrNfsCarLot.Rows; test_nfsu2_prebuild checks the list against the world source). The background pre-build
+# (nfsprebuild.py) builds car + tune pack of each of them (29 x 4.6 + 29 x 8.5 MB = ~380 MB) and PackBuilder.pinned keeps them out of the prune.
+GARAGE_CARS = ("3000gt", "eclipse", "lancerevo8", "240sx", "350z", "sentra", "skyline", "g35", "celica", "corolla", "supra", "is300", "civic", "rsx", "miata",
+               "rx7", "rx8", "imprezawrx", "tiburon", "focus", "mustanggt", "navigator", "escalade", "gto", "hummer", "a3", "tt", "golf", "peugot")
 
 
 def _reg_read(hive, key, value):
@@ -314,13 +319,41 @@ def _validate_city(b, size):
     return size
 
 
-def source_version():
-    """sha1 over tools/nfsu2_SOURCE.txt (nfsu2-decomp commit + per-file sha256) -> 'n-<12 hex>': only a converter sync rebuilds the packs."""
+def source_version(tools=None):
+    """sha1 over tools/nfsu2_SOURCE.txt (nfsu2-decomp commit + per-file sha256) -> 'n-<12 hex>': only a converter sync rebuilds the packs.
+    The frozen build did not bundle the file (constant 'n-unknown' = stale cached packs after a converter update): without it the
+    nfsu2_*.py converter files are hashed instead."""
+    tools = tools or runtime.tools_dir()
     try:
-        with open(os.path.join(runtime.tools_dir(), SOURCE_FILE), "rb") as fh:
+        with open(os.path.join(tools, SOURCE_FILE), "rb") as fh:
             return "n-" + hashlib.sha1(fh.read()).hexdigest()[:12]
     except OSError:
+        pass
+    try:
+        names = sorted(f for f in os.listdir(tools) if f.startswith("nfsu2_") and f.endswith(".py"))
+        if not names:
+            return "n-unknown"
+        h = hashlib.sha1()
+        for f in names:
+            with open(os.path.join(tools, f), "rb") as fh:
+                h.update(f.encode() + b"\0" + hashlib.sha256(fh.read()).digest())
+        return "n-" + h.hexdigest()[:12]
+    except OSError:
         return "n-unknown"
+
+
+def conv_rev(tools=None):
+    """comp-conv: the converter's content revision (tools/nfsu2_pack.py VERSION = "nfsu2pack-<n>", 5 in 0.9.67-beta.6; the GSN1 header's PACK_REV is
+    the constant 1 = the layout) = what a world can require with "[GSVR-REQ] ... minrev=<n>": 0 = unknown."""
+    try:
+        with open(os.path.join(tools or runtime.tools_dir(), CONVERTER), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"VERSION\s*=\s*[\"']nfsu2pack-(\d+)", line)
+                if m:
+                    return int(m.group(1))
+    except OSError:
+        pass
+    return 0
 
 
 class PackBuilder:
@@ -334,6 +367,7 @@ class PackBuilder:
         self.timeout = timeout
         self.template = runtime.script_prefix(self.frozen) + " build {kind} {ident} --game-root {game_root} --out {out}"
         self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template).encode()).hexdigest()[:12]
+        self.pinned = frozenset()          # nfsu2-preload: {(kind, ident)} the background pre-build keeps (nfsprebuild.pinned_specs): never pruned, not counted in KEEP
         self.zfix = builder.zfix_version(os.path.dirname(self.converter))       # z-fighting pass (docs/zfix.md): part of the cache key
         if self.zfix:
             self.version += "-" + self.zfix
@@ -348,11 +382,15 @@ class PackBuilder:
         return out
 
     def prune(self, cache_dir, keep_path, log=print):
+        """oldest packs beyond KEEP go. Pinned garage packs of the CURRENT converter version (self.pinned) are exempt and not counted; a pinned spec of an
+        older converter version is an ordinary (old) pack."""
         try:
             packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
                            if f.startswith(MOD + "-") and f.endswith(".gsn"))
         except OSError:
             return
+        if self.pinned:
+            packs = [(m, f) for m, f in packs if not self.is_pinned(f)]
         for _m, f in packs[:-KEEP]:
             if os.path.join(cache_dir, f) != keep_path:
                 try:
@@ -360,6 +398,11 @@ class PackBuilder:
                     log(f"nfsu2: dropped old pack {f}")
                 except OSError:
                     pass
+
+    def is_pinned(self, filename):
+        """nfsu2-<kind>-<ident>-<inputhash16>-<version>[-zfix].gsn of a pinned spec and of this converter version"""
+        m = PACK_FILE.match(filename)
+        return bool(m) and (m.group(1), m.group(2)) in self.pinned and m.group(3) == self.version
 
     def build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()

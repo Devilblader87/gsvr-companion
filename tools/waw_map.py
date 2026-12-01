@@ -35,6 +35,25 @@ CONTENTS = {0x1: "solid", 0x2: "foliage", 0x4: "noncolliding", 0x10: "glass", 0x
             0x2000: "clipshot", 0x4000: "mover", 0x10000: "playerclip", 0x20000: "monsterclip",
             0x8000000: "detail", 0x10000000: "structural", 0x20000000: "transparent"}
 PLAYER_SOLID = 0x1 | 0x10000
+# What the game's traces stop at (CoDWaWmp.exe, codwaw-bulletclip): the GSC builtin bullettrace (0x517210 / 0x517530) traces with
+# 0x280e833 when it hits characters, the weapon bullet code compares its trace contents against the same 0x280e833 (0x4bf8c0 / 0x4c7af0),
+# missiles / grenades get the clip mask 0x280e893 (entity clipmask at +0x1c4: 0x50a380 / 0x50a9b0 / 0x50b010), players 0x2818011
+# (0x4e82b0 / 0x51dc00). MASK_SHOT = solid | foliage | glass | water | sky | clipshot | mover | 0x8000 | 0x800000 | body: NO playerclip
+# (0x10000), monsterclip, itemclip, vehicleclip or missileclip - a bullet flies through the clip / clip_player brushes that only stop
+# movement (the zombie windows, the window frames of the MP maps). MASK_MISSILE = MASK_SHOT - water + missileclip (0x80).
+MASK_SHOT = 0x280E833
+MASK_MISSILE = 0x280E893
+MASK_PLAYER = 0x2818011
+CLS_PLAYER, CLS_SHOT, CLS_MISSILE = 1, 2, 4      # CCLS bits per CLIP triangle (tools/waw_mappack.py CCLS; glass faces: shot_class)
+
+
+def collision_class(contents):
+    """CCLS byte of a collision piece with these contents: CLS_PLAYER always (the CLIP mesh is what players collide with), + CLS_SHOT when
+    bullets stop at it (contents & MASK_SHOT), + CLS_MISSILE when grenades / rockets do (contents & MASK_MISSILE). A playerclip-only brush
+    (clip 0x8030200, clip_player 0x8010000, clip_nosight 0x8031640) is CLS_PLAYER alone. None (unknown contents) = solid."""
+    if contents is None:
+        return CLS_PLAYER | CLS_SHOT | CLS_MISSILE
+    return CLS_PLAYER | (CLS_SHOT if contents & MASK_SHOT else 0) | (CLS_MISSILE if contents & MASK_MISSILE else 0)
 
 
 def blocks_player(b):

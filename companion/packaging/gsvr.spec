@@ -60,6 +60,7 @@ a = Analysis(
     binaries=[],
     datas=[(os.path.join(TOOLS, f), "tools") for f in TOOL_FILES] + [(os.path.join(TOOLS, "jvm", f), "tools/jvm")
                                                                     for f in JVM_FILES]
+          + [(os.path.join(TOOLS, f), "tools") for f in ("codwaw_SOURCE.txt", "nfsu2_SOURCE.txt") if os.path.isfile(os.path.join(TOOLS, f))]   # cache key of the codwaw / nfsu2 packs (codwaw.source_version)
           + [(os.path.join(COMP, "README.md"), ".")] + ROSE_DATA + ([(ICON, ".")] if icon else []),   # gsvr.ico: tray + window icon at runtime (ui_theme.icon_path)
     hiddenimports=COMPANION_MODULES + [os.path.splitext(f)[0] for f in TOOL_FILES]
                   + ["jvm"] + ["jvm." + os.path.splitext(f)[0] for f in JVM_FILES if f != "__init__.py"] + ["tkinter", "tkinter.ttk",
