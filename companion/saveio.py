@@ -215,10 +215,35 @@ def from_original(game, kind, slot, payload, origin_bytes, origin_name, now=None
     return env
 
 
+def ulen(text):
+    """Length in UTF-16 code units (what a C# / Udon string reports)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def from_sav(path, slot="1", now=None):
+    """An original GoldSrc .sav (Half-Life / Opposing Force / Blue Shift) -> envelope with a gs1 slot record, prov o<hash><date>. Raises ValueError."""
+    import hl_sav
+    now = now or datetime.datetime.utcnow()
+    if os.path.getsize(path) > hl_sav.MAX_FILE:
+        raise ValueError("file too large")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    try:
+        info = hl_sav.read(raw)
+        minute = int((now - datetime.datetime(1970, 1, 1)).total_seconds() // 60)
+        rec, mod, notes = hl_sav.to_record(info, minute)
+    except hl_sav.SavError as e:
+        raise ValueError(str(e))
+    env = from_original(mod, "slot", slot if slot.isdigit() and len(slot) == 1 else "1", rec, raw, path, now)
+    env["provenance"]["intact"] = True
+    env["provenance"]["notes"] = notes[:20]
+    return env
+
+
 def inbox_text(env, prov, slot=None):
     p = env["payload"]
     return ("GSVRSAVE1\ngame=%s\nkind=%s\nslot=%s\nprov=%s\ncrc=%s\nlen=%d\n---\n%s"
-            % (env["game"], env["kind"], slot if slot is not None else env["slot"], prov, crc32_hex(p), len(p), p))
+            % (env["game"], env["kind"], slot if slot is not None else env["slot"], prov, crc32_hex(p), ulen(p), p))
 
 
 def parse_inbox(text):
@@ -233,7 +258,7 @@ def parse_inbox(text):
     for ln in head.split("\n")[1:]:
         k, _, v = ln.partition("=")
         f[k] = v
-    if not (f.get("len", "").isdigit() and int(f["len"]) == len(payload) and f.get("crc") == crc32_hex(payload)):
+    if not (f.get("len", "").isdigit() and int(f["len"]) == ulen(payload) and f.get("crc") == crc32_hex(payload)):
         return None
     if not valid_meta(f.get("game", ""), f.get("kind", ""), f.get("slot", ""), f.get("prov", "")):
         return None
@@ -247,8 +272,12 @@ class Inbox:
         self.text, self.meta, self.lock = "", None, threading.Lock()
 
     def set_from_file(self, path, slot=None, now=None):
-        env = load_envelope(path)
-        prov = import_prov(env, now=now)
+        if path.lower().endswith(".sav"):               # an original game save: converted here, never uploaded
+            env = from_sav(path, slot or "1", now)
+            prov = env["provenance"]["world_prov"]
+        else:
+            env = load_envelope(path)
+            prov = import_prov(env, now=now)
         txt = inbox_text(env, prov, slot)
         with self.lock:
             self.text = txt

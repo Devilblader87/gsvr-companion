@@ -1380,7 +1380,7 @@ def main(argv=None):
     ap.add_argument("--port-candidates", help=argparse.SUPPRESS)       # tests only: replaces PORT_CANDIDATES
     ap.add_argument("--cache-dir", default=default_cache_dir())
     ap.add_argument("--save-dir", default=None, help="folder for exported world saves (.gsvrsave envelopes; default <Documents>/GSVR/Saves)")
-    ap.add_argument("--import-save", help="a .gsvrsave envelope to serve to the world as the pending import (GET /save/inbox.txt)")
+    ap.add_argument("--import-save", help="a .gsvrsave envelope - or an original Half-Life / Opposing Force / Blue Shift .sav - to serve to the world as the pending import (GET /save/inbox.txt)")
     ap.add_argument("--rose-dir", help="folder with ready ROSE packs rose__<name>.rpg1 served as GET /pack/rose.rpg1 "
                     "(default: <cache dir>/rose; the converter lives in the rose-vrchat repo, tools/rose_pack.py)")
     ap.add_argument("--rose-install", help="the player's own ROSE install folder: rosebuild.py builds the ROSE packs from it "
