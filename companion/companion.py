@@ -40,6 +40,8 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] map=<mod>/<map> [req=<id>] [share=<16 hex>]   build+serve as current; share = the map's relay key (CS-SHARE:
                                             a cstrike map the player lacks is fetched from the relay by that key)
   [GSVR-REQ] next=<mod>/<map> [req=<id>]    prefetch into next slot
+  [GSVR-SAVEIO] x1 <id> <i> <n> <crc> <tc> <game> <kind> <slot> <prov> <data>   save export chunk (saveio.py) -> <Documents>/GSVR/Saves/<game>/*.gsvrsave
+  GET /save/inbox.txt      the pending save import (--import-save FILE or the GUI's /save/import?file=), 404 when none
   [GSVR-REQ] ping=<nonce>                   echoed in status.json "ping" (liveness + log latency check)
   [GSVR-REQ] rescan                         re-run ownership + map index
   [GSVR-REQ] models=<mod> [req=<id>]        build/serve the weapon model+sound pack (status.json "models")
@@ -61,7 +63,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3   # noqa: E402
+import builder, buildprog, csshare, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, saveio, steam, war3   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -166,6 +168,11 @@ TRAM_ARGS = ("--only-model", "train", "--max-tex", "256")   # /pack/tram.bin: c0
 WORLD_LIST_REFETCH_S = 30       # an unknown world re-reads --world-list at most this often (new official worlds)
 
 
+def default_save_dir():
+    """Where exported saves go: <Documents>/GSVR/Saves (plain files the user owns; nothing is uploaded)."""
+    return os.path.join(os.path.expanduser("~"), "Documents", "GSVR", "Saves")
+
+
 def default_cache_dir():
     if sys.platform == "win32":
         return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "GSVR", "cache")
@@ -218,6 +225,9 @@ class State:
         self.last_watch = 0.0                   # maps_changed(): last folder check
         self.watch_sig = None
         self.music = {"a": (None, None), "b": (None, None)}   # W3VR S5: slot -> (path, mp3 bytes)
+        # SAVE-IO (saveio.py): export chunks from the world log -> envelope files in the save folder; the one pending import -> /save/inbox.txt
+        self.save_asm = saveio.Assembler(getattr(args, "save_dir", None) or default_save_dir(), log)
+        self.save_inbox = saveio.Inbox()
         # MAP-RELAY (mapshare.py): host -> guests map file transfer through a relay; off while relay_url is empty
         self.relay_url = (getattr(args, "relay_url", "") or "").strip()
         self.autodownload = getattr(args, "map_autodownload", "on")
@@ -434,6 +444,7 @@ class State:
                 "percent": st["percent"], "phase": st["phase"],
                 "ask": [k for k, v in self.ask.items() if v is None][:1],
                 "ping": self.ping, "world": self.world, "world_ok": self.world_ok,
+                "save_inbox": self.save_inbox.public(), "save_last": self.save_asm.last,
                 "index_rev": self.index_rev, "log": self.args.vrchat_log_dir is not None, "log_ok": self.log_ok(),
                 "models": models.public(self.models),
                 "holo": holo.public(self.holo),
@@ -516,6 +527,10 @@ class State:
 
     # ---- commands from the log -----------------------------------------------------------------
     def handle(self, kind, val):
+        if kind == "saveio":                                      # export chunk of the world (saveio.py); only inside an allowed world
+            if self.world_ok:
+                self.save_asm.feed(val)
+            return
         if kind == "world":
             ok = not self.args.world_allow or val in self.args.world_allow
             if not ok and self.refresh_world_list():
@@ -924,11 +939,23 @@ def make_handler(state):
                     return self._send(403, "forbidden\n")
                 return self._send(200, json.dumps(state.rosebuild.state(cached=True), separators=(",", ":")),
                                   "application/json")
-            if path not in ("/status.json", "/pack/wait.bin") and not state.world_ok:  # --world-allow: only serve data inside allowed worlds
+            if path not in ("/status.json", "/pack/wait.bin", "/save/import") and not state.world_ok:  # --world-allow: only serve data inside allowed worlds
                 return self._send(403, "world not allowed\n")
             if path == "/status.json":                        # worlds: no paths; outside an allowed world only MIN_STATUS_KEYS
                 full = state.status_json()
                 return self._send(200, json.dumps(full if gui else world_status(full), separators=(",", ":")), "application/json")
+            if path == "/save/inbox.txt":                    # the pending import for the world (GsvrSaveIo pulls it on a button press)
+                t = state.save_inbox.get()
+                return self._send(200 if t else 404, t or "no import pending\n")
+            if path == "/save/import":                       # GUI only (custom header = CSRF guard): ?file=<envelope path>[&slot=n] -> pending import
+                if not gui:
+                    return self._send(403, "forbidden\n")
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                try:
+                    meta = state.save_inbox.set_from_file(q.get("file", [""])[0], (q.get("slot") or [None])[0])
+                except (OSError, ValueError) as e:
+                    return self._send(400, "import failed: %s\n" % e)
+                return self._send(200, json.dumps(meta, separators=(",", ":")), "application/json")
             if path == "/index.json":
                 return self._send(200, json.dumps(state.index_json(), separators=(",", ":")), "application/json")
             if path == "/pack/wait.bin":
@@ -1352,6 +1379,8 @@ def main(argv=None):
                     help="'auto' (default): first free of " + ",".join(map(str, PORT_CANDIDATES)) + "; or a fixed port")
     ap.add_argument("--port-candidates", help=argparse.SUPPRESS)       # tests only: replaces PORT_CANDIDATES
     ap.add_argument("--cache-dir", default=default_cache_dir())
+    ap.add_argument("--save-dir", default=None, help="folder for exported world saves (.gsvrsave envelopes; default <Documents>/GSVR/Saves)")
+    ap.add_argument("--import-save", help="a .gsvrsave envelope to serve to the world as the pending import (GET /save/inbox.txt)")
     ap.add_argument("--rose-dir", help="folder with ready ROSE packs rose__<name>.rpg1 served as GET /pack/rose.rpg1 "
                     "(default: <cache dir>/rose; the converter lives in the rose-vrchat repo, tools/rose_pack.py)")
     ap.add_argument("--rose-install", help="the player's own ROSE install folder: rosebuild.py builds the ROSE packs from it "
@@ -1428,6 +1457,11 @@ def main(argv=None):
     log(f"cache:     {a.cache_dir}")
     log(f"rose dir:  {a.rose_dir}  (packs rose__<name>.rpg1)")
     st = State(a)
+    if getattr(a, "import_save", None):
+        try:
+            log("save import pending: %s" % st.save_inbox.set_from_file(a.import_save))
+        except (OSError, ValueError) as e:
+            log("--import-save failed: %s" % e)
     rb = st.rosebuild
     log(f"rose conv: {getattr(rb.conv, 'VERSION', None) or 'not bundled (ready packs only)'}")
     if a.rose_install:

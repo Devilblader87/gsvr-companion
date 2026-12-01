@@ -85,6 +85,10 @@ Test builds for new games (right now Call of Duty: World at War and Need for Spe
 
 **Deutsch:** Testversionen für neue Spiele (derzeit Call of Duty: World at War und Need for Speed Underground 2) erscheinen ab 0.9.67-beta.1 als Vorabversionen mit dem Tag `beta/<Version>`. Du bekommst sie, indem du einmal `GSVR-Setup-beta.exe` aus der neuesten Beta-Version installierst (startet im Beta-Kanal) oder in einem Companion ab 0.9.67 **Einstellungen -> Update-Kanal -> Beta** wählst (erweiterte Ansicht); der Companion aktualisiert sich dann selbst auf die neueste Testversion. **Stabil** bleibt der Standard und bekommt nur reguläre Versionen. Beta-Versionen können unfertig sein; du kannst jederzeit zurück auf Stabil wechseln (die installierte Version bleibt, bis eine neuere stabile Version erscheint).
 
+## Save backup / import (experimental)
+
+Worlds can export a save slot: the world writes the data into the VRChat log, the companion collects it and writes a plain `.gsvrsave` file (JSON) to `Documents/GSVR/Saves/<game>/` (`--save-dir` changes the folder). To bring a file back, start the companion with `--import-save FILE` (or pick it in the GUI); the world then pulls it from `http://127.0.0.1:<port>/save/inbox.txt` when you press IMPORT. Nothing is uploaded; the files stay on your PC. Every save that came from outside the world (an imported file, a re-imported export, a hand-edited file) carries a provenance mark that can only get stricter and is shown as an "IMPORTED" badge in the world. The companion cannot prove a file was not edited. Code: `companion/saveio.py`, tests: `python3 -I companion/test_saveio.py`.
+
 ## Releases & changelog
 
 New versions are published on the [Releases](https://github.com/Devilblader87/gsvr-companion/releases) page; the companion updates itself from there. The full history is in [CHANGELOG.md](CHANGELOG.md).

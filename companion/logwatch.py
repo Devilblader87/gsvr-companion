@@ -11,6 +11,7 @@ while VRChat is already inside a world still knows that world (--world-allow gat
 import glob, os, re, sys, time
 
 REQ = re.compile(r"\[GSVR-REQ\]\s+(.*?)\s*$")
+SAVEIO = re.compile(r"\[GSVR-SAVEIO\]\s+(.*?)\s*$")      # saveio.py: export chunks (long lines, parsed there)
 WORLD = re.compile(r"Joining (wrld_[0-9A-Za-z\-]+)")
 
 
@@ -165,6 +166,9 @@ def newest_log(log_dir):
 
 def parse_line(line):
     """-> ("world", wrld_id) | ("cmd", {k: v}) | None"""
+    m = SAVEIO.search(line)
+    if m:
+        return ("saveio", m.group(1))
     m = REQ.search(line)
     if m:
         cmd = {}
