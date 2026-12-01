@@ -196,7 +196,9 @@ class Packs(unittest.TestCase):
             nfsu2.parse_spec("nfsu2.tune." + "a" * 17)
         self.assertEqual(nfsu2.parse_spec("nfsu2.city.a"), ("city", "a"))
         self.assertEqual(nfsu2.parse_spec("nfsu2.tile.a17"), ("tile", "a17"))
-        for bad in ("nfsu2.city.z", "nfsu2.city.ab", "nfsu2.tile.a", "nfsu2.tile.z1", "nfsu2.tile.a12345", "nfsu2.tile.1a"):
+        self.assertEqual(nfsu2.parse_spec("nfsu2.events.all"), ("events", "all"))        # nfsu2-tracks: the event catalogue
+        self.assertEqual(nfsu2.parse_spec("nfsu2.career.all"), ("career", "all"))         # lane career: the career pack
+        for bad in ("nfsu2.career.x", "nfsu2.career", "nfsu2.city.z", "nfsu2.city.ab", "nfsu2.tile.a", "nfsu2.tile.z1", "nfsu2.tile.a12345", "nfsu2.tile.1a", "nfsu2.events.a4011", "nfsu2.events.x"):
             with self.assertRaises(RuntimeError, msg=bad):
                 nfsu2.parse_spec(bad)
         for bad in ("nfsu2", "nfsu2.car", "nfsu2.car.../x", "nfsu2.car.a b", "nfsu2.room.evil", "nfsu2.track.z4301", "nfsu2.track.c43011",
@@ -296,6 +298,52 @@ class Packs(unittest.TestCase):
         self.assertIn("TRACKS/ROUTESL4RA/Paths4011.bin", rels)
         self.assertIn("TRACKS/ROUTESL4RA/Paths4012.bin", rels)
 
+    def test_events_catalogue(self):
+        """nfsu2-tracks: the event catalogue spec - JSON validation (good / not JSON / no events / malformed entry), cache inputs (catalog + every route +
+        start markers + barrier tables) and the index lists every event route of the install (TRACKS first)"""
+        p = os.path.join(self.d, "events.gsn")
+        good = json.dumps({"v": 1, "events": [{"id": "a4011", "kind": "circuit", "name": "x", "ok": 1}]}).encode()
+        with open(p, "wb") as fh:
+            fh.write(good)
+        self.assertEqual(nfsu2.validate_pack(p), len(good))
+        for bad in (b"{not json", json.dumps({"v": 1, "events": []}).encode(), json.dumps({"v": 1, "events": [{"id": "a"}]}).encode()):
+            with open(p, "wb") as fh:
+                fh.write(bad)
+            with self.assertRaises(RuntimeError):
+                nfsu2.validate_pack(p)
+        root = synth_install(os.path.join(self.d, "NFSE"))
+        os.makedirs(os.path.join(root, "TRACKS", "ROUTESL4RA")); os.makedirs(os.path.join(root, "TRACKS", "ROUTESL4RC"))
+        for d, n in (("ROUTESL4RA", "Paths4101.bin"), ("ROUTESL4RA", "Paths4011.bin"), ("ROUTESL4RA", "TrackPosMarkersAll.bin"), ("ROUTESL4RA", "RoutesAll.bin"),
+                     ("ROUTESL4RC", "Paths4301.bin"), ("ROUTESL4RA", "PathsFreeRoam.bin")):
+            open(os.path.join(root, "TRACKS", d, n), "wb").write(b"x")
+        for n in ("STREAML4RA.BUN", "STREAML4RC.BUN", "L4RA.BUN"):
+            open(os.path.join(root, "TRACKS", n), "wb").write(b"y")
+        rels = [r for r, _s, _m in nfsu2.input_files(root, "events", "all")]
+        for want in ("GLOBAL/GLOBALB.BUN", "TRACKS/ROUTESL4RA/Paths4101.bin", "TRACKS/ROUTESL4RA/TrackPosMarkersAll.bin", "TRACKS/ROUTESL4RC/Paths4301.bin", "TRACKS/L4RA.BUN"):
+            self.assertIn(want, rels)
+        self.assertNotIn("TRACKS/ROUTESL4RA/RoutesAll.bin", rels)
+        self.assertEqual(nfsu2.tracks_in(root), ["c4301", "a4011", "a4101"])
+
+    def test_career_pack(self):
+        """lane career: validation of the career pack JSON (good / not JSON / too short / malformed event), cache input = GLOBALB only, converter script routing."""
+        p = os.path.join(self.d, "career.gsn")
+        ev = [{"n": "E%d" % i, "k": 0, "c": 3, "s": 1, "p": 100, "r": [4000 + i]} for i in range(100)]
+        good = {"career": 1, "v": 1, "ev": ev, "cats": [{}] * 50, "packs": [{}] * 30, "tg": [[0] * 4] * 6, "close": [-1] * 6, "shops": [{}] * 10}
+        raw = json.dumps(good, separators=(",", ":")).encode()
+        self.assertTrue(raw.startswith(b'{"career":1,'))
+        open(p, "wb").write(raw)
+        self.assertEqual(nfsu2.validate_pack(p), len(raw))
+        for bad in (b'{"career":1,{', json.dumps(dict(good, ev=ev[:5])).replace('{"', '{"career":1,"x":0,"', 1).encode(),
+                    json.dumps(dict(good, ev=[{"n": "x"}] * 100), separators=(",", ":")).encode()):
+            open(p, "wb").write(bad)
+            with self.assertRaises(RuntimeError, msg=bad[:40]):
+                nfsu2.validate_pack(p)
+        root = os.path.join(self.d, "inst")
+        synth_install(root)
+        self.assertEqual({r for r, _s, _m in nfsu2.input_files(root, "career", "all")}, {"GLOBAL/GLOBALB.BUN"})
+        self.assertEqual(nfsu2.CAREER_CONVERTER, "nfsu2_career.py")
+        self.assertIn(nfsu2.CAREER_CONVERTER, runtime.CONVERTERS)
+
     def test_real_converter_synthetic_install(self):
         """the vendored converter itself on generated files: a valid car pack with PHYS from the synthetic record"""
         root = synth_install(os.path.join(self.d, "NFSU2"))
@@ -337,6 +385,52 @@ class Packs(unittest.TestCase):
             os.utime(r["path"], (1000 + i, 1000 + i))
         left = [f for f in os.listdir(cache) if f.endswith(".gsn")]
         self.assertEqual(len(left), nfsu2.KEEP)
+
+    def test_batch_spec_and_box(self):
+        self.assertEqual(nfsu2.parse_batch("nfsu2.car.supra,tune.supra,nfsu2.room.crib01,"), ["nfsu2.car.supra", "nfsu2.tune.supra", "nfsu2.room.crib01"])
+        self.assertEqual(nfsu2.parse_batch("nfsu2.car.supra,"), ["nfsu2.car.supra"])                 # a trailing comma = a one-item box
+        for bad in ("", ",", "nfsu2.car.a,nfsu2.car.a", "nfsu2.car.a,evil.b", "nfsu2.car.a,room.nope", "nfsu2.car.a,../x",
+                    ",".join("car.c%d" % i for i in range(nfsu2.BATCH_PARTS + 1))):
+            with self.assertRaises(RuntimeError, msg=bad):
+                nfsu2.parse_batch(bad)
+        h = nfsu2.box_head("pool123456", [10, 20])
+        self.assertEqual(h[:4], b"GSB1")
+        ver, n, rl = struct.unpack_from("<iii", h, 4)
+        self.assertEqual((ver, n, rl % 4, h[16:16 + 10]), (1, 2, 0, b"pool123456"))
+        self.assertEqual(struct.unpack_from("<2i", h, 16 + rl), (10, 20))
+        self.assertEqual(len(h), 16 + rl + 8)
+
+    def test_build_batch_cache_and_limit(self):
+        root = synth_install(os.path.join(self.d, "NFSU2"))
+        for c in ("SUPRA", "C1"):
+            os.makedirs(os.path.join(root, "CARS", c))
+            open(os.path.join(root, "CARS", c, "GEOMETRY.BIN"), "wb").close()
+        src = os.path.join(self.d, "p.gsn")
+        with open(src, "wb") as fh:
+            fh.write(tiny_pack())
+        conv = os.path.join(self.d, "fake.py")
+        with open(conv, "w") as fh:
+            fh.write("import shutil, sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[-1])\n"
+                     % (os.path.join(self.d, "argv.log"), src))
+        b = nfsu2.PackBuilder(converter=conv, frozen=False, python=sys.executable)
+        cache = os.path.join(self.d, "cache")
+        r = b.build_batch(cache, "nfsu2.car.test,car.supra,car.c1", root, log=NOLOG)
+        self.assertEqual(len(r["parts"]), 3)
+        self.assertEqual(r["size"], 3 * os.path.getsize(src))
+        self.assertFalse(r["cached"])
+        r2 = b.build_batch(cache, "nfsu2.car.supra,car.test", root, log=NOLOG)         # parts are the single-pack cache: no converter run, any order / subset
+        self.assertTrue(r2["cached"])
+        self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 3)
+        old = nfsu2.BATCH_MAX
+        nfsu2.BATCH_MAX = r["size"] - 1
+        try:
+            r3 = b.build_batch(cache, "nfsu2.car.test,car.supra,car.c1", root, log=NOLOG)       # the box is full at 2 packs: fewer parts, never an error
+            self.assertEqual((len(r3["parts"]), r3["specs"]), (2, ["nfsu2.car.test", "nfsu2.car.supra"]))
+            nfsu2.BATCH_MAX = 1
+            r4 = b.build_batch(cache, "nfsu2.car.test,car.supra", root, log=NOLOG)               # even then the first pack is always in
+            self.assertEqual(len(r4["parts"]), 1)
+        finally:
+            nfsu2.BATCH_MAX = old
 
 
 def free_port():
@@ -424,6 +518,81 @@ class Live(unittest.TestCase):
             s = wait(port, lambda s: s["models"]["req"] == "n3" and s["models"]["state"] in ("ready", "error"), 30)
             self.assertEqual(s["models"]["state"], "ready", s["models"])
             self.assertEqual(len(open(os.path.join(work, "argv.log")).read().splitlines()), 1)
+        finally:
+            if proc:
+                proc.terminate()
+                proc.wait(10)
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_box_route(self):
+        work = tempfile.mkdtemp(prefix="nfsu2box")
+        proc = None
+        try:
+            root = synth_install(os.path.join(work, "NFSU2"), car="350Z")
+            os.makedirs(os.path.join(root, "CARS", "SUPRA"))
+            open(os.path.join(root, "CARS", "SUPRA", "GEOMETRY.BIN"), "wb").close()
+            pack = tiny_pack()
+            src = os.path.join(work, "p.gsn")
+            with open(src, "wb") as fh:
+                fh.write(pack)
+            fc = os.path.join(work, "fake_nfs.py")
+            with open(fc, "w") as fh:
+                fh.write("import shutil, sys, time\ntime.sleep(1.5)\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[-1])\n"
+                         % (os.path.join(work, "argv.log"), src))
+            logdir, steam = os.path.join(work, "log"), os.path.join(work, "nosteam")
+            os.makedirs(logdir)
+            os.makedirs(steam)
+            lg = os.path.join(logdir, "output_log_2026-11-29_10-00-00.txt")
+            with open(lg, "w") as fh:
+                fh.write("start\n")
+            port = free_port()
+            cmd = [sys.executable, "-I", os.path.join(HERE, "companion.py"), "--steam-root", steam, "--no-war3", "--no-rose-find", "--no-codwaw",
+                   "--nfsu2-root", root, "--nfsu2-converter", fc, "--no-prewarm", "--vrchat-log-dir", logdir,
+                   "--cache-dir", os.path.join(work, "cache"), "--world-allow", "wrld_ok", "--port", str(port)]
+            proc = subprocess.Popen(cmd, stdout=open(os.path.join(work, "companion.out"), "w"), stderr=subprocess.STDOUT)
+
+            def log(line):
+                with open(lg, "a") as fh:
+                    fh.write(line + "\n")
+            s = wait(port, lambda s: True, 30)
+            self.assertIsNotNone(s, open(os.path.join(work, "companion.out")).read()[-2000:])
+            st = json.loads(http(port, "/status.json")[1])
+            self.assertGreaterEqual(st["batch"], 2)                      # capability advertised: a new world may send models=a,b,c
+            log("Joining wrld_ok")
+            self.assertIsNotNone(wait(port, lambda s: s["world_ok"], 15))
+            # box: the pack is asked for WITHOUT a status poll - the companion holds the GET until the (slow) build is done
+            log("[GSVR-REQ] models=nfsu2.car.350z,car.supra box=1 req=b1")
+            time.sleep(1.2)                                              # the world's own delay before the first GET (the log tailer polls every 0.5 s)
+            t0 = time.time()
+            code, body = http(port, "/pack/models.bin")
+            self.assertEqual(code, 200)
+            self.assertGreater(time.time() - t0, 0.3, "the GET was not held while the build ran")
+            self.assertEqual(body[:4], b"GSB1")
+            ver, n, rl = struct.unpack_from("<iii", body, 4)
+            self.assertEqual((ver, n), (1, 2))
+            self.assertEqual(body[16:16 + rl].rstrip(b"\0"), b"b1")
+            self.assertEqual(struct.unpack_from("<2i", body, 16 + rl), (len(pack), len(pack)))
+            self.assertEqual(body[16 + rl + 8:], pack + pack)
+            s = wait(port, lambda s: s["models"]["req"] == "b1" and s["models"]["state"] == "ready", 5)
+            self.assertEqual(s["models"]["box"], 2)
+            self.assertNotIn("_parts", s["models"])
+            # a single request without box= still gets the raw pack (old worlds), and a status-flow download never waits
+            log("[GSVR-REQ] models=nfsu2.car.350z req=b2")
+            s = wait(port, lambda s: s["models"]["req"] == "b2" and s["models"]["state"] == "ready", 15)
+            self.assertIsNotNone(s)
+            t0 = time.time()
+            self.assertEqual(http(port, "/pack/models.bin"), (200, pack))
+            self.assertLess(time.time() - t0, 1.0)
+            # a one-item box (box=1) is wrapped (the req inside guards the status-less download), a bad / oversize item is an error slot
+            log("[GSVR-REQ] models=nfsu2.car.supra box=1 req=b3")
+            s = wait(port, lambda s: s["models"]["req"] == "b3" and s["models"]["state"] == "ready", 15)
+            self.assertEqual(s["models"]["box"], 1)
+            code, body = http(port, "/pack/models.bin")
+            self.assertEqual((code, body[:4]), (200, b"GSB1"))
+            log("[GSVR-REQ] models=nfsu2.car.supra,evil.x req=b4")
+            s = wait(port, lambda s: s["models"]["req"] == "b4" and s["models"]["state"] in ("ready", "error"), 15)
+            self.assertEqual(s["models"]["state"], "error", s["models"])
+            self.assertEqual(http(port, "/pack/models.bin")[0], 503)
         finally:
             if proc:
                 proc.terminate()

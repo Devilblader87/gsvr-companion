@@ -21,6 +21,7 @@ Sections (RPG1, all little endian):
   flags: 1 fade (in over the first quarter, out over the last), 2 rotate (250 deg / s about the axis), 4 alpha blend (else additive), 8 face the camera (a disc), 16 repeat.
 Units: cells (the world multiplies by the map's cell size) and seconds. The client: 5 units a cell, 60 ticks a second, STR pixels 35 a cell.
 """
+import hashlib
 import math
 import os
 import random
@@ -432,13 +433,25 @@ def dec_rfcy(d):
     return [dict(zip(keys, RFCY_ROW.unpack_from(d, RFCY_HDR.size + i * rb))) for i in range(n)]
 
 
+def atlas_slots(images):
+    """images {texture key: rgba} (insertion order) -> (order [key per atlas slot], slots {every key -> its slot}). Textures with the SAME pixels share one slot
+    (2026-12-01 gate: the w54 emote frames repeat - 1040 texture names, 571 different images; one 4096 atlas holds 1024 slots of 128 px = the world's MaxTex)."""
+    order, slots, seen = [], {}, {}
+    for k in images:
+        h = hashlib.sha1(bytes(images[k])).digest()
+        if h not in seen:
+            seen[h] = len(order)
+            order.append(k)
+        slots[k] = seen[h]
+    return order, slots
+
+
 def fx_sections(vfs, names=None, warn=None):
     """-> [(tag, version, count, data)]: REFX + RFTX (+ RFCY when any cylinder has its texture); [] when the client has none of the effects."""
     effects, cyls, images, info = build_effects(vfs, names, warn)
     if not effects:
         return [], info
-    order = list(images)
-    slots = dict((k, i) for i, k in enumerate(order))
+    order, slots = atlas_slots(images)
     atlas = strfx.build_atlas([images[k] for k in order]) if order else None
     refx = strfx.enc_refx(effects, slots)
     secs = [(strfx.TAG_REFX, strfx.SECTION_VERSION, len(effects), refx)]

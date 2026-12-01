@@ -500,6 +500,22 @@ class Controller:
         """Ragnarok build control in the running companion (POST /ro/install?dir=... | /ro/build_all | /ro/cancel; same header as rose_post)"""
         return self.rose_post(path)
 
+    def save_import(self, path, slot):
+        """GET /save/import?file=..&slot=.. (GUI header = no CSRF from a page): the companion converts the file and keeps it as the pending
+        import the world pulls. -> (ok, parsed json | error text)."""
+        if self.active_port is None:
+            return False, "no companion"
+        q = urllib.parse.urlencode({"file": path, "slot": slot})
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/save/import?%s" % (self.active_port, q),
+                                         headers={"Host": "127.0.0.1", companion.GUI_HEADER: "1"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return True, json.loads(r.read(1 << 16).decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            return False, e.read(512).decode("utf-8", "replace").strip()
+        except (OSError, ValueError) as e:
+            return False, str(e)
+
     def rose_post(self, path):
         """ROSE build control in the running companion (POST /rose/install?dir=... | /rose/build_all; custom header = no CSRF
         from a page). -> parsed JSON answer, or None when the companion is not reachable / refused."""
@@ -1002,6 +1018,43 @@ def run_gui(sim=None):
     ttk.Label(gm_tab, text=tr("g.legal"),
               foreground=MUTED, wraplength=700, justify="left").grid(row=2, column=0, sticky="w", pady=(4, 0))
     gm_tab.columnconfigure(0, weight=1)
+
+    # ---- save backup / import (saveio.py, docs/save_import_export.md of the world repo) ----
+    sv_box = ttk.LabelFrame(gm_tab, text=tr("sv.box"), padding=PX(10))
+    sv_box.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+    ttk.Label(sv_box, text=tr("sv.help"), foreground=MUTED, wraplength=700, justify="left").grid(row=0, column=0, columnspan=4, sticky="w")
+    sv_slot = tk.StringVar(value="1")
+    ttk.Label(sv_box, text=tr("sv.slot")).grid(row=1, column=0, sticky="w", pady=(8, 0))
+    ttk.Combobox(sv_box, textvariable=sv_slot, values=("1", "2", "3"), width=3, state="readonly").grid(row=1, column=1, sticky="w", pady=(8, 0), padx=(6, 12))
+    sv_msg = ttk.Label(sv_box, text="", foreground=MUTED, wraplength=700, justify="left")
+    sv_msg.grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+    def sv_save_dir():
+        return companion.default_save_dir()
+
+    def sv_pick():
+        if c.active_port is None:
+            sv_msg.configure(text=tr("sv.nocomp"))
+            return
+        p = filedialog.askopenfilename(title=tr("sv.pick_title"), initialdir=sv_save_dir() if os.path.isdir(sv_save_dir()) else None,
+                                       filetypes=[("GSVR / GoldSrc", "*.gsvrsave *.sav"), ("*", "*")])
+        if not p:
+            return
+        ok, d = c.save_import(p, sv_slot.get())
+        if ok and isinstance(d, dict):
+            sv_msg.configure(text=tr("sv.ready", game=d.get("game", "?"), slot=d.get("slot", "?"), len=d.get("len", 0)))
+        else:
+            sv_msg.configure(text=tr("sv.failed", why=str(d)[:200]))
+
+    def sv_open_folder():
+        d = sv_save_dir()
+        os.makedirs(d, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(d)                                             # noqa: S606 (local folder)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", d])
+    ttk.Button(sv_box, text=tr("sv.pick"), command=sv_pick).grid(row=1, column=2, sticky="w", pady=(8, 0))
+    ttk.Button(sv_box, text=tr("sv.folder"), command=sv_open_folder).grid(row=1, column=3, sticky="w", pady=(8, 0), padx=(8, 0))
 
     # ---- game modules (modules.py, docs/design/companion_modules.md): version / update / rollback per module; off by default ----
     mod_box = ttk.LabelFrame(gm_tab, text="Module (experimentell)", padding=PX(10))

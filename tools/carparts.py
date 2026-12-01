@@ -5,7 +5,11 @@ Findings used here (verified on 350Z/SKYLINE/ECLIPSE, 2026-11-29):
    bStringHash of shader names that exist in GLOBALB chunk 0x135200 (186 x 160 B records, name @+0x14): CARSKIN = body paint, MOLDINGS, CHROME, WINDSHIELD ...
  * Wheel hub positions: GLOBALB car record +0x120 + i*0x30 = (x fwd, y side, z), i = FR, FL, RL, RR order as stored; +0x130 f0 = tyre radius/hub height.
  * Wheel library meshes (CARS/WHEELS/GEOMETRY_<BRAND>.BIN: <BRAND>_STYLEnn_<rim>_<aspect>_<LOD>) and the car's own KITnn_FRONT/REAR_WHEEL share one local frame:
-   axle = +Y outward, origin = hub centre.
+   origin = hub centre on the OUTER face, the visible side (rim spokes, hub cap, tyre sidewall: normals -Y, y 0..0.03) faces -Y, the tyre barrel runs
+   to +Y (~0.18, open inner side). -Y is outward for a wheel on the -Y (right) side as stored; LEFT wheels (mount y > 0) are turned 180 deg about Z.
+   The physics mount (GLOBALB +0x120) is the tyre CENTRE (carfix3: outer sidewall ~flush with the fender lip on 10 cars).
+   (carfix 2026-12-01: until nfsu2pack-5 the right side was turned instead -> every wheel showed its open barrel outward, stuck ~12 cm out of the
+   fender and hid the rim face; Civic: fender |y| 0.84, tyre 0.78..0.96 before, 0.60..0.78 now.)
 """
 import sys, os, struct, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,8 +88,42 @@ def wheel_mounts(rec):
         out.append({'pos': (x, y, z), 'radius': rad, 'width': wid, 'front': i < 2, 'left': y > 0})
     return out
 
+def wheel_flip(m):
+    """True when the wheel / brake part of mount m is turned 180 deg about Z: the native frame faces -Y (right side), so the LEFT side turns."""
+    return bool(m['left'])
+
+def brake_shift(wheel, brake, gap=0.005):
+    """HEURISTIC (carfix 2026-12-01): how far (m, native +Y = inward) the brake part must move so the disc / calliper sit behind the wheel's
+    spokes. Native brakes reach ~3.5 cm OUTBOARD of the wheel's face plane (y -0.035..0.007; the game's own wheel / brake offset is not decoded),
+    which put the disc in front of the rim once the wheels faced outward. -> max(0, deepest rim vertex inside the brake radius + gap - brake min y)."""
+    if not wheel or not brake or not brake['verts']: return 0.0
+    rb = max(math.hypot(v[0], v[2]) for v in brake['verts'])
+    rim = set()
+    for si, (cnt, texi, mati, start) in enumerate(wheel['subs']):
+        if mat_of(wheel, si) in ('RUBBER', 'PLAINNOTHING', 'WHEELBLUR'): continue
+        rim.update(wheel['idx'][start:start + cnt])
+    depth = max((wheel["verts"][i][1] for i in rim if math.hypot(wheel["verts"][i][0], wheel["verts"][i][2]) < 0.8 * rb), default=0.0)     # spokes, not the barrel lip
+    return max(0.0, depth + gap - min(v[1] for v in brake['verts']))
+
+def brake_offset(wheel, brake):
+    """native-Y shift of the brake part placed at the mount (= tyre centre): 0 = the game data as is, more only when the disc would reach the
+    spokes (brake_shift is measured from the wheel's outer face, which lies wheel_centre outboard of the mount)."""
+    return max(0.0, brake_shift(wheel, brake) - wheel_centre(wheel))
+
+def wheel_centre(wheel):
+    """native Y (inward from the outer face) of the wheel's middle: role 2 meshes are centred there, so the world's steer / spin pivot sits in the
+    middle of the tyre instead of on its outer face (carfix). The car's FRONT stock wheel sets it for all four wheels and the tune rims."""
+    if not wheel or not wheel['verts']: return 0.0
+    ys = [v[1] for v in wheel['verts']]
+    return 0.5 * (min(ys) + max(ys))
+
+def shift_part(p, dy):
+    """copy of part p moved by dy along its native Y."""
+    if not dy: return p
+    q = dict(p); q['verts'] = [(v[0], v[1] + dy) + tuple(v[2:]) for v in p['verts']]; return q
+
 def xform_part(p, pos, flip, rad_scale=1.0):
-    """instantiate part at pos; flip = rotate 180 deg about Z (right-hand side wheels)."""
+    """instantiate part at pos; flip = rotate 180 deg about Z (left-hand side wheels, wheel_flip)."""
     vs = []
     for v in p['verts']:
         x, y, z = v[0] * rad_scale, v[1], v[2] * rad_scale
@@ -112,10 +150,14 @@ def build(install, car, paint=(200, 20, 30), wheel=None, wheel_hub_z='radius'):
     for m in mounts:
         x, y, z = m['pos']; zc = m['radius'] if wheel_hub_z == 'radius' else z
         wp = (wl.get(wheel + '_A') if wl else None) or (ow['front_wheel'] if m['front'] else ow['rear_wheel'])
-        flip = not m['left']; pos = (x, y, zc)
-        items.append((xform_part(wp, pos, flip), 'wheel'))
+        flip = wheel_flip(m); pos = (x, y, zc)
+        # carfix3: the physics mount is the TYRE CENTRE (10 cars: outer sidewall then sits within ~0-5 cm of the fender lip, like the reference
+        # shots; "outer face on the mount" sank it 6-15 cm into the arch). The brake's native origin = the mount too (disc 0..3.5 cm outboard of
+        # it = ~5-10 cm behind the spokes), pushed further in only where a deep hub would still cut it (brake_shift).
+        wcw = wheel_centre(wp)
+        items.append((xform_part(shift_part(wp, -wcw), pos, flip), 'wheel'))
         bp = ow['front_brake'] if m['front'] else ow['rear_brake']
-        if bp: items.append((xform_part(bp, pos, flip), 'brake'))
+        if bp: items.append((xform_part(shift_part(bp, brake_offset(wp, bp)), pos, flip), 'brake'))
     return items, mounts
 
 def tri_list(items, paint):

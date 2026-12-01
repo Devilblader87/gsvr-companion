@@ -150,6 +150,24 @@ class Pack(unittest.TestCase):
             r2, raw2, _p2 = build_pack(t)
             self.assertEqual(raw, raw2)
 
+    def test_same_pixels_share_a_slot(self):
+        # 2026-12-01 gate (rofx 'fx False'): the emote frames repeat - 1040 texture names did not fit one 4096 atlas (1024 slots), 571 different images do
+        a, b, c = bytes([1, 2, 3, 4]) * 4, bytes([9, 9, 9, 9]) * 4, bytearray([1, 2, 3, 4] * 4)
+        order, slots = X.atlas_slots({'x.bmp': a, 'y.bmp': b, 'z.bmp': c, 'w.bmp': bytes(b)})
+        self.assertEqual(order, ['x.bmp', 'y.bmp'])
+        self.assertEqual(slots, {'x.bmp': 0, 'y.bmp': 1, 'z.bmp': 0, 'w.bmp': 1})
+        many = dict(('t%04d.bmp' % i, bytes([i % 7]) * (S.SLOT_PX * S.SLOT_PX * 4)) for i in range(1100))
+        order, slots = X.atlas_slots(many)
+        self.assertEqual(len(order), 7)
+        self.assertTrue(all(0 <= v < len(order) for v in slots.values()) and len(slots) == 1100)
+        with tempfile.TemporaryDirectory() as t:
+            _r, _raw, p = build_pack(make_client(t))          # make_client: the 10 ring / pok / lens / arrow BMPs carry the same pixels
+            at = S.dec_rftx(p['sections'][b'RFTX']['data'])
+            effs = S.dec_refx(p['sections'][b'REFX']['data'])
+            used = set(s for e in effs for ly in e['layers'] for s in ly['texslots'] if s >= 0)
+            self.assertTrue(used and max(used) < at['slots'])
+            self.assertLess(at['slots'], len(TEXTURES), 'identical BMPs are one slot')
+
     def test_missing_textures(self):
         with tempfile.TemporaryDirectory() as t:
             r, _raw, p = build_pack(make_client(t, textures=('pok3',), provoke=False, bless=False))

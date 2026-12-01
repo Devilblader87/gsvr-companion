@@ -40,6 +40,8 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] map=<mod>/<map> [req=<id>] [share=<16 hex>]   build+serve as current; share = the map's relay key (CS-SHARE:
                                             a cstrike map the player lacks is fetched from the relay by that key)
   [GSVR-REQ] next=<mod>/<map> [req=<id>]    prefetch into next slot
+  [GSVR-SAVEIO] x1 <id> <i> <n> <crc> <tc> <game> <kind> <slot> <prov> <data>   save export chunk (saveio.py) -> <Documents>/GSVR/Saves/<game>/*.gsvrsave
+  GET /save/inbox.txt      the pending save import (--import-save FILE or the GUI's /save/import?file=), 404 when none
   [GSVR-REQ] ping=<nonce>                   echoed in status.json "ping" (liveness + log latency check)
   [GSVR-REQ] rescan                         re-run ownership + map index
   [GSVR-REQ] play=1|0 [game=<mod>]          comp-throttle: the world is in a match / driving (heartbeat every 10-15 s; valid PLAY_TTL_S = 40 s after
@@ -59,6 +61,8 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] map=codwaw/mp_dome [req=<id>]  CoD: WaW map as GSV3 (tools/waw_mappack.py) on /pack/current.bin like every map
   [GSVR-REQ] models=nfsu2.car.350z | nfsu2.room.crib01 | nfsu2.track.c4301 [req=<id>]   NFSU2: GSN1 pack (companion/nfsu2.py,
                                             tools/nfsu2_pack.py) on /pack/models.bin like the weapon packs
+  [GSVR-REQ] models=unity.<game>.<scene> [req=<id>]   Unity game pack (GUP1, companion/unitygame.py) on /pack/models.bin,
+                                            e.g. models=unity.cloverpit.main
   [GSVR-REQ] holo=<mod> maps=<a,b,c> [req=<id>]  build/serve the hub's hologram bundle of those maps (status.json "holo")
   [GSVR-REQ] ro=<map> [req=<id>]            Ragnarok Online: serve <ro dir>/ro__<map>.pack as GET /pack/ro.pack (status.json "ro", same fields as
                                             "rose"); missing / stale + data.grf folder known -> built by rosebuild.py (flavor RO, converter
@@ -77,7 +81,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, codprebuild, codwaw, hubstatus, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, steam, war3, worlds   # noqa: E402
+import builder, buildprog, codprebuild, codwaw, hubstatus, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, ro, rose, rosebuild, runtime, saveio, steam, unitygame, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -99,7 +103,7 @@ WAIT_MAGIC = b"GSVW"
 # PRIVACY: status.json (and the /pack/wait.bin status) is readable by ANY world (and only that). The full status with install paths
 # and host numbers is GUI only: GET /gui/status.json with header GUI_HEADER: 1 (custom header = no CSRF from a web page, like /rose/state).
 GUI_HEADER = "X-GSVR-Gui"
-MIN_STATUS_KEYS = ("app", "proto", "port", "v", "companion", "world", "world_ok", "seq", "wait")   # the only keys outside an allowed world
+MIN_STATUS_KEYS = ("app", "proto", "port", "v", "companion", "world", "world_ok", "seq", "wait", "batch")   # the only keys outside an allowed world
 _PATH_KEYS = {"root", "path", "install", "dir", "folder", "maps_root", "game_root", "cache_dir", "log_dir"}
 _PATH_KEY_SUFFIXES = ("_root", "_path", "_dir", "_folder")
 # absolute paths inside free text (errors, hints): drive letters, UNC shares, POSIX home / mount / temp folders
@@ -182,6 +186,11 @@ TRAM_ARGS = ("--only-model", "train", "--max-tex", "256")   # /pack/tram.bin: c0
 WORLD_LIST_REFETCH_S = 30       # an unknown world re-reads --world-list at most this often (new official worlds)
 
 
+def default_save_dir():
+    """Where exported saves go: <Documents>/GSVR/Saves (plain files the user owns; nothing is uploaded)."""
+    return os.path.join(os.path.expanduser("~"), "Documents", "GSVR", "Saves")
+
+
 def default_cache_dir():
     if sys.platform == "win32":
         return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "GSVR", "cache")
@@ -223,8 +232,10 @@ class State:
         self.codpre = None                         # cod8: CoD background pre-build (codprebuild.Prebuilder), set by main
         self.conv_revs = {"codwaw": codwaw.conv_rev(), "nfsu2": nfsu2.conv_rev()}   # comp-conv: converter revisions a world can require with minrev=
         self.nfspre = None                         # nfsu2-preload: NFSU2 garage background pre-build (nfsprebuild.Prebuilder), set by main
+        self.umodels = None                        # Unity game packs (unitygame.py PackBuilder), set by main
         self.nfsmodels = None                      # Need for Speed Underground 2 GSN1 packs (nfsu2.py), set by main
         self.models_wake = threading.Event()
+        self.models_seen = None                           # monotonic time of the last models= request (wait_models)
         self.holo, self.holo_job, self.hconv = holo.new_slot(), None, None       # /pack/hologram.bin (holo.py)
         self.holo_wake = threading.Event()
         self.rose = rose.new_slot()             # /pack/rose.rpg1 (rose.py); packs built by rosebuild.py from the ROSE install
@@ -242,6 +253,9 @@ class State:
         self.last_watch = 0.0                   # maps_changed(): last folder check
         self.watch_sig = None
         self.music = {"a": (None, None), "b": (None, None)}   # W3VR S5: slot -> (path, mp3 bytes)
+        # SAVE-IO (saveio.py): export chunks from the world log -> envelope files in the save folder; the one pending import -> /save/inbox.txt
+        self.save_asm = saveio.Assembler(getattr(args, "save_dir", None) or default_save_dir(), log)
+        self.save_inbox = saveio.Inbox()
         # MAP-RELAY (mapshare.py): host -> guests map file transfer through a relay; off while relay_url is empty
         self.relay_url = (getattr(args, "relay_url", "") or "").strip()
         self.autodownload = getattr(args, "map_autodownload", "on")
@@ -305,8 +319,15 @@ class State:
             n_own = nfsu2.ownership(getattr(a, "nfsu2_root", None))
             own.update(n_own)
             idx.update(nfsu2.build_index(n_own))
+        if not getattr(a, "no_unity", False):           # Unity games (BYOG): CloverPit via Steam app 3314790 / --unity-root (unitygame.py)
+            u_own = unitygame.ownership(getattr(a, "unity_root", None), a.steam_root)
+            own.update(u_own)
+            idx.update(unitygame.build_index(u_own))
         missing_keys = self.add_share_keys(idx)
         games = games_mod.games_section(own, a.war3_root, a.war3_maps, nonsteam)
+        ug = unitygame.game_entry(own)
+        if ug is not None:
+            games.append(ug)
         cg = codwaw.game_entry(own)
         if cg is not None:
             games.append(cg)
@@ -493,12 +514,13 @@ class State:
     def _status_locked(self):
         pub = {s: {k: v for k, v in d.items() if k != "path"} for s, d in self.slots.items()}
         st = pub["current"]
-        return {"app": APP, "wait": getattr(self.args, "wait_max", 0), "proto": PROTO, "port": self.port, "v": 1, "companion": VERSION, "seq": self.seq, "time": int(time.time()),
+        return {"app": APP, "wait": getattr(self.args, "wait_max", 0), "batch": nfsu2.BATCH_PARTS, "proto": PROTO, "port": self.port, "v": 1, "companion": VERSION, "seq": self.seq, "time": int(time.time()),
                 "state": st["state"], "map": st["map"], "req": st["req"], "size": st["size"],
                 "key": st["key"], "error": st["error"], "seconds": st["seconds"], "next": pub["next"],
                 "percent": st["percent"], "phase": st["phase"],
                 "ask": [k for k, v in self.ask.items() if v is None][:1],
                 "ping": self.ping, "world": self.world, "world_ok": self.world_ok,
+                "save_inbox": self.save_inbox.public(), "save_last": self.save_asm.last,
                 "index_rev": self.index_rev, "log": self.args.vrchat_log_dir is not None, "log_ok": self.log_ok(),
                 "models": models.public(self.models),
                 "holo": holo.public(self.holo),
@@ -562,6 +584,22 @@ class State:
                     return dict(s), self._status_locked()
                 self.changed.wait(end - now)
 
+    def wait_models(self, max_s=None):
+        """/pack/models.bin of a box-aware world (status.json "batch"): the world asks for the pack without a status poll first; while the models
+        request is queued / building hold (this request's thread only), at most max_s -> slot copy. A ready / idle / error slot is answered at once, so an
+        old world that only downloads after its own status poll never waits. The world checks the req inside the GSB1 head itself (a stale slot, e.g.
+        the log line not read yet, is answered as it is: the world asks again)."""
+        max_s = getattr(self.args, "wait_max", 0) if max_s is None else max_s
+        t0 = time.monotonic()
+        with self.changed:
+            while True:
+                busy = self.models_job is not None or self.models.get("state") in ("building", "queued")
+                end = t0 + max_s if busy and self.world_ok else t0
+                now = time.monotonic()
+                if now >= end:
+                    return dict(self.models)
+                self.changed.wait(end - now)
+
     def refresh_world_list(self):
         """A world outside --world-allow: re-read --world-list (an official world published after the start must
         not need a companion restart). True when new ids were added."""
@@ -581,6 +619,10 @@ class State:
 
     # ---- commands from the log -----------------------------------------------------------------
     def handle(self, kind, val):
+        if kind == "saveio":                                      # export chunk of the world (saveio.py); only inside an allowed world
+            if self.world_ok:
+                self.save_asm.feed(val)
+            return
         if kind == "world":
             ok = not self.args.world_allow or val in self.args.world_allow
             if not ok and self.refresh_world_list():
@@ -620,8 +662,14 @@ class State:
             log(f"  music {cmd['slot']}: {cmd['music']} ({len(data) if data else 'not found'} bytes)")
         if "models" in cmd and not self.minrev_reject("models", cmd):
             warm = str(cmd.get("warm", "")).lower() in ("1", "true", "yes")      # comp-preempt: optional, an old companion / world ignores it
-            job = (cmd["models"][:64], cmd.get("req", "")[:32] or None)
+            mspec = cmd["models"]
+            if mspec.startswith(nfsu2.MOD + ".") and (cmd.get("box") or "," in mspec):       # nfsu2 box: several packs in one download (GSB1)
+                mspec = mspec[:600] + ("," if "," not in mspec else "")
+            else:
+                mspec = mspec[:64]
+            job = (mspec, cmd.get("req", "")[:32] or None)
             with self.lock:
+                self.models_seen = time.monotonic()
                 if warm:
                     self.models_warm_job = job                      # never overwrites a pending live job
                 else:
@@ -634,6 +682,8 @@ class State:
                 if self.models.get("req") != job[1] and self.models.get("state") != "ready" and not live_busy:
                     self.models.update(state="queued", req=job[1], error=None)
                     self.seq += 1
+                if getattr(self, "changed", None) is not None:
+                    self.changed.notify_all()
             if not warm and self.codpre is not None and codwaw.split_mod(job[0])[0] == codwaw.MOD:
                 self.codpre.preempt("models", job[0])               # the pre-build's running item (other than this one) is aborted + requeued
             if not warm and self.nfspre is not None and codwaw.split_mod(job[0])[0] == nfsu2.MOD:
@@ -1000,6 +1050,8 @@ class State:
     def models_conv(self, mod):
         """the weapon pack builder of a mod: codwaw = the CoD weapon pack (codwaw.WeaponBuilder), everything else modelpack.py"""
         base = codwaw.split_mod(mod)[0]
+        if (mod or "").split(".", 1)[0].lower() == unitygame.MOD and self.umodels is not None:     # unity.<game>.<scene> (unitygame.py)
+            return self.umodels
         if base == nfsu2.MOD and self.nfsmodels is not None:      # nfsu2.car.<id> / nfsu2.room.<room> / nfsu2.track.<r><ev> (nfsu2.py)
             return self.nfsmodels
         return self.cwmodels if base == codwaw.MOD and self.cwmodels is not None else self.mconv
@@ -1152,11 +1204,23 @@ def make_handler(state):
                     return self._send(403, "forbidden\n")
                 return self._send(200, json.dumps(state.rosebuild.state(cached=True), separators=(",", ":")),
                                   "application/json")
-            if path not in ("/status.json", "/pack/wait.bin") and not state.world_ok:  # --world-allow: only serve data inside allowed worlds
+            if path not in ("/status.json", "/pack/wait.bin", "/save/import") and not state.world_ok:  # --world-allow: only serve data inside allowed worlds
                 return self._send(403, "world not allowed\n")
             if path == "/status.json":                        # worlds: no paths; outside an allowed world only MIN_STATUS_KEYS
                 full = state.status_json()
                 return self._send(200, json.dumps(full if gui else world_status(full), separators=(",", ":")), "application/json")
+            if path == "/save/inbox.txt":                    # the pending import for the world (GsvrSaveIo pulls it on a button press)
+                t = state.save_inbox.get()
+                return self._send(200 if t else 404, t or "no import pending\n")
+            if path == "/save/import":                       # GUI only (custom header = CSRF guard): ?file=<envelope path>[&slot=n] -> pending import
+                if not gui:
+                    return self._send(403, "forbidden\n")
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                try:
+                    meta = state.save_inbox.set_from_file(q.get("file", [""])[0], (q.get("slot") or [None])[0])
+                except (OSError, ValueError) as e:
+                    return self._send(400, "import failed: %s\n" % e)
+                return self._send(200, json.dumps(meta, separators=(",", ":")), "application/json")
             if path == "/index.json":
                 return self._send(200, json.dumps(state.index_json(), separators=(",", ":")), "application/json")
             if path == "/pack/wait.bin":
@@ -1197,7 +1261,7 @@ def make_handler(state):
                     if s is not None:
                         pass
                     elif path == "/pack/models.bin":
-                        s = dict(state.models)
+                        s = None
                     elif path == "/pack/hologram.bin":
                         s = dict(state.holo)
                     elif path == "/pack/rose.rpg1":
@@ -1206,6 +1270,13 @@ def make_handler(state):
                         s = dict(state.ro)
                     else:
                         s = dict(state.slots["current" if path == "/pack/current.bin" else "next"])
+                if path == "/pack/models.bin" and s is None:
+                    s = state.wait_models() if state.args.wait_max and self.command != "HEAD" else None
+                    if s is None:
+                        with state.lock:
+                            s = dict(state.models)
+                    if s.get("_parts"):                                  # nfsu2 box: GSB1 head + the cached packs, streamed (no box file)
+                        return self._send_box(s)
                 if path == "/pack/rose.rpg1" and s["state"] == "error" and "no rose__" in (s["error"] or ""):
                     return self._send(404, "no such rose pack file\n")
                 if path == "/pack/ro.pack" and s["state"] == "error" and "no ro__" in (s["error"] or ""):
@@ -1232,6 +1303,38 @@ def make_handler(state):
                             self.wfile.write(b)
                 return
             return self._send(404, "not found\n")
+
+        def _send_box(self, s):
+            if s["state"] != "ready":
+                return self._send(503, f"pack not ready ({s['state']})\n")
+            fhs = []
+            try:
+                for p in s["_parts"]:
+                    fhs.append(open(p, "rb"))
+            except OSError:
+                for f in fhs:
+                    f.close()
+                return self._send(503, "pack vanished\n")
+            try:
+                head = s["_head"]
+                total = len(head) + sum(os.fstat(f.fileno()).st_size for f in fhs)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-GSVR-Key", s["key"] or "")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(head)
+                    for f in fhs:
+                        while True:
+                            b = f.read(1 << 20)
+                            if not b:
+                                break
+                            self.wfile.write(b)
+            finally:
+                for f in fhs:
+                    f.close()
 
         def _wait_pack(self):
             """BUGS L-SLOT: held until the build is ready -> pack + trailer, else the status JSON (200 both)."""
@@ -1585,6 +1688,8 @@ def main(argv=None):
                     help="'auto' (default): first free of " + ",".join(map(str, PORT_CANDIDATES)) + "; or a fixed port")
     ap.add_argument("--port-candidates", help=argparse.SUPPRESS)       # tests only: replaces PORT_CANDIDATES
     ap.add_argument("--cache-dir", default=default_cache_dir())
+    ap.add_argument("--save-dir", default=None, help="folder for exported world saves (.gsvrsave envelopes; default <Documents>/GSVR/Saves)")
+    ap.add_argument("--import-save", help="a .gsvrsave envelope - or an original Half-Life / Opposing Force / Blue Shift .sav - to serve to the world as the pending import (GET /save/inbox.txt)")
     ap.add_argument("--rose-dir", help="folder with ready ROSE packs rose__<name>.rpg1 served as GET /pack/rose.rpg1 "
                     "(default: <cache dir>/rose; the converter lives in the rose-vrchat repo, tools/rose_pack.py)")
     ap.add_argument("--rose-install", help="the player's own ROSE install folder: rosebuild.py builds the ROSE packs from it "
@@ -1612,6 +1717,9 @@ def main(argv=None):
                     "default: the Steam libraries (app 10090) and the retail registry keys")
     ap.add_argument("--codwaw-lang", default="auto", help="zone/<language> folder of the WaW install to read (default: English, "
                     "then German, then the others)")
+    ap.add_argument("--unity-root", action="append", help="Unity game install folder (e.g. CloverPit, the folder holding CloverPit_Data); "
+                    "repeatable. Default: the Steam installs of the known games (unitygame.GAMES)")
+    ap.add_argument("--no-unity", action="store_true", help="do not look for Unity game installs")
     ap.add_argument("--no-codwaw", action="store_true", help="do not look for Call of Duty: World at War")
     ap.add_argument("--no-nfsu2-prebuild", action="store_true", help="do not build the car + tune packs of all 29 NFSU2 garage cars in the background")
     ap.add_argument("--no-codwaw-prebuild", action="store_true", help="do not build all Call of Duty packs in the background "
@@ -1675,6 +1783,11 @@ def main(argv=None):
     log(f"cache:     {a.cache_dir}")
     log(f"rose dir:  {a.rose_dir}  (packs rose__<name>.rpg1)")
     st = State(a)
+    if getattr(a, "import_save", None):
+        try:
+            log("save import pending: %s" % st.save_inbox.set_from_file(a.import_save))
+        except (OSError, ValueError) as e:
+            log("--import-save failed: %s" % e)
     rb = st.rosebuild
     log(f"rose conv: {getattr(rb.conv, 'VERSION', None) or 'not bundled (ready packs only)'}")
     if a.rose_install:
@@ -1699,6 +1812,10 @@ def main(argv=None):
         ni = st.index[nfsu2.MOD]
         log(f"nfsu2:     {ni['game_root']} packs {st.nfsmodels.version} ({len(ni['cars'])} cars, rooms {', '.join(ni['rooms']) or '-'}, "
             f"tracks {', '.join(ni['tracks']) or '-'})")
+    if not a.prebuilt_dir and unitygame.MOD in st.index:   # a Unity game found: the in-process converter (unitygame.py)
+        st.umodels = unitygame.CompanionBuilder()
+        ui = st.index[unitygame.MOD]
+        log(f"unity:     {ui['game_root']} packs {st.umodels.version} ({', '.join(ui['games']) or '-'})")
     st.hconv = (holo.PrebuiltHolo(a.prebuilt_dir) if a.prebuilt_dir
                 else holo.HoloBuilder(a.holo_converter, a.holo_cmd, timeout=a.build_timeout))
     log(f"hologram: {st.hconv.converter} version={st.hconv.version}")

@@ -103,6 +103,49 @@ def tracks_of(ents):
     return [(t, True) for t in world] + [(t, False) for t in trig if t not in world]
 
 
+def ambient_clip_name(message):
+    """Sven ambient_music `message` [ext sven-coop.fgd "Sound File"] -> SNDS clip name. The path is relative to sound/ ("../media/Half-Life06.mp3" =
+    media/Half-Life06.mp3 of the content folder, the Sven HLSP maps' CD tracks; "bridge/chill.mp3" = sound/bridge/chill.mp3), lower case, prefix
+    "amusic/" so it never collides with an entity sound or a cdtrack clip. Keep in step with GsvrEntSystem.AmbientMusicClip (harness SvenW50)."""
+    n = (message or "").replace("\\", "/").strip().lower()
+    while n.startswith("/"):
+        n = n[1:]
+    if not n:
+        return ""
+    if n.startswith("../"):
+        while n.startswith("../"):
+            n = n[3:]
+    else:
+        n = "sound/" + n
+    return "amusic/" + n
+
+
+def ambient_of(ents):
+    """-> [(clip name, path below the content folder, loops)] of the map's ambient_music entities (and the point_checkpoint
+    activation music), first-use order, one per file
+    (SF 2 Loop of any of them makes the clip loop-capable; every clip is stored with loop 0..end like the cd tracks)."""
+    out, seen = [], {}
+    for e in ents:
+        c = e.get("classname", "")
+        if c == "point_checkpoint":
+            # point_checkpoint.as: m_sActivationMusic (default ../media/valve.mp3) plays on activation (GsvrEntSystem.CheckpointMusicClip)
+            msg = e.get("m_sActivationMusic") or "../media/valve.mp3"
+        elif c == "ambient_music":
+            msg = e.get("message", "")
+        else:
+            continue
+        name = ambient_clip_name(msg)
+        if not name:
+            continue
+        loop = c == "ambient_music" and (_int(e.get("spawnflags")) & 2) != 0
+        if name in seen:
+            out[seen[name]] = (out[seen[name]][0], out[seen[name]][1], out[seen[name]][2] or loop)
+            continue
+        seen[name] = len(out)
+        out.append((name, name[len("amusic/"):], loop))
+    return out
+
+
 def find(game_root, mod, rel):
     from gamedirs import content_dirs
     parts = rel.replace("\\", "/").split("/")
@@ -211,15 +254,17 @@ def load(ents, game_root, mod, max_bytes=8 * 1024 * 1024, seconds=DEFAULT_SECOND
     """-> [(name, rate, samples, loopStart, loopEnd, bits)] like sounds.load, music clips of the map within the byte budget
     (worldspawn track first; a clip per TRACK number, also when two tracks map to the same file)."""
     tracks = tracks_of(ents)
-    if not tracks or not game_root:
+    amb = ambient_of(ents)
+    if not (tracks or amb) or not game_root:
         return []
-    pl = playlist(game_root, mod)
+    pl = playlist(game_root, mod) if tracks else []
+    # w50: the cd tracks first, then the Sven ambient_music files (their own clip names, ambient_clip_name)
+    todo = [(clip_name(t), pl[t - 1] if t - 1 < len(pl) else None, str(t)) for t, _loop in tracks]
+    todo += [(n, rel, n) for n, rel, _loop in amb]
     clips, used, missing, skipped, seen, cache = [], 0, [], [], set(have), {}
-    for t, _loop in tracks:
-        rel = pl[t - 1] if t - 1 < len(pl) else None
+    for name, rel, t in todo:
         if not rel:
             continue                                  # blank entry / track past the playlist: nothing to play
-        name = clip_name(t)
         if name in seen:
             continue
         p = find(game_root, mod, rel)

@@ -254,13 +254,20 @@ class PrebuiltModels:
                     seconds=round(time.monotonic() - t0, 3))
 
 
+def _notify(state):
+    """wake a world's /pack/models.bin wait (State.wait_models); stand-in states of tests have no condition"""
+    ch = getattr(state, "changed", None)
+    if ch is not None:
+        ch.notify_all()                 # callers hold state.lock (the condition's lock)
+
+
 def new_slot():
     return {"state": "idle", "mod": None, "req": None, "size": 0, "key": None, "error": None, "path": None,
-            "seconds": None}
+            "seconds": None, "_parts": None, "_head": None, "box": 0}
 
 
 def public(slot):
-    return {k: v for k, v in slot.items() if k != "path"}
+    return {k: v for k, v in slot.items() if k != "path" and not k.startswith("_")}
 
 
 PREWARM_MODS = ("cstrike", "valve", "svencoop", "gearbox", "bshift", "ricochet", "dmc")      # mods with a modelpack.py profile
@@ -292,6 +299,8 @@ def run_job(state, mconv, job, log, cancel=None):
         state.seq += 1
     try:
         mod = (mod or "").lower()
+        if "," in mod:                          # nfsu2 box (models=a,b,c): one download with several packs (nfsu2.build_batch, GSB1 head in nfsu2.box_head)
+            return run_box(state, mconv, mod, req, log)
         if not steam.SAFE_NAME.match(mod):
             raise RuntimeError("bad mod name")
         base = mod.split(".", 1)[0]          # CoD loadout packs: models=codwaw.<code>.<code> (codwaw.py); the index knows the game
@@ -315,8 +324,9 @@ def run_job(state, mconv, job, log, cancel=None):
             if cancel is not None and state.models.get("req") != req:      # a live request owns the slot now (same pack, or it overtook): its own job answers it
                 log(f"models: warm {mod} cached ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s), the slot belongs to a live request")
                 return
-            state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"])
+            state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"], _parts=None, _head=None, box=0)
             state.seq += 1
+            _notify(state)
         log(f"models: ready {mod} {r['size']} bytes ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s)")
     except buildprog.Cancelled:
         with state.lock:
@@ -329,6 +339,28 @@ def run_job(state, mconv, job, log, cancel=None):
             if cancel is not None and state.models.get("req") != req:
                 log(f"models: warm {mod} failed ({ex}), the slot belongs to a live request")
                 return
-            state.models.update(state="error", error=str(ex)[:300], size=0, key=None, path=None)
+            state.models.update(state="error", error=str(ex)[:300], size=0, key=None, path=None, _parts=None, _head=None, box=0)
             state.seq += 1
+            _notify(state)
         log(f"models: ERROR {mod}: {ex}")
+
+
+def run_box(state, mconv, mod, req, log):
+    """models=nfsu2.car.x,tune.x,...: raises RuntimeError like a single build (run_job turns it into the error slot)."""
+    import nfsu2
+    base = mod.split(".", 1)[0]
+    if base != nfsu2.MOD or not hasattr(mconv, "build_batch"):
+        raise RuntimeError("batch requests are for nfsu2 packs only")
+    with state.lock:
+        entry = state.index.get(base)
+        own = state.ownership.get(base)
+    if entry is None:
+        raise RuntimeError(f"mod '{base}' not allowed ({own['reason'] if own else 'unknown mod'})")
+    r = mconv.build_batch(state.args.cache_dir, mod, entry["game_root"], log=log)
+    head = nfsu2.box_head(req, r["sizes"])
+    with state.lock:
+        state.models.update(state="ready", mod=mod[:64], size=r["size"] + len(head), key=r["key"], path=None, seconds=r["seconds"],
+                            _parts=r["parts"], _head=head, box=len(r["parts"]))
+        state.seq += 1
+        _notify(state)
+    log(f"models: ready box {len(r['parts'])} packs {r['size']} bytes ({'all cached' if r['cached'] else 'built'} in {r['seconds']} s): " + ",".join(r["specs"]))

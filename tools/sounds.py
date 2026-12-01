@@ -127,6 +127,30 @@ _NIHILANTH = (_n("x/x_attack", (1, 2, 3)) + ("x/x_ballattack1.wav", "x/x_die1.wa
 _BARNEY = ("barney/ba_attack2.wav",) + _n("barney/ba_pain", (1, 2, 3)) + _n("barney/ba_die", (1, 2, 3))
 _SCIENTIST = _n("scientist/sci_pain", (1, 2, 3, 4, 5))
 _APACHE = ("apache/ap_rotor2.wav", "apache/ap_rotor4.wav")
+# Opposing Force (gearbox) classes: the Precache / static name tables read from the shipped opfor.so (.data pointer arrays COFGeneWorm::pIdleSounds ...,
+# tools/test_of_voices.py re-reads them when the install is present) plus the Precache literals of the decompile notes (docs/decomp/of_port).
+# Resolved w46 assets: the geneworm / shockroach / baby voltigore rows that said "names are external class data".
+_VOLTIGORE = (_n("voltigore/voltigore_alert", (1, 2, 3)) + ("voltigore/voltigore_attack_melee1.wav", "voltigore/voltigore_attack_melee2.wav",
+              "voltigore/voltigore_attack_shock.wav") + _n("voltigore/voltigore_communicate", (1, 2, 3))
+              + _n("voltigore/voltigore_die", (1, 2, 3)) + _n("voltigore/voltigore_footstep", (1, 2, 3))
+              + _n("voltigore/voltigore_pain", (1, 2, 3, 4)) + _n("voltigore/voltigore_run_grunt", (1, 2)) + _CLAW_HIT + _CLAW_MISS
+              + ("hassault/hw_shoot1.wav", "debris/beamstart2.wav"))
+_GENEWORM = (_n("geneworm/geneworm_idle", (1, 2, 3, 4)) + _n("x/x_pain", (1, 2)) + ("bullchicken/bc_idle2.wav", "bullchicken/bc_acid1.wav",
+             "bullchicken/bc_spithit1.wav", "bullchicken/bc_spithit2.wav", "debris/beamstart7.wav", "debris/beamstart2.wav")
+             + _n("tentacle/te_strike", (1, 2)) + ("geneworm/geneworm_attack_mounted_gun.wav", "geneworm/geneworm_attack_mounted_rocket.wav",
+             "geneworm/geneworm_beam_attack.wav", "geneworm/geneworm_big_attack_forward.wav", "geneworm/geneworm_death.wav",
+             "geneworm/geneworm_entry.wav") + _n("geneworm/geneworm_final_pain", (1, 2, 3, 4)) + ("geneworm/geneworm_shot_in_eye.wav",))
+_SHOCKROACH = ("shockroach/shock_angry.wav", "shockroach/shock_bite.wav", "shockroach/shock_die.wav", "shockroach/shock_flinch.wav",
+               "shockroach/shock_idle1.wav", "shockroach/shock_idle2.wav", "shockroach/shock_idle3.wav", "shockroach/shock_jump1.wav",
+               "shockroach/shock_jump2.wav", "shockroach/shock_walk.wav")
+_PENGUIN = ("squeek/sqk_blast1.wav", "common/bodysplat.wav", "squeek/sqk_die1.wav", "squeek/sqk_hunt1.wav", "squeek/sqk_hunt2.wav",
+            "squeek/sqk_hunt3.wav", "squeek/sqk_deploy1.wav")
+OF_MONSTER_VOICES = {
+    "monster_alien_voltigore": _VOLTIGORE + ("voltigore/voltigore_eat.wav",) + _n("voltigore/voltigore_idle", (1, 2, 3)),
+    "monster_alien_babyvoltigore": _VOLTIGORE, "monster_geneworm": _GENEWORM, "monster_shockroach": _SHOCKROACH,
+    "monster_penguin": _PENGUIN, "weapon_penguin": _PENGUIN,
+    "trigger_geneworm_hit": _CLAW_HIT,          # COFTriggerGeneWormHit::pAttackSounds (opfor.so)
+}
 MONSTER_VOICES = {
     "monster_zombie": _ZOMBIE, "monster_zombie_barney": _ZOMBIE, "monster_zombie_soldier": _ZOMBIE,
     "monster_headcrab": _HEADCRAB, "monster_babycrab": _HEADCRAB,
@@ -140,6 +164,7 @@ MONSTER_VOICES = {
     "monster_bigmomma": _BIGMOMMA, "monster_nihilanth": _NIHILANTH, "monster_barney": _BARNEY, "monster_scientist": _SCIENTIST,
     "monster_cleansuit_scientist": _SCIENTIST, "monster_apache": _APACHE,
 }
+MONSTER_VOICES.update(OF_MONSTER_VOICES)
 # keys of the spawner entities that name a monster class (monstermaker / squadmaker / env_xenmaker / trigger_createentity)
 MAKER_KEYS = {"monstermaker": "monstertype", "squadmaker": "monstertype", "env_xenmaker": "monstertype",
               "trigger_createentity": "m_iszCreateClassname"}
@@ -160,6 +185,7 @@ MONSTER_MODEL = {
     "monster_headcrab": "headcrab", "monster_houndeye": "houndeye", "monster_alien_controller": "controller",
     "monster_bigmomma": "big_mom", "monster_nihilanth": "nihilanth", "monster_barnacle": "barnacle", "monster_tentacle": "tentacle",
     "monster_ichthyosaur": "icky", "monster_leech": "leech", "monster_apache": "apache",
+    "monster_alien_voltigore": "voltigore", "monster_alien_babyvoltigore": "baby_voltigore", "monster_geneworm": "geneworm",
 }
 
 

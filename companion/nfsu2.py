@@ -9,11 +9,18 @@ Route (the existing model-pack route, nothing new for the world protocol):
   [GSVR-REQ] models=nfsu2.room.<room> req=<n>  -> GSN1 room pack (FRONTEND/PLATFORMS/<Room>.BIN: atlas + prelight + turntable), e.g. nfsu2.room.crib01
   [GSVR-REQ] models=nfsu2.sound.<set> req=<n>   -> GSNS sound pack (tools/nfsu2_sound.py: mono float32 clips decoded from SOUND/**.abk; sets skid, nos, turbo,
                                                   shift, crash, env, fx, engine<NN>), e.g. models=nfsu2.sound.engine22
+  [GSVR-REQ] models=nfsu2.art.title req=<n>     -> GSNA image pack (tools/nfsu2_art.py: the key art "PC_LOAD" of GLOBAL/GlobalB.lzc, RGBA32 + mips; garage poster)
+  [GSVR-REQ] models=nfsu2.music.index req=<n>   -> JSON track list of the EA Trax soundtrack (tools/nfsu2_music.py: SDATA/sdat.viv pfdata/MusicSFx.mus, 43 streams)
+  [GSVR-REQ] models=nfsu2.music.t<NN> req=<n>   -> GSNM music pack of track NN (interleaved stereo float32, decoded on request ~1 min, cached; docs/nfsu2_music.md)
   [GSVR-REQ] models=nfsu2.track.<r><ev> req=<n> -> GSN1 track pack (TRACKS/STREAML4R<r>.BUN corridor of event <ev> + collision quads + lap path +
                                                   start line), e.g. nfsu2.track.c4301
   [GSVR-REQ] models=nfsu2.city.<r> req=<n>      -> GSC1 open-city index of region <r> (road graph of all event routes, streaming tiles with box / size /
                                                   neighbours, ambient traffic loop routes), e.g. nfsu2.city.a (docs/nfsu2_city.md)
   [GSVR-REQ] models=nfsu2.tile.<r><n> req=<n>   -> GSN1 track pack of streaming tile <n> of that city plan (shared city coordinate frame), e.g. nfsu2.tile.a17
+  [GSVR-REQ] models=nfsu2.career.all req=<n>    -> the career pack (JSON, tools/nfsu2_career.py from GLOBALB: events with prize + route ids, car unlocks, part prices /
+                                                  unlock rules, performance packages, stage rules; GsvrNfsCareer, docs/nfsu2_career.md)
+  [GSVR-REQ] models=nfsu2.events.all req=<n>    -> the event catalogue (JSON, nfsu2-tracks: every race event of the install with kind, display name, laps,
+                                                  route length, start grid / barrier groups, 64-point route outline; GsvrNfsTrackBoard)
 status.json "ownership": {"nfsu2": true} once an install with SPEED2.EXE + GLOBAL/GLOBALB.BUN + CARS/ was found; /index.json "nfsu2" lists the
 cars (lower-case ids of CARS/<NAME>/GEOMETRY.BIN with a physics record), ROOMS and TRACKS the install has.
 
@@ -33,16 +40,23 @@ CONVERTER = "nfsu2_pack.py"
 SOURCE_FILE = "nfsu2_SOURCE.txt"
 MAX_PACK = 100 * 1024 * 1024
 ROOMS = ("crib01", "carlot01", "showroom", "paintshop01", "partsshop01", "perfshop01", "audioshop01", "megaloshop01")
-TRACKS = ("c4301", "a4011")               # events the world knows (L4RC drift-arena circuit, L4RA Bayview downtown circuit); others build too if the files exist
+TRACKS = ("c4301", "a4011")               # the first tracks of the world's list; tracks_in() lists every event route of the install (nfsu2-tracks)
 REG = (("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\EA GAMES\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\WOW6432Node\Electronic Arts\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "InstallDir"))
 DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
-SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile)\.([a-z0-9_]{1,16})$")
+SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile|events|art|music|career)\.([a-z0-9_]{1,16})$")
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
-PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.gsn$")
+PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.gsn$")
+BATCH_MAX = 90 * 1024 * 1024               # one GSB1 box (models=a,b,c) stays under VRChat's ~100 MB string download
+BATCH_PARTS = 24
+BOX_MAGIC = b"GSB1"
+ART_CONVERTER = "nfsu2_art.py"             # garage art (the title key art): GSNA image pack
+CAREER_CONVERTER = "nfsu2_career.py"       # career pack (nfsu2.career.all): compact JSON of the career tables (docs/nfsu2_career.md)
+MUSIC_CONVERTER = "nfsu2_music.py"         # EA Trax soundtrack (EALayer3 streams of SDATA/sdat.viv): JSON index + GSNM track packs
+MUSIC_KEEP = 8                             # GSNM packs kept (a stereo float32 track is ~38 MB); the index + art packs count with the normal KEEP
 KEEP = 100                                 # GSN1 packs kept in the cache besides the pinned garage packs (car ~4.6 MB, room ~11 MB, track ~8 MB, tune ~8.5 MB, sound sets)
 # nfsu2-preload: the cars of the world's car lot (GsvrNfsCarLot.Rows; test_nfsu2_prebuild checks the list against the world source). The background pre-build
 # (nfsprebuild.py) builds car + tune pack of each of them (29 x 4.6 + 29 x 8.5 MB = ~380 MB) and PackBuilder.pinned keeps them out of the prune.
@@ -156,11 +170,27 @@ def rooms_in(root):
 
 
 def tracks_in(root):
+    """every event route of the install (nfsu2-tracks): <region><event> for each TRACKS/ROUTESL4R<r>/Paths<4 digits>.bin whose STREAML4R<r>.BUN exists;
+    TRACKS first (the world's first entries), then by event id."""
     out = []
-    for t in TRACKS:
-        if ci_path(root, "TRACKS", "STREAML4R%s.BUN" % t[0]) and ci_path(root, "TRACKS", "ROUTESL4R%s" % t[0], "Paths%s.bin" % t[1:]):
-            out.append(t)
-    return out
+    td = ci_path(root, "TRACKS")
+    try:
+        dirs = sorted(os.listdir(td)) if td else []
+    except OSError:
+        dirs = []
+    for d in dirs:
+        m = re.match(r"^ROUTESL4R([A-Za-z])$", d, re.I)
+        if not m or not ci_path(root, "TRACKS", "STREAML4R%s.BUN" % m.group(1)):
+            continue
+        try:
+            names = os.listdir(os.path.join(td, d))
+        except OSError:
+            continue
+        for f in names:
+            fm = re.match(r"^paths(\d{4})\.bin$", f, re.I)
+            if fm:
+                out.append(m.group(1).lower() + fm.group(1))
+    return [t for t in TRACKS if t in out] + sorted((t for t in out if t not in TRACKS), key=lambda t: (t[1:], t[0]))
 
 
 def sounds_in(root):
@@ -178,13 +208,36 @@ def sounds_in(root):
     return out
 
 
+def arts_in(root):
+    """art ids the install can build (title = the key art in GLOBAL/GlobalB.lzc)"""
+    return ["title"] if ci_path(root, "GLOBAL", "GlobalB.lzc") else []
+
+
+def music_in(root):
+    """music ids the install can build: 'index' + one 'tNN' per stream of SDATA/sdat.viv pfdata/MusicSFx.mus (via tools/nfsu2_music.py; [] without it)"""
+    try:
+        mod = _load_tool(MUSIC_CONVERTER, "nfsu2_music")
+        return list(mod.tracks_in(root))
+    except Exception:
+        return []
+
+
+def _load_tool(script, name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, os.path.join(runtime.tools_dir(), script))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_index(own):
     """-> {"nfsu2": {appid, name, game_root, maps: {}, cars, rooms, tracks}} for an allowed install (no map route: the packs go through models=)."""
     e = own.get(MOD)
     if not e or not e.get("allowed"):
         return {}
     root = e["game_root"]
-    return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "rooms": rooms_in(root), "tracks": tracks_in(root), "sounds": sounds_in(root)}}
+    return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "rooms": rooms_in(root), "tracks": tracks_in(root), "sounds": sounds_in(root), "art": arts_in(root), "music": music_in(root)}}
 
 
 def parse_spec(mod):
@@ -199,11 +252,48 @@ def parse_spec(mod):
         raise RuntimeError(f"bad track '{ident}'")
     if kind == "sound" and ident not in SOUND_SETS and not re.match(r"^engine(?:[0-3][0-9]|40)$", ident):
         raise RuntimeError(f"unknown sound set '{ident}'")
+    if kind == "art" and ident != "title":
+        raise RuntimeError(f"unknown art '{ident}'")
+    if kind == "music" and not re.match(r"^(index|t[0-9]{2})$", ident):
+        raise RuntimeError(f"bad music id '{ident}' (index / t00..t99)")
     if kind == "city" and not re.match(r"^[abcdfghr]$", ident):
         raise RuntimeError(f"bad city region '{ident}'")
     if kind == "tile" and not re.match(r"^[abcdfghr][0-9]{1,4}$", ident):
         raise RuntimeError(f"bad city tile '{ident}'")
+    if kind == "career" and ident != "all":
+        raise RuntimeError(f"bad career pack '{ident}'")
+    if kind == "events" and ident != "all":
+        raise RuntimeError(f"bad event catalogue '{ident}'")
     return kind, ident
+
+
+def parse_batch(mod):
+    """'nfsu2.car.supra,tune.supra,nfsu2.room.crib01,' -> ['nfsu2.car.supra', 'nfsu2.tune.supra', 'nfsu2.room.crib01'] (items after the first may
+    drop the 'nfsu2.' prefix; empty items ignored, so a trailing comma = a one-item box). RuntimeError on a bad item / too many / duplicates."""
+    out = []
+    for it in (mod or "").lower().split(","):
+        it = it.strip()
+        if not it:
+            continue
+        if not it.startswith(MOD + "."):
+            it = MOD + "." + it
+        parse_spec(it)
+        if it in out:
+            raise RuntimeError(f"duplicate pack {it} in a batch")
+        out.append(it)
+    if not out:
+        raise RuntimeError("empty batch")
+    if len(out) > BATCH_PARTS:
+        raise RuntimeError(f"batch too long ({len(out)} > {BATCH_PARTS})")
+    return out
+
+
+def box_head(req, sizes):
+    """GSB1 box header: 'GSB1', i32 version 1, i32 count, i32 len(req), req ASCII padded to 4, count x i32 part size; the parts follow in order.
+    The req inside lets a world that fetched /pack/models.bin without a status poll reject a stale answer."""
+    rb = (req or "").encode("ascii", "replace")[:32]
+    rb += b"\0" * (-len(rb) % 4)
+    return BOX_MAGIC + struct.pack("<iii", 1, len(sizes), len(rb)) + rb + b"".join(struct.pack("<i", z) for z in sizes)
 
 
 def input_files(root, kind, ident):
@@ -223,6 +313,13 @@ def input_files(root, kind, ident):
         if not out:
             raise RuntimeError(f"no sound files for '{ident}' in this install")
         return out
+    if kind in ("art", "music"):                         # one source file: the art lives in GlobalB.lzc, the music in SDATA/sdat.viv (size + mtime = the cache key)
+        main = ("GLOBAL", "GlobalB.lzc") if kind == "art" else ("SDATA", "sdat.viv")
+        p = ci_path(root, *main)
+        if not p:
+            raise RuntimeError(f"{'/'.join(main)} not in this install")
+        st = os.stat(p)
+        return [("/".join(main), st.st_size, st.st_mtime_ns)]
     want = [("GLOBAL", "GLOBALB.BUN")]
     if kind == "tune":
         main = ("CARS", ident, "GEOMETRY.BIN")
@@ -235,6 +332,17 @@ def input_files(root, kind, ident):
         want += [("GLOBAL", "InGameRace.bun"), ("GLOBAL", "InGameCommon.bun"), ("GLOBAL", "HUD_CustomTextures_00.bin")]   # HUD atlas (optional)
     elif kind == "room":
         main = ("FRONTEND", "PLATFORMS", ident + ".bin")
+    elif kind == "career":                                           # career tables: GLOBALB only (names, prices, rules)
+        main = ("GLOBAL", "GLOBALB.BUN")
+    elif kind == "events":                                           # event catalogue: the catalog + every route / start marker / barrier table
+        main = ("GLOBAL", "GLOBALB.BUN")
+        td = ci_path(root, "TRACKS")
+        for d in sorted(os.listdir(td)) if td else ():
+            dp = os.path.join(td, d)
+            if re.match(r"^ROUTESL4R[A-Za-z]$", d, re.I) and os.path.isdir(dp):
+                want += [("TRACKS", d, f) for f in sorted(os.listdir(dp)) if re.match(r"^(paths\d{4}|trackposmarkersall)\.bin$", f, re.I)]
+            elif re.match(r"^L4R[A-Za-z]\.BUN$", d, re.I):
+                want.append(("TRACKS", d))
     elif kind in ("city", "tile"):
         main = ("TRACKS", "STREAML4R%s.BUN" % ident[0])
         want += [("TRACKS", "L4R%s.BUN" % ident[0]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun")]
@@ -263,9 +371,19 @@ def validate_pack(path):
         raise RuntimeError(f"pack too large for VRChat ({size} > {MAX_PACK} bytes)")
     with open(path, "rb") as fh:
         b = fh.read(32)
+        if b[:1] == b"{" and b[:10] != b'{"gsnm":1,':                                                     # event catalogue / career pack (JSON)
+            fh.seek(0)
+            raw = fh.read()
+            return _validate_career(raw, size) if raw[:12] == b'{"career":1,' else _validate_events(raw, size)
         if b[:4] == b"GSNS":                                                  # sound pack (tools/nfsu2_sound.py): its own header / directory / bounds check
             fh.close()
             return _validate_sound(path)
+        if b[:4] == b"GSNA":                                                  # art pack (tools/nfsu2_art.py)
+            fh.close()
+            return _validate_tool(path, ART_CONVERTER, "nfsu2_art", "ArtError")
+        if b[:4] == b"GSNM" or b[:10] == b'{"gsnm":1,':                      # music pack / index (tools/nfsu2_music.py)
+            fh.close()
+            return _validate_tool(path, MUSIC_CONVERTER, "nfsu2_music", "MusicError")
         if b[:4] == b"GSC1":
             fh.seek(0)
             return _validate_city(fh.read(), size)
@@ -290,6 +408,39 @@ def validate_pack(path):
     return size
 
 
+def _validate_events(b, size):
+    """the event catalogue (nfsu2_pack.build_events): JSON object with v and an events list of dicts with id / kind / name / ok."""
+    import json
+    try:
+        d = json.loads(b.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise RuntimeError(f"event catalogue is not JSON: {e}")
+    if not isinstance(d, dict) or not isinstance(d.get("events"), list) or not d["events"]:
+        raise RuntimeError("event catalogue without events")
+    for e in d["events"]:
+        if not isinstance(e, dict) or not all(k in e for k in ("id", "kind", "name", "ok")):
+            raise RuntimeError("event catalogue entry malformed")
+    return size
+
+
+def _validate_career(b, size):
+    """the career pack (tools/nfsu2_career.py): JSON object with career = 1, the event table, stage targets, cars, categories and packages in sane shapes."""
+    import json
+    try:
+        d = json.loads(b.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise RuntimeError(f"career pack is not JSON: {e}")
+    if not isinstance(d, dict) or d.get("career") != 1:
+        raise RuntimeError("not a career pack")
+    for k, n in (("ev", 100), ("cats", 50), ("packs", 30), ("tg", 6), ("close", 6), ("shops", 10)):
+        if not isinstance(d.get(k), list) or len(d[k]) < n:
+            raise RuntimeError(f"career pack: '{k}' missing or too short")
+    for e in d["ev"]:
+        if not isinstance(e, dict) or not all(k in e for k in ("n", "k", "c", "s", "p", "r")) or not isinstance(e["r"], list):
+            raise RuntimeError("career pack: event entry malformed")
+    return size
+
+
 def _validate_sound(path):
     import importlib.util
     spec = importlib.util.spec_from_file_location("nfsu2_sound", os.path.join(runtime.tools_dir(), SOUND_CONVERTER))
@@ -299,6 +450,14 @@ def _validate_sound(path):
         return mod.validate_header(path)
     except mod.SoundError as e:
         raise RuntimeError(str(e))
+def _validate_tool(path, script, name, err):
+    mod = _load_tool(script, name)
+    try:
+        return mod.validate_header(path)
+    except getattr(mod, err) as e:
+        raise RuntimeError(str(e))
+
+
 def _validate_city(b, size):
     """independent GSC1 (open-city index) check: header, directory in bounds, required tags, fixed record sizes."""
     ver, kind, n, doff = struct.unpack_from("<4i", b, 4)
@@ -382,27 +541,44 @@ class PackBuilder:
         return out
 
     def prune(self, cache_dir, keep_path, log=print):
-        """oldest packs beyond KEEP go. Pinned garage packs of the CURRENT converter version (self.pinned) are exempt and not counted; a pinned spec of an
-        older converter version is an ordinary (old) pack."""
-        try:
-            packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
-                           if f.startswith(MOD + "-") and f.endswith(".gsn"))
-        except OSError:
-            return
-        if self.pinned:
-            packs = [(m, f) for m, f in packs if not self.is_pinned(f)]
-        for _m, f in packs[:-KEEP]:
-            if os.path.join(cache_dir, f) != keep_path:
-                try:
-                    os.remove(os.path.join(cache_dir, f))
-                    log(f"nfsu2: dropped old pack {f}")
-                except OSError:
-                    pass
+        """oldest packs beyond KEEP go (music packs ~38 MB: own smaller budget). Pinned garage packs of the CURRENT converter version (self.pinned) are
+        exempt and not counted; a pinned spec of an older converter version is an ordinary (old) pack."""
+        for ext, keep in ((".gsn", KEEP), (".gsm", MUSIC_KEEP)):
+            try:
+                packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
+                               if f.startswith(MOD + "-") and f.endswith(ext))
+            except OSError:
+                return
+            if self.pinned:
+                packs = [(m, f) for m, f in packs if not self.is_pinned(f)]
+            for _m, f in packs[:-keep]:
+                if os.path.join(cache_dir, f) != keep_path:
+                    try:
+                        os.remove(os.path.join(cache_dir, f))
+                        log(f"nfsu2: dropped old pack {f}")
+                    except OSError:
+                        pass
 
     def is_pinned(self, filename):
         """nfsu2-<kind>-<ident>-<inputhash16>-<version>[-zfix].gsn of a pinned spec and of this converter version"""
         m = PACK_FILE.match(filename)
         return bool(m) and (m.group(1), m.group(2)) in self.pinned and m.group(3) == self.version
+
+    def build_batch(self, cache_dir, mod, game_root, log=print):
+        """models=a,b,c: every part built / cached like a single request (the converter ran per part, so a part is reused by later single or
+        batch requests); -> dict(parts=[path..], sizes=[..], size=total, cached, seconds). The companion streams head + parts (no box file on disk)."""
+        t0 = time.monotonic()
+        specs = parse_batch(mod)
+        parts, sizes, cached, got = [], [], True, []
+        for sp in specs:
+            r = self.build(cache_dir, sp, game_root, log=log)
+            if parts and sum(sizes) + r["size"] > BATCH_MAX:       # the box is full: the rest is not built now; the box carries fewer packs (head count),
+                log(f"nfsu2: box full at {len(parts)} of {len(specs)} packs ({sum(sizes)} bytes): the world asks for the rest again")   # the world requests the missing ones (single / next box)
+                break
+            parts.append(r["path"]); sizes.append(r["size"]); got.append(sp); cached = cached and r["cached"]
+        total = sum(sizes)
+        key = MOD + "-box-" + hashlib.sha1("|".join(os.path.basename(x) for x in parts).encode()).hexdigest()[:16]
+        return dict(path=None, parts=parts, sizes=sizes, specs=got, size=total, key=key, cached=cached, seconds=round(time.monotonic() - t0, 3))
 
     def build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
@@ -412,7 +588,7 @@ class PackBuilder:
         for rel, size, mtime in input_files(game_root, kind, ident):
             h.update(f"{rel}\0{size}\0{mtime}\n".encode())
         key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}"
-        final = os.path.join(cache_dir, key + ".gsn")
+        final = os.path.join(cache_dir, key + (".gsm" if kind == "music" and ident != "index" else ".gsn"))
         if os.path.isfile(final):
             try:
                 size = validate_pack(final)
@@ -423,8 +599,8 @@ class PackBuilder:
                 os.remove(final)
         tmp = os.path.join(cache_dir, key + ".tmp")
         argv = self.argv(kind=kind, ident=ident, game_root=game_root, out=tmp)
-        if kind == "sound":                                           # tools/nfsu2_sound.py build <set> (own converter script, same low priority subprocess)
-            sc = os.path.join(os.path.dirname(self.converter), SOUND_CONVERTER)
+        if kind in ("sound", "art", "music", "career"):               # tools/nfsu2_<x>.py build <id> (own converter script, same low priority subprocess)
+            sc = os.path.join(os.path.dirname(self.converter), {"sound": SOUND_CONVERTER, "art": ART_CONVERTER, "music": MUSIC_CONVERTER, "career": CAREER_CONVERTER}[kind])
             argv = [tok.format(python=self.python, converter=sc, ident=ident, game_root=game_root, out=tmp)
                     for tok in shlex.split(runtime.script_prefix(self.frozen) + " build {ident} --game-root {game_root} --out {out}", posix=True)]
             if argv and argv[0] == self.python and "-X" not in argv[1:3] and not self.frozen:
@@ -432,7 +608,7 @@ class PackBuilder:
         log("nfsu2 build: " + " ".join(shlex.quote(a) for a in argv))
         try:
             with buildprog.TRACKER.job("models", MOD, f"{kind} {ident}") as job:
-                r = buildprog.run(argv, self.timeout, on_line=job.feed, **runtime.low_priority_kwargs(), cwd=cache_dir, stdin=subprocess.DEVNULL)
+                r = buildprog.run(argv, max(self.timeout, 1800) if kind == "music" else self.timeout, on_line=job.feed, **runtime.low_priority_kwargs(), cwd=cache_dir, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"nfsu2 converter timeout after {self.timeout}s")
         except OSError as e:
