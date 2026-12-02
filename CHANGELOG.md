@@ -2,6 +2,15 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.8 (beta channel test build)
+
+- Need for Speed Underground 2 (test): sharper track textures; car lights and paint colours fixed.
+- Need for Speed Underground 2 (test): tracks are prepared in the background so races start sooner.
+- Need for Speed Underground 2 (test): the original menu art and font from your own install.
+- Ragnarok Online (test): the "update needed" message no longer gets stuck.
+- Ragnarok Online (test): 23 missing maps (towns, Mjolnir, Clock Tower and more) and the pyramid monsters now appear.
+- Beta only: Stable installs stay on stable (v0.9.65).
+
 ## 0.9.67-beta.7 (beta channel test build)
 
 - Need for Speed Underground 2 (test): car look fixes - wheels sit on the right mounts and follow the body height, dark reflective window glass, a soft shadow under the car, licence plate and exhaust tips in place. Car packs rebuild once.

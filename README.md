@@ -75,7 +75,7 @@ The Windows build also runs under Wine/Proton. Since 0.9.42.1 it looks for VRCha
 
 ## Need for Speed Underground 2 (test)
 
-A beta-channel test build for the Need for Speed Underground 2 world (bring your own game: you need your own NFSU2 install). Cars are built from your own install: wheels, dark reflective glass, shadow, licence plate and exhaust look like in the game, other players' cars show up as ghost cars in multiplayer races, the career data is read from your install, and every race event of the game is a track. Several packs now travel in one download, so rooms, tracks and cars load faster. Get it through the beta channel (see below); the normal releases are not affected.
+A beta-channel test build for the Need for Speed Underground 2 world (bring your own game: you need your own NFSU2 install). Cars are built from your own install: wheels, dark reflective glass, shadow, licence plate and exhaust look like in the game, other players' cars show up as ghost cars in multiplayer races, the career data is read from your install, and every race event of the game is a track. Several packs now travel in one download, so rooms, tracks and cars load faster. Beta 8 adds sharper track textures, fixed car lights and paint colours, background track preparation and the original menu art and font from your install. Get it through the beta channel (see below); the normal releases are not affected.
 
 ## CoD: World at War (test)
 
