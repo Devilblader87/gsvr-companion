@@ -47,7 +47,7 @@ with open(os.path.join(ROSE_CONV, "SOURCE_HASHES"), encoding="utf-8") as _f:
 ROSE_DATA = [(os.path.join(ROSE_CONV, f), "rose_conv") for f in ("VERSION_SOURCE", "lobby_default.json")]
 # Ragnarok converter (companion/ro_conv, BYOG: map + Novice sprites from the player's own data.grf; docs/design/ro_pack.md, ro_sprites.md). A real package
 # (relative imports); it reuses rpg1 / rosedds of rose_conv (already bundled through ROSE_MODULES + the rose_conv pathex). rosebuild flavor RO imports "ro_conv".
-RO_MODULES = ["ro_conv", "ro_conv.api", "ro_conv.grf", "ro_conv.rofmt", "ro_conv.img", "ro_conv.mappack", "ro_conv.sprite", "ro_conv.__main__"]
+RO_MODULES = ["ro_conv", "ro_conv.api", "ro_conv.grf", "ro_conv.rofmt", "ro_conv.img", "ro_conv.mappack", "ro_conv.sprite", "ro_conv.mobsets", "ro_conv.jobmobsets", "ro_conv.__main__"]
 _ro_missing = [m for m in RO_MODULES if not os.path.isfile(os.path.join(COMP, *m.split(".")) + ".py") and not os.path.isfile(os.path.join(COMP, m, "__init__.py"))]
 if _ro_missing:
     raise SystemExit("gsvr.spec: ro_conv modules missing: " + ", ".join(_ro_missing))

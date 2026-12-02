@@ -19,12 +19,13 @@ def bhash(s):
     return h
 
 def parse(buf):
-    """-> list of dict(name, hash, bmin, bmax, matrix, slots, mats, verts[(pos,nrm,col,uv)], subs[(cnt,mat,slot,start)], idx[])"""
+    """-> list of dict(name, hash, bmin, bmax, matrix, slots, mats, verts[(pos,nrm,col,uv)], subs[(cnt,texi,mati,start)],
+    subflags (one u32 shader-flag word per submesh, +0x38), idx[])"""
     ch = walk(buf); parts = []; cur = None
     for d, off, cid, size, k in ch:
         body = off + 8
         if cid == 0x80134010:
-            cur = {'slots': [], 'mats': [], 'verts': [], 'subs': [], 'idx': ()}; parts.append(cur)
+            cur = {'slots': [], 'mats': [], 'verts': [], 'subs': [], 'subflags': [], 'idx': ()}; parts.append(cur)
         elif cur is None: continue
         elif cid == 0x134011:
             s = buf[body:body + size]
@@ -47,6 +48,7 @@ def parse(buf):
             for r in range(len(sb) // 60):
                 f = struct.unpack_from('<15I', sb, r * 60)
                 cur['subs'].append((f[3], f[7], f[8], f[13]))
+                cur['subflags'].append(f[14])           # +0x38 shader flags (0x40 = worldreflect / road surface)
         elif cid == 0x134B03:
             ib = strip11(buf[body:body + size]); cur['idx'] = struct.unpack('<%dH' % (len(ib) // 2), ib[:len(ib) // 2 * 2])
     for p in parts: _decode_verts(p)

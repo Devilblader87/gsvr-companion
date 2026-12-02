@@ -13,8 +13,9 @@ owner's install by hash linking (bStringHash of the name strings, see tools/ug2g
   0x34a14  brand records, 68 B (35): name[32], label[32], u32 hash (part brands that sponsors / shops reference)
   0x34a18  stage records, 80 B (6 = stage 0 .. 5): +0 u32 (b0 stage, b1 sponsors, u16 value), +8 five sponsor hashes (stages 2..5), +0x28 u32 hash of the stage's closing
            event, +0x2C 16 B per-kind counts, +0x3C u32 (3 u8 thresholds), +0x40 f32 x3
-  0x34a19  sponsor contracts, 16 B (20): u16 string offset, u16 RACE PAYOUT per sponsor event (FUN_00532e50), 4 u8 (three requirement numbers), u32 sponsor hash,
-           u16 signing CASH (FUN_00532cf0), u16 bonus
+  0x34a19  sponsor contracts, 16 B (20): u16 string offset, u16 RACE PAYOUT per sponsor event (FUN_00532e50), 3 requirement bytes + 1 padding byte (always 0), u32 sponsor hash,
+           u16 signing CASH (FUN_00532cf0), u16 bonus (0..275; what it pays for is not traced). The 3 requirement bytes are race-kind codes (1 circuit 2 drift 3 drag 4 sprint 5 streetx) of
+           the 3 "races of sponsor's choice"; INFERRED from the sponsor events of each stage, docs/career.md section 1c.
   0x34a16  DVD covers + magazine show pictures, 64 B (30): name[32] (leftovers), name hash @+0x20, u8 camera, u8 stage, u16 cash 500 @+0x24, ...
   0x34a1b  magazine / unique-item unlocks, 24 B (28): u16 a, u16 b, u32 type|threshold, u32 SMS hash, u32 picture or shop hash, u32 value, u32 kind bytes
   0x34a1e  city trigger-zone cash bonus, 12 B (59): u16 CASH (50..400), u8 cond, u8 flag index, u32 value, u32 zone key   (read_cash_zones)
@@ -36,6 +37,9 @@ from ug2geom import bhash
 CAREER = 0x80034A10
 KIND = {0: 'circuit', 1: 'sprint', 2: 'streetx', 3: 'url', 4: 'drag', 5: 'drift'}
 CLASS = {1: 'sponsor', 2: 'url', 3: 'regular'}
+# 0x34A19 +4..+6: three race-kind codes = the 3 "races of sponsor's choice" of a contract (INFERRED, docs/career.md 1c; not the event KIND ids)
+REQ_KIND = {1: 'circuit', 2: 'drift', 3: 'drag', 4: 'sprint', 5: 'streetx'}
+REQ_CONFIDENCE = 'INFERRED'
 REGION = {1: 'CC', 2: 'UC', 3: 'SH', 4: 'IND_W', 5: 'IND_E'}
 OPP_TYPE = 0x7710F0E0
 EV_REC, SHOP_REC, BRAND_REC, STAGE_REC, DEAL_REC, DVD_REC, MAG_REC, SLOT_REC, OFFER_REC, GOAL_REC, CHAIN_REC = 136, 160, 68, 80, 16, 64, 24, 12, 40, 20, 12
@@ -136,11 +140,52 @@ def read_stages(c, names):
 
 
 def read_deals(c, names):
+    """0x34A19 -> sponsor contracts. `req` / `req_raw` = the 3 raw requirement bytes (+4..+6), `req_pad` = the always-0 byte +7. The bytes are
+    race-kind codes, not counts (REQ_KIND, docs/career.md 1c); decode them with decode_requirement() / sponsor_offers()."""
     out = []
     for r in _recs(c, DEAL_REC):
         h = struct.unpack_from('<I', r, 8)[0]
-        out.append({'sponsor': names.get(h, '%08x' % h), 'id': struct.unpack_from('<H', r, 0)[0], 'race_payout': struct.unpack_from('<H', r, 2)[0], 'req': list(r[4:7]),
-                    'cash': struct.unpack_from('<H', r, 12)[0], 'bonus': r[14], 'x': r[15]})
+        out.append({'sponsor': names.get(h, '%08x' % h), 'id': struct.unpack_from('<H', r, 0)[0], 'race_payout': struct.unpack_from('<H', r, 2)[0],
+                    'req': list(r[4:7]), 'req_raw': list(r[4:7]), 'req_pad': r[7],
+                    'cash': struct.unpack_from('<H', r, 12)[0], 'bonus': struct.unpack_from('<H', r, 14)[0]})
+    return out
+
+
+def decode_requirement(req):
+    """3 raw 0x34A19 requirement bytes -> race-kind names (REQ_KIND); unknown codes stay 'codeN'. INFERRED mapping (docs/career.md 1c)."""
+    return [REQ_KIND.get(b, 'code%d' % b) for b in req]
+
+
+def sponsor_offers(stages, deals, brands, events):
+    """stages + 0x34A19 deals + brands + events -> {stage index: [offer, ...]} (5 per stage for stages 2..5, empty for 0..1).
+    Each offer joins the deal to the stage's sponsor slot and decodes its 3 requirement bytes against the stage's class='sponsor' events:
+    required_sponsor_races = number of requirement bytes (3), required_kinds = one race kind per byte, available_by_kind = sponsor
+    events of that kind in the stage. The decode is INFERRED (no exe branch reading +4..6 was traced)."""
+    by_brand = {b['name']: b for b in brands}
+    by_sponsor = {}
+    for d in deals: by_sponsor.setdefault(d['sponsor'], d)
+    avail = {}
+    for e in events:
+        if e['class'] == 'sponsor': avail[(e['stage'], e['kind'])] = avail.get((e['stage'], e['kind']), 0) + 1
+    out = {}
+    for st in stages:
+        offers = []
+        for sp in st['sponsors']:
+            d = by_sponsor.get(sp)
+            if d is None: continue
+            req = list(d.get('req_raw', d.get('req', [])))
+            kinds = decode_requirement(req)
+            need = {}
+            for k in kinds: need[k] = need.get(k, 0) + 1
+            have = {k: avail.get((st['index'], k), 0) for k in need}
+            b = by_brand.get(sp)
+            offers.append({'stage': st['index'], 'name': sp, 'brand': b['label'] if b else None,
+                           'brand_hash': b['hash'] if b else None, 'signing_bonus': d['cash'], 'bonus': d['bonus'],
+                           'race_payout': d['race_payout'], 'required_sponsor_races': len(req), 'requirement_bytes': req,
+                           'required_kinds': kinds, 'required_by_kind': need, 'available_by_kind': have,
+                           'requirement_satisfiable': all(have[k] >= n for k, n in need.items()),
+                           'requirement_confidence': REQ_CONFIDENCE})
+        out[st['index']] = offers
     return out
 
 
@@ -441,6 +486,8 @@ def read_career(globalb, streaml4ra=None, paths=None, perf_names=None):
            'car_unlocks': read_car_unlocks(ch.get(0x34A1F, b''), names, car_names(globalb), ev), 'cash_zones': read_cash_zones(ch.get(0x34A1E, b'')),
            'sms': read_sms(ch.get(0x34A17, b''), ch[0x34A1D]), 'rules': RULES, 'carslot_db': list(CARSLOT_DB), 'slot_category': {str(k): v for k, v in sorted(SLOT_CATEGORY.items())},
            'strings': len(strs)}
+    offers = sponsor_offers(res['stages'], res['sponsor_deals'], res['brands'], ev)
+    for st in res['stages']: st['offers'] = offers.get(st['index'], [])
     try: res['part_prices'] = price_table(globalb, res['part_unlocks'])
     except (KeyError, struct.error, IndexError): res['part_prices'] = []   # no part DB (synthetic input)
     if streaml4ra is not None: res['shop_beams'] = shop_beams(streaml4ra)
@@ -473,9 +520,10 @@ def main(argv):
         except (ValueError, struct.error) as ex: res['exe_check'] = {'ok': False, 'reason': str(ex)}
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, 'w') as f: json.dump(res, f, indent=1)
-    print('events %d shops %d brands %d stages %d deals %d dvds %d mags %d part unlocks %d packages %d car unlocks %d cash zones %d sms %d beams %s -> %s' % (
-        len(res['events']), len(res['shops']), len(res['brands']), len(res['stages']), len(res['sponsor_deals']), len(res['dvds']), len(res['magazines']),
-        len(res['part_unlocks']), len(res['perf_packages']), len(res['car_unlocks']), len(res['cash_zones']), len(res['sms']), len(res.get('shop_beams', [])), out))
+    print('events %d shops %d brands %d stages %d deals %d offers %d dvds %d mags %d part unlocks %d packages %d car unlocks %d cash zones %d sms %d beams %s -> %s' % (
+        len(res['events']), len(res['shops']), len(res['brands']), len(res['stages']), len(res['sponsor_deals']), sum(len(s['offers']) for s in res['stages']),
+        len(res['dvds']), len(res['magazines']), len(res['part_unlocks']), len(res['perf_packages']), len(res['car_unlocks']), len(res['cash_zones']),
+        len(res['sms']), len(res.get('shop_beams', [])), out))
     print('exe check', res.get('exe_check', {}).get('ok'))
     print('locators', len(res.get('ev_locators', {})))
     return 0

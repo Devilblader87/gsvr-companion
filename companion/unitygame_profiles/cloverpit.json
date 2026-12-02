@@ -1,0 +1,98 @@
+{
+ "_doc": "CloverPit profile for companion/unitygame.py (format: docs/unity_game_converter_MODULE.md). Values derived from the game's own level2 data (UnityPy), see _src.",
+ "game": "cloverpit",
+ "eye_height_m": 1.6,
+ "floor_y": 0.0,
+ "_src_scale": "auto: enabled perspective Camera without target texture, highest depth = 'Camera Game' (Transform y 6.0, level2 path id 4043). scale = eye_height_m / (camera y - floor_y) = 1.6/6.0. The Player SphereCollider (r 1.0, center y 1.0, gravity off) is a physics proxy, not a body height.",
+ "extra_textures": [
+  "SpriteAbility_ChancesLemon",
+  "SpriteAbility_ChancesCherry",
+  "SpriteAbility_ChancesClover",
+  "SpriteAbility_ChancesBell",
+  "SpriteAbility_ChancesDiamond",
+  "SpriteAbility_ChancesCoins",
+  "SpriteAbility_ChancesSeven"
+ ],
+ "texts": {
+  "keep_prefixes": [
+   "Room/SLOT TABLE/SlotMachine"
+  ],
+  "auto_placeholder": true,
+  "_src": "the game overwrites nearly every other text at runtime (editor dummy strings 'Aaaa', 'asdasd', 'Name of charm ...'); only the slot machine screens (Spin Total Coins, Led Text, No More Spins) are kept"
+ },
+ "lever": {
+  "_src": "node 'Cube.004' under Mesh_Slotmachine/Mesh_SlotmachineLeva (static mesh, not skinned). Driven by ButtonVisualizerScript (SlotMachineScript.leverButtonVisualizer): localEuler = Lerp(start, targetLocalEuler, t), t advances ANIM_SPEED 8/s up then back (0.125 s each way). Pivot = the node's own transform origin; local Y = world +X.",
+  "node": "Cube.004",
+  "pivot_pos": [
+   -0.311,
+   5.482,
+   5.25
+  ],
+  "pivot_quat": [
+   -0.5,
+   -0.5,
+   -0.5,
+   0.5
+  ],
+  "axis": "y",
+  "rest_euler": [
+   0,
+   0,
+   0
+  ],
+  "pulled_euler": [
+   0,
+   -45,
+   0
+  ],
+  "anim_speed": 8.0,
+  "knob_pos": [
+   -0.05,
+   6.42,
+   4.31
+  ],
+  "knob_radius": 0.2,
+  "_knob_src": "centroid of the lever mesh vertices farther than 80% of the max distance from the pivot (matches 'Golden Knob Light' at 6.403 / 4.35)"
+ },
+ "grid": {
+  "_src": "world-space Canvas 'MainSreen' (Screens, anchoredPosition 0.626/1.838, size 1.4x1.1) shows RenderTexture 'SlotMachineRenderTexture' (640x480) in RawImage 'RawImage RendTex' (1.4x1.05, pivot top) inside SlotMask (1.26x0.825). Cells = the 'Grid Holder/Square c r' anchors of ScreenCamera/Canvas (x -0.9..0.9 step 0.45, y 0.7/0.205/-0.294) scaled by k = maskWidth / (5 * 0.45) = 0.56 into the mask, centred through the RawImage. They tile the mask exactly.",
+  "rows": 3,
+  "cols": 5,
+  "origin": [
+   -1.754,
+   5.8327,
+   4.6516
+  ],
+  "col_step": [
+   0.252,
+   0.0,
+   -0.0
+  ],
+  "row_step": [
+   -0.0,
+   -0.276,
+   -0.0262
+  ],
+  "quat": [
+   0.04724,
+   0.0,
+   -0.0,
+   0.99888
+  ],
+  "cell_size": [
+   0.227,
+   0.227
+  ]
+ },
+ "skip_boxes": [
+  {
+   "pos": [
+    -0.311,
+    5.482,
+    5.25
+   ],
+   "radius": 0.02
+  }
+ ],
+ "_skip_boxes_src": "the lever's own BoxCollider (level2 Cube.004, static in the pack) would block the replacement handle"
+}

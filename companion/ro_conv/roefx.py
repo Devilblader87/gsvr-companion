@@ -37,7 +37,7 @@ if _ROSE not in sys.path:
 import rpg1 as P            # noqa: E402
 
 FX_PACK = 'roefx'
-FX_REV = 1
+FX_REV = 2          # w54 social: + the 34 emotion effects emo0 .. emo33 (emotion.spr action k); a rev 1 pack has no emotions (the world shows a bubble text instead)
 TAG_RFCY = b'RFCY'
 RFCY_VERSION = 1
 RFCY_HDR = struct.Struct('<4I')
@@ -90,8 +90,8 @@ def strp(name):
     return dict(kind='str', file=name)
 
 
-def sprp(name, dur=None, yoff=0.0):
-    return dict(kind='spr', file=name, dur=dur, yoff=yoff)
+def sprp(name, dur=None, yoff=0.0, action=0):
+    return dict(kind='spr', file=name, dur=dur, yoff=yoff, action=action)
 
 
 def flip(texs, n, dur, spread=0.6, size=80.0, z=0.6):
@@ -182,6 +182,10 @@ WORLD_FX = {
     'tex_firebolt': [texonly(_FIRE)], 'tex_coldbolt': [texonly(['icearrow.tga'])], 'tex_arrow': [texonly(['arrown.tga'])], 'tex_soul': [texonly(['ghost.bmp'])],
     'tex_spark': [texonly(['pok3.tga'])],
 }
+# w54 social: the 34 emotions of the client (GsvrRoSocial.LEmoteFx): emo<k> = action k of data\\sprite\\이팩트\\emotion.spr / .act (the player's own client, BYOG), shown above the head for 3.5 s.
+# yoff -105 = just over the head of a 70 px character in STR pixels (an estimate, to be seen on a client); from memory: action index = emotion id (rAthena ET_*).
+EMOTIONS = 34
+WORLD_FX.update(dict(('emo%d' % _k, [sprp('emotion', dur=3.5, yoff=-105.0, action=_k)]) for _k in range(EMOTIONS)))
 # the world's effect name for each loop / instance-duration effect (the rest play once)
 LOOPING = ('portal',)
 
@@ -279,10 +283,14 @@ def bake_grow(p, fps=FPS):
     return [dict(textures=[p['tex']], keys=keys)]
 
 
-def bake_spr(name, spr, act, dur=None, yoff=0.0, fps=FPS):
-    """an effect sprite -> (layers, images): action 0 played at its ACT delay, repeated for `dur` s; every frame = one composed image (texture index), keys hold its rectangle.
-    images: [(texture name, w, h, rgba)] - the names are '<sprite>#<frame>' (atlas slots only)."""
-    frames = act['actions'][0] if act['actions'] else []
+def bake_spr(name, spr, act, dur=None, yoff=0.0, fps=FPS, action=0):
+    """an effect sprite -> (layers, images): action `action` (default 0) played at its ACT delay, repeated for `dur` s; every frame = one composed image (texture index), keys hold its rectangle.
+    images: [(texture name, w, h, rgba)] - the names are '<sprite>#<frame>' (action 0) or '<sprite>@<action>#<frame>' (atlas slots only)."""
+    if action < 0 or action >= len(act['actions']):
+        return [], []
+    frames = act['actions'][action]
+    if action:
+        name = '%s@%d' % (name, action)
     images, keys = [], []
     tex = []
     rects = []
@@ -297,7 +305,7 @@ def bake_spr(name, spr, act, dur=None, yoff=0.0, fps=FPS):
         rects.append((len(tex) - 1, left, top, w, h))
     if not tex:
         return [], []
-    ms = act['delays'][0] if act['delays'] and act['delays'][0] > 0 else 100.0
+    ms = act['delays'][action] if len(act['delays']) > action and act['delays'][action] > 0 else 100.0
     step = max(1, int(round(ms / 1000.0 * fps)))
     total = int(round((dur if dur else len(frames) * ms / 1000.0) * fps))
     f, i = 0, 0
@@ -361,13 +369,14 @@ def build_effects(vfs, names=None, warn=None):
                     spr = sprite.parse_spr(vfs.read(SPR_DIR + part['file'] + '.spr'))
                     act = sprite.parse_act(vfs.read(SPR_DIR + part['file'] + '.act'))
                 except KeyError:
-                    warn.append('fx %s: sprite %s not in the client' % (nm, part['file']))
+                    if part.get('action', 0) == 0 or nm == 'emo0':          # w54: the 34 emotions share one sprite: one warning (the warning list is capped)
+                        warn.append('fx %s: sprite %s not in the client' % (nm, part['file']))
                     continue
                 except sprite.FormatError as ex:
                     warn.append('fx %s: sprite %s: %s' % (nm, part['file'], ex))
                     continue
                 f2 = fps or FPS
-                lys, imgs = bake_spr(part['file'], spr, act, part['dur'], part['yoff'], f2)
+                lys, imgs = bake_spr(part['file'], spr, act, part['dur'], part['yoff'], f2, part.get('action', 0))
                 for tn, w, h, px in imgs:
                     images[norm(tn)] = img.resize(px, w, h, strfx.SLOT_PX, strfx.SLOT_PX)
                 if lys:
@@ -385,7 +394,8 @@ def build_effects(vfs, names=None, warn=None):
             elif k == 'cyl':
                 my_cyl.append(part)
         if not layers and not my_cyl:
-            warn.append('fx %s: nothing of it in the client (dropped)' % nm)
+            if not (nm.startswith('emo') and nm != 'emo0'):
+                warn.append('fx %s: nothing of it in the client (dropped)' % nm)
             continue
         ei = len(effects)
         effects.append((nm, dict(version=148, fps=fps or FPS, max_frame=maxf, layers=layers)))

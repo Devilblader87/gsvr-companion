@@ -119,7 +119,46 @@ class Recipes(unittest.TestCase):
         self.assertAlmostEqual(ks[0]['pos'][1], X.OY - 75.0 - 10.0 - 3.0 + 3.0, msg='head offset + the frame centre')
 
 
+    def test_bake_spr_action(self):
+        """w54 social: an emotion = ACT action k of emotion.spr; a texture name per action; an action the ACT does not have bakes nothing"""
+        spr = sprite.write_spr([(8, 6, bytes([1] * 48)), (4, 4, bytes([2] * 16))], palette=[(0, 0, 0)] + [(200, 180, 40)] * 255)
+        fr = lambda si: dict(layers=[dict(x=0, y=0, spr=si)], event=-1)
+        act = sprite.write_act([[fr(0), fr(0)], [fr(1), fr(1), fr(1)]], delays=[2.0, 3.0])
+        a = sprite.parse_act(act)
+        l0, i0 = X.bake_spr('emotion', sprite.parse_spr(spr), a, dur=0.5, yoff=-105.0, fps=30)
+        l1, i1 = X.bake_spr('emotion', sprite.parse_spr(spr), a, dur=0.5, yoff=-105.0, fps=30, action=1)
+        self.assertEqual([t for t, _w, _h, _p in i0], ['emotion#0', 'emotion#1'])
+        self.assertEqual([t for t, _w, _h, _p in i1], ['emotion@1#0', 'emotion@1#1', 'emotion@1#2'], 'the texture names of two actions never collide in the atlas')
+        self.assertEqual(i1[0][1:3], (4, 4), 'action 1 draws sprite frame 1')
+        self.assertEqual(X.bake_spr('emotion', sprite.parse_spr(spr), a, dur=0.5, fps=30, action=2), ([], []))
+        self.assertEqual(X.bake_spr('emotion', sprite.parse_spr(spr), a, dur=0.5, fps=30, action=-1), ([], []))
+        step = max(1, int(round(3.0 * sprite.TICK_MS / 1000.0 * 30)))
+        self.assertEqual(l1[0]['keys'][1]['frame'], step, 'the delay of ITS action (3 ticks), not action 0')
+
+    def test_emotions_in_the_table(self):
+        self.assertEqual(X.EMOTIONS, 34)
+        for k in range(34):
+            parts = X.WORLD_FX['emo%d' % k]
+            self.assertEqual((len(parts), parts[0]['kind'], parts[0]['file'], parts[0]['action'], parts[0]['dur']), (1, 'spr', 'emotion', k, 3.5))
+        self.assertGreaterEqual(X.FX_REV, 2, 'the pack gains the emotions: the revision was bumped')
+
+
 class Pack(unittest.TestCase):
+    def test_emotion_pack(self):
+        with tempfile.TemporaryDirectory() as t:
+            spr = sprite.write_spr([(8, 6, bytes([1] * 48)), (4, 4, bytes([2] * 16))], palette=[(0, 0, 0)] + [(200, 180, 40)] * 255)
+            fr = lambda si: dict(layers=[dict(x=0, y=0, spr=si)], event=-1)
+            act = sprite.write_act([[fr(0)]] * 5, delays=[2.0] * 5)
+            files = {X.SPR_DIR + 'emotion.spr': spr, X.SPR_DIR + 'emotion.act': act}
+            grf.write_grf(os.path.join(t, 'data.grf'), files)
+            out = os.path.join(t, 'ro__roefx.pack')
+            r = ro_conv.build('roefx', t, out)
+            with open(out, 'rb') as f:
+                p = P.read_pack(f.read(), verify=True)
+            names = [e['name'] for e in S.dec_refx(p['sections'][b'REFX']['data'])]
+            self.assertEqual([n for n in names if n.startswith('emo')], ['emo0', 'emo1', 'emo2', 'emo3', 'emo4'], 'only the emotions the client ACT has are built (5 of 34)')
+            self.assertEqual(len([w for w in r['warnings'] if 'emo' in w]), 0, 'no warning for the emotions the ACT lacks beyond its size')
+
     def test_build(self):
         with tempfile.TemporaryDirectory() as t:
             r, raw, p = build_pack(make_client(t))

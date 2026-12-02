@@ -5,7 +5,7 @@ Run: python3 -I companion/test_nfsu2_music.py
         32 point DCT / IMDCT long + short / polyphase synthesis vs the direct ISO formulas, a hand-built granule vs the reference chain,
         a synthetic EALayer3 SCHl stream (EA-frame walk, start PCM block, discard, length), BIG4 reader, GSNM pack round trip + mutations,
         index JSON + validate_header, tracks_in on an empty dir; optional: a lame-encoded MP3 vs ffmpeg (only if both tools exist)
-  live (only when an NFSU2 install is found: $NFSU2_ROOT / $NFSU2_INSTALL ): 43 tracks from the
+  live (only when an NFSU2 install is found: $NFSU2_ROOT / $NFSU2_INSTALL or /Volumes/Daten/nfsu2_scratch/install): 43 tracks from the
         header scan, the .mpf sample table = the .mus stream offsets, `build index` is fast and well formed, the first seconds of t00
         decode and (if the scratch vgmstream reference WAV exists) match vgmstream-cli to 1 LSB.
 """
@@ -18,9 +18,9 @@ import nfsu2_music as M                                             # noqa: E402
 import nfsu2_mp3 as MP3                                             # noqa: E402
 import nfsu2_mp3tab as TAB                                          # noqa: E402
 
-ROOT = os.environ.get("NFSU2_ROOT") or os.environ.get("NFSU2_INSTALL") or ""
+ROOT = os.environ.get("NFSU2_ROOT") or os.environ.get("NFSU2_INSTALL") or "/Volumes/Daten/nfsu2_scratch/install"
 LIVE = bool(M.ci_path(ROOT, "SDATA", "sdat.viv"))
-REFWAV = os.environ.get("NFSU2_REFWAV") or ""
+REFWAV = "/Volumes/Daten/nfsu2_scratch/music/refwav/ref_00.wav"
 
 
 class BitWriter(object):

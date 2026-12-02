@@ -12,7 +12,7 @@ map only (docs/design/ro_multimap.md: the world loads every map of PACKS at once
 import os
 import struct
 
-from . import equip, items, jobs, mappack, sprite, towns, culvert, dungeons, jobmaps, maps2, maps3, ui, roefx, npcs
+from . import equip, items, jobs, mappack, sprite, towns, culvert, dungeons, jobmaps, maps2, maps3, maps4a, maps4b, ui, roefx, npcs
 from .grf import Vfs, GrfError, MAGICS
 
 VERSION = 'ro-%d.%d' % (mappack.TOOL_VERSION, sprite.RSAN_VERSION)
@@ -46,8 +46,14 @@ for _m in maps2.NAMES:
 # maps wave 3 part 1 (docs/design/ro_maps3.md, w53): Byalan + Undersea Tunnel, Sunken Ship, Geffen Dungeon = ids 62..74, on demand like the dungeons
 for _m in maps3.NAMES:
     PACKS.setdefault(_m, {'kind': 'zone', 'label': maps3.LABEL[_m]})
+# maps wave 4 part A (docs/design/ro_maps4a.md, w54): Al De Baran + interiors, Mt. Mjolnir 11 / 12, Clock Tower + basement = ids 75..86, on demand like the dungeons (maps4b follows contiguously at 87)
+for _m in maps4a.NAMES:
+    PACKS.setdefault(_m, {'kind': 'zone', 'label': maps4a.LABEL[_m]})
+# maps wave 4b (docs/design/ro_maps4b.md, w54): Sograt Desert 19, Sphinx 1-5, Pyramid 2F-4F + basement 2-3 = ids 87..97 (maps4b.MAPS4B_BASE, contiguous behind maps4a), on demand like the dungeons
+for _m in maps4b.NAMES:
+    PACKS.setdefault(_m, {'kind': 'zone', 'label': maps4b.LABEL[_m]})
 MAP_ORDER = tuple(PACKS)                                       # == GsvrRoMaps.mapNames in the scene (one index per map on both sides)
-PREBUILD_ORDER = tuple(m for m in MAP_ORDER if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES)
+PREBUILD_ORDER = tuple(m for m in MAP_ORDER if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES)
 # w42 ui-a (docs/design/ro_ui.md): the original interface atlas = its own small pack 'roui' (NOT in PACKS: the world loads every PACKS entry as a map). The build manager
 # serves it like the audio packs (rosebuild merges UI_PACKS); the world asks for it once, right after the start map (GsvrRoFetch ui). Prebuilt right after the start map.
 UI_PACKS = {ui.UI_PACK: {'kind': 'ui', 'label': 'Interface'}}
@@ -60,7 +66,7 @@ PREBUILD_ORDER = PREBUILD_ORDER[:1] + (ui.UI_PACK, roefx.FX_PACK) + PREBUILD_ORD
 NPC_PACKS = dict(npcs.NPC_PACKS)
 _NPC_FIRST = tuple(g for g in npcs.NPC_ORDER if npcs.group_of(MAP_ORDER[0]) == g)
 PREBUILD_ORDER = PREBUILD_ORDER[:3] + _NPC_FIRST + PREBUILD_ORDER[3:] + tuple(g for g in npcs.NPC_ORDER if g not in _NPC_FIRST)
-NO_PREBUILD = frozenset(dungeons.NAMES) | frozenset(jobmaps.NAMES) | frozenset(maps2.NAMES) | frozenset(maps3.NAMES)                                    # never built in the background: only when the world asks (docs/design/ro_dungeons.md)
+NO_PREBUILD = frozenset(dungeons.NAMES) | frozenset(jobmaps.NAMES) | frozenset(maps2.NAMES) | frozenset(maps3.NAMES) | frozenset(maps4a.NAMES) | frozenset(maps4b.NAMES)                                    # never built in the background: only when the world asks (docs/design/ro_dungeons.md)
 SPRITE_PACK = 'prontera'                                       # the ONLY pack with RSAT / RSAN: the world builds the sprite set once
 
 # w36 sound lane (docs/design/ro_sound.md): audio / effect packs next to the map packs. NOT in PACKS (the world loads every PACKS entry as a map); the lead merges them
@@ -82,11 +88,11 @@ def warm_after(name):
     """rosebuild W10 warm-up hook: the world asked for `name` -> the maps it asks for next (they go to the front of the background queue).
     Towns: the world fetches only the maps resident around the player (GsvrRoMaps.LResident == towns.resident), in map id order; the culvert floors are built after each other once
     one is asked for; the dungeons lane never warms in the background (on demand only, docs/design/ro_dungeons.md)."""
-    if name not in MAP_ORDER or name in dungeons.NAMES or name in jobmaps.NAMES or name in maps2.NAMES or name in maps3.NAMES:          # w46 maps2 + w41: the job maps are on demand like the dungeons
+    if name not in MAP_ORDER or name in dungeons.NAMES or name in jobmaps.NAMES or name in maps2.NAMES or name in maps3.NAMES or name in maps4a.NAMES or name in maps4b.NAMES:          # w46 maps2 + w41: the job maps are on demand like the dungeons
         return []
     if name in culvert.NAMES:
         return culvert.warm_after(name)
-    return [m for m in towns.warm_after(name, names=MAP_ORDER) if m not in dungeons.NAMES and m not in culvert.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES]
+    return [m for m in towns.warm_after(name, names=MAP_ORDER) if m not in dungeons.NAMES and m not in culvert.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES]
 
 
 def pack_version(name):
@@ -177,7 +183,17 @@ for _m, _v in _mobsets.MOB_SPRITES.items():
     MOB_SPRITES.setdefault(_m, _v)
 for _m, _v in _mobsets.DROP_ITEMS.items():
     DROP_ITEMS.setdefault(_m, _v)
-MOB_PACK_REV = 1
+# w56 jobmap-mobsprites (docs/design/ro_jobs1.md): the ON-DEMAND job maps get their own sets too (generated ro_conv/jobmobsets.py): the merged spawn
+# rows of moc_pryd01 / moc_fild07 + the job tests' target rows of ro_jobs1.txt (job_thief1's Thief Mushroom). The job map packs were prebuilt in w41
+# before their mob lists existed and were served without sprites -> pink monster placeholders; MOB_PACK_REV 2 rebuilds them.
+from . import jobmobsets as _jobmobsets          # noqa: E402
+for _m, _v in _jobmobsets.JOB_MAP_SPRITES.items():
+    if _v:
+        MOB_SPRITES[_m] = _v
+for _m, _v in _jobmobsets.JOB_MAP_DROP_ITEMS.items():
+    if _v:
+        DROP_ITEMS[_m] = _v
+MOB_PACK_REV = 2                 # 2: w56 job map sprite sets (moc_pryd01 / moc_fild07 / job_thief1, Peco Peco Egg + Thief Mushroom aliases)
 for _m in MOB_SPRITES:
     if _m != SPRITE_PACK and PACK_REV.get(_m, 0) < MOB_PACK_REV:
         PACK_REV[_m] = MOB_PACK_REV
@@ -192,6 +208,11 @@ for _m, _v in _mss.EXTRA_SPRITES.items():
     DROP_ITEMS[_m] = tuple(sorted(set(DROP_ITEMS.get(_m, ())) | set(_mss.EXTRA_DROPS.get(_m, ()))))
     if PACK_REV.get(_m, 0) < MOBSKILL_PACK_REV:
         PACK_REV[_m] = MOBSKILL_PACK_REV
+# w54 maps4b: Soldier Skeleton resolves to skel_soldier now (tools/ro_fields_gen.py SPRITE_ALIAS; the client has no soldier_skeleton.spr): the Payon Cave packs that carry it are rebuilt (rev 4); the regenerated
+# mobskill_sets (the Amon Ra / Maya slave classes) add Arclouse to the two Ant Hell packs
+for _m in ('pay_dun01', 'pay_dun02', 'pay_dun04', 'anthell01', 'anthell02'):
+    if PACK_REV.get(_m, 0) < 4:
+        PACK_REV[_m] = 4
 PATH_MONSTER = 'data/sprite/몬스터/'                           # + <name>.spr / .act (CP949 in the GRF)
 PATH_ITEM = 'data/sprite/아이템/'
 ITEM_TABLE = 'data/idnum2itemresnametable.txt'

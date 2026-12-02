@@ -9,11 +9,15 @@ Route (the existing model-pack route, nothing new for the world protocol):
   [GSVR-REQ] models=nfsu2.room.<room> req=<n>  -> GSN1 room pack (FRONTEND/PLATFORMS/<Room>.BIN: atlas + prelight + turntable), e.g. nfsu2.room.crib01
   [GSVR-REQ] models=nfsu2.sound.<set> req=<n>   -> GSNS sound pack (tools/nfsu2_sound.py: mono float32 clips decoded from SOUND/**.abk; sets skid, nos, turbo,
                                                   shift, crash, env, fx, engine<NN>), e.g. models=nfsu2.sound.engine22
+  [GSVR-REQ] models=nfsu2.art.ui req=<n>        -> GSNA menu skin atlas 512x256 (the front-end chyron panel + button glow of GlobalB.lzc; board skins in the garage)
+  [GSVR-REQ] models=nfsu2.art.ui2 req=<n>       -> GSNU pack (tools/nfsu2_art.py build_ui2: the 34 front-end frame / icon textures of the garage-type screens + the menu font ConduitMdITC_TT21i atlas
+                                                  with glyph metrics + kerning + the per-screen layout JSON, ~1.2 MB; GsvrNfsGlyph renders the board text with it)
   [GSVR-REQ] models=nfsu2.art.title req=<n>     -> GSNA image pack (tools/nfsu2_art.py: the key art "PC_LOAD" of GLOBAL/GlobalB.lzc, RGBA32 + mips; garage poster)
   [GSVR-REQ] models=nfsu2.music.index req=<n>   -> JSON track list of the EA Trax soundtrack (tools/nfsu2_music.py: SDATA/sdat.viv pfdata/MusicSFx.mus, 43 streams)
   [GSVR-REQ] models=nfsu2.music.t<NN> req=<n>   -> GSNM music pack of track NN (interleaved stereo float32, decoded on request ~1 min, cached; docs/nfsu2_music.md)
   [GSVR-REQ] models=nfsu2.track.<r><ev> req=<n> -> GSN1 track pack (TRACKS/STREAML4R<r>.BUN corridor of event <ev> + collision quads + lap path +
-                                                  start line), e.g. nfsu2.track.c4301
+                                                  start line), e.g. nfsu2.track.c4301. track_ids() = the routes of the event catalogue
+                                                  (nfsu2.events.all), so the track pre-build (nfsprebuild.TrackPrebuilder) can warm them all
   [GSVR-REQ] models=nfsu2.city.<r> req=<n>      -> GSC1 open-city index of region <r> (road graph of all event routes, streaming tiles with box / size /
                                                   neighbours, ambient traffic loop routes), e.g. nfsu2.city.a (docs/nfsu2_city.md)
   [GSVR-REQ] models=nfsu2.tile.<r><n> req=<n>   -> GSN1 track pack of streaming tile <n> of that city plan (shared city coordinate frame), e.g. nfsu2.tile.a17
@@ -30,7 +34,7 @@ An install is found, in this order:
   3. the default folder <Program Files (x86)>\\EA GAMES\\Need for Speed Underground 2 (and Program Files), source "default"
 Nothing is copied or executed: the converter reads the files in place (never SPEED2.EXE), the packs go to the companion cache.
 """
-import hashlib, os, re, shlex, struct, subprocess, sys, time
+import hashlib, json, os, re, shlex, struct, subprocess, sys, time
 
 import buildprog, builder, runtime
 
@@ -193,6 +197,58 @@ def tracks_in(root):
     return [t for t in TRACKS if t in out] + sorted((t for t in out if t not in TRACKS), key=lambda t: (t[1:], t[0]))
 
 
+TRACK_ID = re.compile(r"^[abcdfghr][0-9]{4}$")
+CATALOGUE_MAX = 4 * 1024 * 1024
+
+
+def cached_catalogue(cache_dir, version):
+    """track ids of the newest cached event catalogue (nfsu2.events.all) built by this converter version, in catalogue order (the world's
+    track board order); None when no catalogue is cached (the pre-build then uses the install's route list)."""
+    if not cache_dir or not version:
+        return None
+    best = None
+    try:
+        for fn in os.listdir(cache_dir):
+            m = PACK_FILE.match(fn)
+            if not m or m.group(1) != "events" or m.group(3) != version:
+                continue
+            p = os.path.join(cache_dir, fn)
+            try:
+                t = os.path.getmtime(p)
+            except OSError:
+                continue
+            if best is None or t > best[0]:
+                best = (t, p)
+    except OSError:
+        return None
+    if best is None:
+        return None
+    try:
+        with open(best[1], "rb") as fh:
+            d = json.loads(fh.read(CATALOGUE_MAX).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    out = []
+    for e in d.get("events") or ():
+        i = str((e or {}).get("id") or "").lower() if isinstance(e, dict) else ""
+        if TRACK_ID.match(i) and i not in out:
+            out.append(i)
+    return out or None
+
+
+def track_ids(entry, cache_dir=None, version=None):
+    """the track / route ids of an index entry in the order the world's track board lists them: the cached event catalogue
+    (nfsu2.events.all -> route ids) when there is one, else the index's tracks, else the install's route list (tracks_in)."""
+    if cache_dir and version:
+        ids = cached_catalogue(cache_dir, version)
+        if ids:
+            return ids
+    if isinstance(entry, dict) and entry.get("tracks"):
+        return [t for t in entry["tracks"] if TRACK_ID.match(str(t))]
+    return tracks_in((entry or {}).get("game_root") if isinstance(entry, dict) else entry)
+
+
+
 def sounds_in(root):
     """sound set ids the install can build: engineNN for every CAR_NN_ENG bank, plus the fixed sets whose folder exists"""
     sd = ci_path(root, "SOUND")
@@ -210,7 +266,7 @@ def sounds_in(root):
 
 def arts_in(root):
     """art ids the install can build (title = the key art in GLOBAL/GlobalB.lzc)"""
-    return ["title"] if ci_path(root, "GLOBAL", "GlobalB.lzc") else []
+    return ["title", "ui", "ui2"] if ci_path(root, "GLOBAL", "GlobalB.lzc") else []
 
 
 def music_in(root):
@@ -252,7 +308,7 @@ def parse_spec(mod):
         raise RuntimeError(f"bad track '{ident}'")
     if kind == "sound" and ident not in SOUND_SETS and not re.match(r"^engine(?:[0-3][0-9]|40)$", ident):
         raise RuntimeError(f"unknown sound set '{ident}'")
-    if kind == "art" and ident != "title":
+    if kind == "art" and ident not in ("title", "ui", "ui2"):
         raise RuntimeError(f"unknown art '{ident}'")
     if kind == "music" and not re.match(r"^(index|t[0-9]{2})$", ident):
         raise RuntimeError(f"bad music id '{ident}' (index / t00..t99)")
@@ -378,7 +434,7 @@ def validate_pack(path):
         if b[:4] == b"GSNS":                                                  # sound pack (tools/nfsu2_sound.py): its own header / directory / bounds check
             fh.close()
             return _validate_sound(path)
-        if b[:4] == b"GSNA":                                                  # art pack (tools/nfsu2_art.py)
+        if b[:4] in (b"GSNA", b"GSNU"):                                       # art pack (tools/nfsu2_art.py; GSNU = nfsu2.art.ui2: original font + frame kit + layouts)
             fh.close()
             return _validate_tool(path, ART_CONVERTER, "nfsu2_art", "ArtError")
         if b[:4] == b"GSNM" or b[:10] == b'{"gsnm":1,':                      # music pack / index (tools/nfsu2_music.py)
@@ -580,15 +636,25 @@ class PackBuilder:
         key = MOD + "-box-" + hashlib.sha1("|".join(os.path.basename(x) for x in parts).encode()).hexdigest()[:16]
         return dict(path=None, parts=parts, sizes=sizes, specs=got, size=total, key=key, cached=cached, seconds=round(time.monotonic() - t0, 3))
 
-    def build(self, cache_dir, mod, game_root, log=print):
-        t0 = time.monotonic()
-        os.makedirs(cache_dir, exist_ok=True)
+    def cache_key(self, cache_dir, mod, game_root):
+        """(key, final path) of a pack spec for the CURRENT input files + converter version (the same key build() uses); a cheap stat-only
+        check, so a background pre-build can skip packs that are already cached without running the converter."""
         kind, ident = parse_spec(mod)
         h = hashlib.sha1()
         for rel, size, mtime in input_files(game_root, kind, ident):
             h.update(f"{rel}\0{size}\0{mtime}\n".encode())
         key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}"
-        final = os.path.join(cache_dir, key + (".gsm" if kind == "music" and ident != "index" else ".gsn"))
+        return key, os.path.join(cache_dir, key + (".gsm" if kind == "music" and ident != "index" else ".gsn"))
+
+    def cache_path(self, cache_dir, mod, game_root):
+        """the cache file build() would serve for this spec (it may not exist yet)"""
+        return self.cache_key(cache_dir, mod, game_root)[1]
+
+    def build(self, cache_dir, mod, game_root, log=print):
+        t0 = time.monotonic()
+        os.makedirs(cache_dir, exist_ok=True)
+        kind, ident = parse_spec(mod)
+        key, final = self.cache_key(cache_dir, mod, game_root)
         if os.path.isfile(final):
             try:
                 size = validate_pack(final)

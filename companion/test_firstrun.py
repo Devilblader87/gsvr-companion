@@ -129,6 +129,28 @@ class Progress(Base):
     def packs(self, fresh, total):
         return {"p%d" % i: {"state": "fresh" if i < fresh else "stale"} for i in range(total)}
 
+    def test_ro_ondemand_packs_do_not_block_ready(self):
+        """Stefan 2026-12-02: RO row stuck on "update needed": 41 on-demand packs (ro_conv NO_PREBUILD, dungeons / job maps) were "missing" forever -
+        build_all / the watchdog never queue them, so done never became true and the button queued nothing"""
+        packs = {"prontera": {"state": "fresh"}, "izlude": {"state": "fresh"},
+                 "pay_dun00": {"state": "missing", "ondemand": True}, "gl_cas01": {"state": "stale", "ondemand": True},
+                 "iz_dun00": {"state": "fresh", "ondemand": True}}
+        rb = {"conv": "v", "install_ok": True, "packs": packs, "current": None, "queue": []}
+        self.assertEqual(firstrun.rose_progress(rb)[:3], (100, 0, True))
+        row = [r for r in firstrun.world_rows([{"id": "ro", "found": True, "root": "x"}], {"ro_build": rb}, True) if r["key"] == "ro"][0]
+        self.assertEqual(row["light"], "green")
+        packs["izlude"]["state"] = "missing"                       # a normal pack missing still counts
+        self.assertFalse(firstrun.rose_progress(rb)[2])
+
+    def test_pack_rows_mark_ondemand(self):
+        import types
+        import rosebuild
+        conv = types.SimpleNamespace(PACKS={"a": {}, "b": {}}, NO_PREBUILD=frozenset({"b"}), VERSION="1")
+        m = rosebuild.Manager(tempfile.mkdtemp(), conv=conv, log=lambda *_: None, autoload=False, isolate=False)
+        rows = m._pack_rows()
+        self.assertTrue(rows["b"].get("ondemand"))
+        self.assertNotIn("ondemand", rows["a"])
+
     def test_rose_progress(self):
         rb = {"conv": "v", "install_ok": True, "packs": self.packs(1, 4), "current": {"progress": 0.5, "eta_s": 30}}
         pct, eta, done, err = firstrun.rose_progress(rb)

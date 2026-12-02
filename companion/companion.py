@@ -36,6 +36,8 @@ status.json "host": {ram_total_mb, ram_free_mb, cpu_pct} = rounded numbers of th
                           world sizes its hidden neighbour zones from them (docs/design/rose_preload_adaptive.md)
 status.json "build": [{kind: map|models|hologram|war3, mod, name, pct 0-100, eta_s (-1 unknown), state}] = the converter runs in progress
 (empty list when idle; companion/buildprog.py parses the converters' "@progress" stdout lines; old worlds ignore the field).
+status.json "nfsu2_prebuild": the NFSU2 background pre-builds - {ready, total, current, ...} for the garage (nfsprebuild.Prebuilder) and
+.tracks {done, total, current, state} for the track packs, which is the same object as "nfsu2_track_prebuild" (nfsu2-tracks).
 Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] map=<mod>/<map> [req=<id>] [share=<16 hex>]   build+serve as current; share = the map's relay key (CS-SHARE:
                                             a cstrike map the player lacks is fetched from the relay by that key)
@@ -47,6 +49,7 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] play=1|0 [game=<mod>]          comp-throttle: the world is in a match / driving (heartbeat every 10-15 s; valid PLAY_TTL_S = 40 s after
                                             the last one, play=0 ends it at once). While it holds, background prebuilds (CoD / NFS pre-build, model
                                             prewarm, warm=1 requests) wait; live requests still run. No flag = old behaviour (compatible).
+                                            nfsu2-tracks: play=1 also stops the running track pre-build at once (it resumes after play=0).
   [GSVR-REQ] models=|map=|next= ... minrev=<n>   comp-conv: the world needs a CoD / NFS converter of revision >= n (status.json "conv": {"codwaw": PACK_REV,
                                             "nfsu2": nfsu2pack-<n>}); an older companion answers state "error" ("companion too old ... update") instead of
                                             serving its outdated pack. Optional: no minrev = as before. Cached packs of an older converter can never be hit
@@ -232,6 +235,7 @@ class State:
         self.codpre = None                         # cod8: CoD background pre-build (codprebuild.Prebuilder), set by main
         self.conv_revs = {"codwaw": codwaw.conv_rev(), "nfsu2": nfsu2.conv_rev()}   # comp-conv: converter revisions a world can require with minrev=
         self.nfspre = None                         # nfsu2-preload: NFSU2 garage background pre-build (nfsprebuild.Prebuilder), set by main
+        self.nfstracks = None                      # nfsu2-tracks: NFSU2 track packs of the event catalogue in the background (nfsprebuild.TrackPrebuilder)
         self.umodels = None                        # Unity game packs (unitygame.py PackBuilder), set by main
         self.nfsmodels = None                      # Need for Speed Underground 2 GSN1 packs (nfsu2.py), set by main
         self.models_wake = threading.Event()
@@ -475,6 +479,14 @@ class State:
             cpub = d["codwaw_prebuild"] = self.codpre.public()      # cod8: CoD background pre-build progress (codprebuild.py)
         if self.nfspre is not None:
             npub = d["nfsu2_prebuild"] = self.nfspre.public()      # nfsu2-preload: 29 car + 29 tune packs in the background (nfsprebuild.py)
+        tpub = None
+        if self.nfstracks is not None:                            # nfsu2-tracks: track packs of the event catalogue ({done, total, current})
+            tpub = self.nfstracks.public()
+            d["nfsu2_track_prebuild"] = tpub
+            if self.nfspre is not None:
+                d["nfsu2_prebuild"]["tracks"] = tpub              # the garage status keeps its fields + the track queue
+            else:
+                npub = d["nfsu2_prebuild"] = tpub                 # garage pre-build off: nfsu2_prebuild is the track progress
         try:      # comp-status: the hub board's honest per game summary (hubstatus.py); a failure here must never break status.json
             d["hub"] = hubstatus.build(
                 ro=hubstatus.game(rob, getattr(self.robuild.conv, "NO_PREBUILD", ()), pause=("world" if self.pause_background("ro") else None)),
@@ -627,13 +639,17 @@ class State:
             ok = not self.args.world_allow or val in self.args.world_allow
             if not ok and self.refresh_world_list():
                 ok = val in self.args.world_allow
+            changed = val != self.world
             with self.lock:
-                if val != self.world:
+                if changed:
                     self.world_t = time.time()
                     self._contact_logged = False                # log the first request inside the new world again
                 self.world, self.world_ok = val, ok
                 self.seq += 1
             log(f"world: {val} ({'allowed' if ok else 'NOT in --world-allow, requests ignored'})")
+            tp = getattr(self, "nfstracks", None)              # nfsu2-tracks: left that world: stop the track converter, it resumes on return
+            if changed and tp is not None:
+                tp.stop("world changed")
             return
         cmd = val
         if "play" in cmd:                                    # comp-throttle: heartbeat of the world ("in a match / driving")
@@ -688,6 +704,9 @@ class State:
                 self.codpre.preempt("models", job[0])               # the pre-build's running item (other than this one) is aborted + requeued
             if not warm and self.nfspre is not None and codwaw.split_mod(job[0])[0] == nfsu2.MOD:
                 self.nfspre.preempt(job[0])                         # nfsu2-preload: same rule for the garage pre-build
+            tp = getattr(self, "nfstracks", None)                   # nfsu2-tracks: a models request stops the track build at once (it resumes when idle)
+            if tp is not None:
+                tp.stop("models request")
             self.models_wake.set()
         if "rose" in cmd:
             name, req = cmd["rose"][:64], cmd.get("req", "")[:32] or None
@@ -740,6 +759,9 @@ class State:
                         self.req_seen = time.monotonic()
                     self.changed.notify_all()
                 self.wake.set()
+                tp = getattr(self, "nfstracks", None)     # nfsu2-tracks: a map / next request also stops the track build at once
+                if tp is not None:
+                    tp.stop("world request")
 
     def minrev_reject(self, key, cmd, slot=None):
         """comp-conv: "[GSVR-REQ] models=|map=|next= ... minrev=<n>": the world needs a converter of revision >= n (codwaw: tools/codwaw_pack.py
@@ -982,6 +1004,9 @@ class State:
         if on != was:
             log("play: " + ("in a match / driving - background builds wait" if on else "ended - background builds resume"))
             self.models_wake.set()
+            tp = getattr(self, "nfstracks", None)          # nfsu2-tracks: stop the track converter at once, resume after play=0
+            if on and tp is not None:
+                tp.stop("play=1")
         return on
 
     def playing(self, now=None):
@@ -1029,7 +1054,8 @@ class State:
         with self.lock:
             live = (any(self.jobs.values()) or any(d["state"] == "building" for d in self.slots.values())
                     or self.models_job is not None or self.models_warm_job is not None
-                    or self.models.get("state") in ("building", "queued"))
+                    or self.models.get("state") in ("building", "queued")
+                    or getattr(self, "nfstracks", None) is not None and getattr(self.nfstracks, "current", None) is not None)
         if live:
             return "live"
         if State.playing(self):                               # (unbound: tests call these with a stand-in object)
@@ -1038,6 +1064,34 @@ class State:
         if own is None:
             return "world" if (self.world_ok and self.world_key() is not None) else None
         return "world" if self.pause_background(own) else None
+
+    def nfsu2_track_pause_reason(self):
+        """nfsprebuild.TrackPrebuilder: only IN the NFSU2 world, idle from the world's point of view. "world" = not in the NFSU2 world (it has no
+        worlds.WORLDS row yet: an allowed unregistered world counts; once it gets a row the usual world_for_game rule applies), "play" = play=1
+        heartbeat (driving), "live" = a models request is pending / building or a garage pre-build runs, else None."""
+        own = worlds.world_for_game(nfsu2.MOD)
+        if not (self.world_ok and self.world is not None):
+            return "world"
+        cur = self.world_key()
+        in_own = (cur is None) if own is None else (cur == own)     # unregistered world = the NFSU2 world (no WORLDS row yet)
+        if not in_own:
+            return "world"
+        if State.playing(self):
+            return "play"
+        with self.lock:
+            live = (self.models_job is not None or self.models_warm_job is not None
+                    or self.models.get("state") in ("building", "queued")
+                    or any(self.jobs.values()) or any(d["state"] == "building" for d in self.slots.values()))
+        if live:
+            return "live"
+        gp = getattr(self, "nfspre", None)                       # review: the garage pre-build has priority - the tracks wait while it still has
+        if gp is not None:                                       # work (not only while an item runs: between two garage items current is None)
+            if getattr(gp, "current", None) is not None:
+                return "live"
+            pub = getattr(gp, "public", None)                    # outside self.lock (public() takes the pre-builder's own lock)
+            if pub is not None and (pub() or {}).get("state") in ("building", "stuck", "idle", "paused"):
+                return "live"
+        return None
 
     def rescan_for_codwaw(self):
         """models= request for CoD while the index has no CoD install: rescan once (throttled like a missing map), converters follow in rescan()."""
@@ -1544,7 +1598,7 @@ def parse_ports(port_arg, cand_arg):
 
 def rose_summary(slot, rb):
     """status.json "rose" extras for the GUI status line: text (one short line) + all_ready (every PACKS entry fresh)."""
-    packs = rb.get("packs") or {}
+    packs = {n: p for n, p in (rb.get("packs") or {}).items() if not (p.get("ondemand") and p["state"] != "fresh")}   # on-demand packs (NO_PREBUILD) are not background work
     all_ready = bool(packs) and all(p["state"] == "fresh" for p in packs.values())
     cur = rb.get("current")
     if slot.get("state") == "building":
@@ -1581,7 +1635,7 @@ def ro_gui_state(st):
 
 def ro_summary(slot, rb):
     """status.json "ro" extras for the GUI status line: text (one short line, no paths) + all_ready (every PACKS entry fresh)."""
-    packs = rb.get("packs") or {}
+    packs = {n: p for n, p in (rb.get("packs") or {}).items() if not (p.get("ondemand") and p["state"] != "fresh")}   # on-demand packs (NO_PREBUILD) are not background work
     all_ready = bool(packs) and all(p["state"] == "fresh" for p in packs.values())
     cur = rb.get("current")
     if slot.get("state") == "building":
@@ -1722,6 +1776,8 @@ def main(argv=None):
     ap.add_argument("--no-unity", action="store_true", help="do not look for Unity game installs")
     ap.add_argument("--no-codwaw", action="store_true", help="do not look for Call of Duty: World at War")
     ap.add_argument("--no-nfsu2-prebuild", action="store_true", help="do not build the car + tune packs of all 29 NFSU2 garage cars in the background")
+    ap.add_argument("--no-nfsu2-tracks", action="store_true", help="do not build the missing NFSU2 track packs in the background "
+                    "(the world's requests still build them on demand)")
     ap.add_argument("--no-codwaw-prebuild", action="store_true", help="do not build all Call of Duty packs in the background "
                     "(maps, weapon / class / nation / zombie packs, ~3.3 GB); the world's requests still build on demand")
     ap.add_argument("--codwaw-converter", help=argparse.SUPPRESS)        # tests: another weapon pack converter than tools/codwaw_pack.py
@@ -1833,6 +1889,8 @@ def main(argv=None):
     if not a.prebuilt_dir and st.nfsmodels is not None:      # nfsu2-preload: car + tune pack of the 29 garage cars in the background (nfsprebuild.py)
         st.nfspre = nfsprebuild.Prebuilder(a.cache_dir, st.nfsu2_ctx, st.nfsu2_pause_reason, log=log,
                                            enabled=not getattr(a, "no_nfsu2_prebuild", False) and not getattr(a, "no_prewarm", False))
+        st.nfstracks = nfsprebuild.TrackPrebuilder(a.cache_dir, st.nfsu2_ctx, st.nfsu2_track_pause_reason, log=log,   # nfsu2-tracks
+                                                    enabled=not getattr(a, "no_nfsu2_tracks", False) and not getattr(a, "no_prewarm", False))
     stop = threading.Event()
     threading.Thread(target=st.worker, args=(conv, stop), daemon=True).start()
     if not a.prebuilt_dir and not getattr(a, "no_prewarm", False):
@@ -1846,6 +1904,8 @@ def main(argv=None):
         threading.Thread(target=st.codpre.run, args=(stop,), daemon=True).start()
     if st.nfspre is not None:
         threading.Thread(target=st.nfspre.run, args=(stop,), daemon=True).start()
+    if st.nfstracks is not None:
+        threading.Thread(target=st.nfstracks.run, args=(stop,), daemon=True).start()
     threading.Thread(target=st.log_loop, args=(stop,), daemon=True).start()
     threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop, None, lambda m: st.pause_background("rose" if m is st.rosebuild else "ro")), daemon=True).start()
     srv.RequestHandlerClass = make_handler(st)

@@ -11,8 +11,15 @@ import os, shutil, sys, tempfile, threading, time, types, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import codwaw, companion, logwatch, nfsu2, runtime   # noqa: E402
-from test_preempt import FakeConv                      # noqa: E402
+import codwaw, logwatch, nfsu2, runtime   # noqa: E402
+import companion                           # noqa: E402
+if not hasattr(companion, "State"):        # `python3 -m unittest companion.test_throttle` from the repo root: 'companion' is the folder
+    import importlib.util                  # package there, not companion.py (see docs/releases/0.9.66-cod4.md) - load the module like from companion/
+    _spec = importlib.util.spec_from_file_location("companion", os.path.join(HERE, "companion.py"))
+    companion = importlib.util.module_from_spec(_spec)
+    sys.modules["companion"] = companion
+    _spec.loader.exec_module(companion)
+from test_preempt import FakeConv          # noqa: E402
 
 
 class Parse(unittest.TestCase):
@@ -80,6 +87,28 @@ class Play(Base):
         self.st.set_play("0")
         self.st.models_job = None
         self.assertIsNone(self.st.codwaw_pause_reason())
+
+    def test_track_pause_reason(self):
+        """nfsu2-tracks: only in the NFSU2 world (unregistered), not while driving, not while a models request is pending"""
+        st = self.st
+        self.assertEqual(st.nfsu2_track_pause_reason(), "world")             # no world joined
+        st.world = "wrld_00000000-0000-0000-0000-000000000000"               # not a worlds.WORLDS row = the NFSU2 world
+        self.assertIsNone(st.nfsu2_track_pause_reason())
+        st.set_play("1")
+        self.assertEqual(st.nfsu2_track_pause_reason(), "play")
+        st.set_play("0")
+        st.models_job = ("nfsu2.track.c4301", "r1")
+        self.assertEqual(st.nfsu2_track_pause_reason(), "live")
+        st.models_job = None
+        st.nfspre = types.SimpleNamespace(current=("car", "350z"))           # a garage pre-build item runs: one converter at a time
+        self.assertEqual(st.nfsu2_track_pause_reason(), "live")
+        st.nfspre = types.SimpleNamespace(current=None, public=lambda: {"state": "idle"})   # garage still has work between two items
+        self.assertEqual(st.nfsu2_track_pause_reason(), "live")
+        st.nfspre = types.SimpleNamespace(current=None, public=lambda: {"state": "ready"})  # garage done: the tracks may build
+        self.assertIsNone(st.nfsu2_track_pause_reason())
+        st.nfspre = None
+        st.world = "wrld_3a03fa73-b6c8-4116-8785-40fbe353b9b2"               # ROSE world = another game's world
+        self.assertEqual(st.nfsu2_track_pause_reason(), "world")
 
 
 class Warm(Base):

@@ -10,7 +10,9 @@ EXTRA_SPRITES = {
     'moc_fild01': ('andre', 'deniro', 'piere', 'picky_'),
     'moc_fild02': ('andre', 'deniro', 'piere', 'picky_'),
     'moc_fild03': ('wolf',),
-    'pay_dun04': ('soldier_skeleton',),
+    'pay_dun04': ('skel_soldier',),
+    'anthell01': ('arclouse',),
+    'anthell02': ('arclouse',),
     'treasure02': ('whisper_boss', 'wraith'),
 }
 
@@ -23,5 +25,7 @@ EXTRA_DROPS = {
     'moc_fild02': (507, 519, 715, 757, 910, 916, 938, 949, 955, 990, 992, 993, 1001, 1002, 4011, 4043, 5015, 10012),
     'moc_fild03': (517, 528, 578, 919, 920, 1011, 2308, 4029),
     'pay_dun04': (507, 756, 932, 934, 1201, 1214, 1216, 4086),
+    'anthell01': (716, 912, 938, 943, 997, 1096, 4240),
+    'anthell02': (716, 912, 938, 943, 997, 1096, 4240),
     'treasure02': (602, 716, 731, 1001, 1059, 2206, 2282, 2333, 2505, 2506, 4190, 4303),
 }

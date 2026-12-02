@@ -172,11 +172,17 @@ def apply_choices(settings, entries):
 
 
 # ---------------------------------------------------------------------------------------------- progress
+def prebuild_packs(packs):
+    """the packs the background prebuild / "build all" is responsible for: on-demand packs (rosebuild row "ondemand": ro_conv NO_PREBUILD,
+    dungeons / job maps, built only when the world asks) that are not built yet never count - nothing queues them, so "all ready" could never be true"""
+    return {n: p for n, p in (packs or {}).items() if not (isinstance(p, dict) and p.get("ondemand") and p.get("state") != "fresh")}
+
+
 def rose_progress(rb, conv_err="err.rose_conv"):
     """status.json "rose_build" -> (pct 0-100, eta_s or -1, done, error text). done = every pack fresh."""
     if not isinstance(rb, dict):
         return 0, -1, False, ""
-    packs = rb.get("packs") if isinstance(rb.get("packs"), dict) else {}
+    packs = prebuild_packs(rb.get("packs") if isinstance(rb.get("packs"), dict) else {})
     if not rb.get("conv"):
         return 0, -1, False, tr(conv_err)
     if not rb.get("install_ok"):
@@ -417,7 +423,7 @@ def world_rows(entries, st, running):
             if err:
                 row.update(light="red", state=tr("ws.error"), hint=tr("wh.error", why=err), help="help.error")
             elif cur or (kb or {}).get("queue"):
-                pk = (kb or {}).get("packs") or {}
+                pk = prebuild_packs((kb or {}).get("packs"))
                 nf = sum(1 for p in pk.values() if isinstance(p, dict) and p.get("state") == "fresh")
                 row.update(light="yellow", state=tr("ws.building_n", done=nf, total=len(pk)) if pk else tr("ws.building", pct=pct),
                            hint=tr("wh.building"), can_open=True)

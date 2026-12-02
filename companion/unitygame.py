@@ -48,9 +48,9 @@ BoxCollider, Light). No game specific names anywhere; per game differences are t
       (bit0 SDF), [7] 0.  Texture only: a TMP_FontAsset's glyph tables cannot be rebuilt in Udon, so the world renders text with its OWN default TMP font.
 Coordinates are Unity's own (left handed, y up): VRChat is Unity too, nothing is converted, only baked: every node carries its WORLD transform.
 """
-import argparse, hashlib, json, math, os, struct, sys, time, zlib
+import argparse, hashlib, json, math, os, re, struct, sys, time, zlib
 
-REV = "ugp1-3"
+REV = "ugp1-5"
 PACK_REV = 2
 MIN_PACK_REV = 1
 MAGIC = b"GUP1"
@@ -362,6 +362,7 @@ class PackBuilder:
         self.boxes, self.lights, self.audio = [], [], []
         self.lm_keys, self.lightmaps = {}, []        # lightmap = dict(tex, dir, mask, range)
         self.texts, self.fonts, self.font_keys = [], [], {}
+        self.prof = None                              # optional PROF section: utf-8 JSON (see build_profile / docs/unity_game_converter_MODULE.md)
 
     def name(self, s):
         s = (s or "").replace("\n", " ")
@@ -511,6 +512,8 @@ class PackBuilder:
             for (path, text, size, col, align, fl, pos, q, sc, rect, font, nm) in self.texts:
                 tx += struct.pack("<2i1f4f2i3f4f3f2f3i", path, text, size, *col, align, fl, *pos, *q, *sc, *rect, font, nm, 0)
             secs.append(("TEXT", bytes(tx), len(self.texts)))
+        if self.prof:
+            secs.append(("PROF", self.prof, 1))
         return write_pack(secs)
 
 
@@ -998,6 +1001,66 @@ def _font_atlas(o, tree, gen, cap, pb, rep):
     return pb.add_font(key, build)
 
 
+# ───────────────────────── per-game profile (data only; the converter and the loader stay game-agnostic) ─────────────────────────
+PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unitygame_profiles")
+PLACEHOLDER_TEXT = re.compile(r"^\s*(a{3,}\W*|(as|sd|df|pp)[a-z]*|lorem.*|new text|text|label|sample( text)?|todo|xxx+|name of .* here|.* here( .*)?)\s*$", re.I)
+
+
+def load_profile(game):
+    """companion/unitygame_profiles/<game>.json -> dict ({} when the game has no profile)."""
+    p = os.path.join(PROFILE_DIR, game + ".json")
+    if not os.path.isfile(p):
+        return {}
+    with open(p, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def text_hidden(profile, path, text):
+    """'' = keep, else why the text is dropped: 'placeholder' (generic regex for editor dummy strings) or 'profile' (profile texts.keep_prefixes / hide_regex)."""
+    cfg = (profile or {}).get("texts", {})
+    keep = cfg.get("keep_prefixes")
+    if keep and not any(path.startswith(k) for k in keep):
+        return "profile"
+    if any(re.search(r, path) for r in cfg.get("hide_regex", ())):
+        return "profile"
+    if cfg.get("auto_placeholder", True) and (PLACEHOLDER_TEXT.match(text or "") or re.search(r"(?i)\b(a{6,}|asdf?|sdfsdf)", text or "")):
+        return "placeholder"
+    return ""
+
+
+def build_profile(profile, goi, tr, world, rep):
+    """PROF section bytes: auto-detected generic facts (player camera -> eye height / scale / spawn) overlaid with the game's profile file.
+    Auto: the enabled perspective Camera that renders to the screen (no target texture) with the highest depth. eye height = camera world y - profile floor_y (default 0);
+    scale = profile eye_height_m (default 1.6, a VRChat avatar) / eye height. Profile keys win over auto keys (e.g. scale, spawn)."""
+    prof = dict(profile or {})
+    best = None
+    for gid, g in goi.items():
+        for c in g.get("Camera", []):
+            d = c.read()
+            if not getattr(d, "m_Enabled", 1) or d.orthographic or d.m_TargetTexture.path_id != 0 or "Transform" not in g:
+                continue
+            key = (float(d.m_Depth), -gid)
+            if best is None or key > best[0]:
+                best = (key, gid, d)
+    if best is not None:
+        _, gid, d = best
+        pos, quat, _sc = mat_decompose(world(goi[gid]["Transform"]))
+        floor_y = float(prof.get("floor_y", 0.0))
+        eye = float(pos[1]) - floor_y
+        target = float(prof.get("eye_height_m", 1.6))
+        fwd = mat_apply(quat_to_mat(quat), (0.0, 0.0, 1.0))
+        yaw = math.degrees(math.atan2(fwd[0], fwd[2]))
+        auto = dict(camera=dict(name=goi[gid].get("name", ""), pos=[round(float(v), 5) for v in pos], quat=[round(float(v), 6) for v in quat], fov=round(float(d.field_of_view), 3),
+                                eye_height=round(eye, 5)),
+                    scale=round(target / eye, 6) if eye > 0.01 else 1.0,
+                    spawn=dict(pos=[round(float(pos[0]), 5), floor_y, round(float(pos[2]), 5)], yaw=round(yaw, 3)))
+        rep["auto_camera"] = auto["camera"]
+        for k, v in auto.items():
+            prof.setdefault(k, v)
+    prof.pop("extra_textures", None)
+    return json.dumps(prof, sort_keys=True, separators=(",", ":")).encode("utf-8") if prof else None
+
+
 def export_scene(data_dir, scene_file="auto", **kw):
     """export_scene_once, retried with a halved texture cap (down to 128) while the pack is over the 100 MB string download cap."""
     cap = kw.pop("tex_cap", 2048)
@@ -1014,7 +1077,7 @@ def export_scene(data_dir, scene_file="auto", **kw):
 
 
 def export_scene_once(data_dir, scene_file="auto", tex_cap=2048, audio_budget_mb=12, include_inactive=False, audio_rate_cap=22050, audio_max_s=10.0, log=print,
-                      lm_cap=1024, lm_encoding="auto", text=True, screen_ui_text=False, font_atlas_cap=512):
+                      lm_cap=1024, lm_encoding="auto", text=True, screen_ui_text=False, font_atlas_cap=512, extra_textures=(), profile=None):
     """-> (pack bytes, report dict). Read-only on data_dir. Deterministic for the same input + options."""
     UnityPy = _unitypy()
     inv = inventory(data_dir) if scene_file == "auto" else None
@@ -1026,6 +1089,8 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=2048, audio_budget_mb
     objs = sorted(env.objects, key=lambda o: o.path_id)
     by_id = {o.path_id: o for o in objs}
     comps = {}                                                 # go path id -> {type name: [reader objects]}
+    if profile and not extra_textures:
+        extra_textures = tuple(profile.get("extra_textures", ()))
     rep = dict(skipped_inactive=0, skipped_disabled=0, skipped_skinned=0, skipped_nomesh=0, skipped_skip_class=0, particles=0, textures_failed=0,
                meshes_failed=0, static_batched=0, lightmapped_nodes=0, lightmap_no_uv1=0, texts=0, texts_skipped_screen_ui=0, texts_skipped_inactive=0,
                texts_disabled=0)
@@ -1045,7 +1110,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=2048, audio_budget_mb
         elif t == "GameObject":
             d = o.read()
             goi.setdefault(o.path_id, {}).update(name=d.m_Name, active=bool(d.m_IsActive))
-        elif t in ("MeshFilter", "MeshRenderer", "BoxCollider", "MeshCollider", "Light", "SkinnedMeshRenderer", "ParticleSystemRenderer", "Canvas"):
+        elif t in ("MeshFilter", "MeshRenderer", "BoxCollider", "MeshCollider", "Light", "SkinnedMeshRenderer", "ParticleSystemRenderer", "Canvas", "Camera"):
             g = o.read().m_GameObject.path_id
             goi.setdefault(g, {}).setdefault(t, []).append(o)
         elif t == "MonoBehaviour" and text:
@@ -1309,6 +1374,10 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=2048, audio_budget_mb
             except Exception:                                  # noqa: BLE001
                 rep["texts_failed"] = rep.get("texts_failed", 0) + 1
                 continue
+            why = text_hidden(profile, node_path(gid), tf["text"])
+            if why:
+                rep["texts_hidden_" + why] = rep.get("texts_hidden_" + why, 0) + 1
+                continue
             w, hh = rect_size(g["Transform"])
             pv = tr[g["Transform"]].get("pv", (0.5, 0.5))
             apos = mat_apply(wm, text_anchor_local(tf["h"], tf["v"], w, hh, pv))
@@ -1329,6 +1398,35 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=2048, audio_budget_mb
             c = d.m_Color
             typ = {0: 0, 1: 1, 2: 2}.get(d.m_Type, 2)
             pb.lights.append((float(typ), c.r, c.g, c.b, d.m_Intensity, d.m_Range, d.m_SpotAngle) + tuple(pos) + tuple(quat) + (float(d.m_Shadows.m_Type if hasattr(d.m_Shadows, "m_Type") else 0), 0.0))
+    # extra textures: named Texture2Ds of the data folder's asset files that no scene material references (per game: icons the game draws from code,
+    # e.g. CloverPit's slot symbols); they only extend the texture table, the world finds them by name (GsvrUnityPack.names / textures)
+    if extra_textures:
+        want = set(extra_textures)
+        for f in data_files(data_dir):
+            if f.startswith("level") or not want:
+                continue
+            try:
+                e2 = UnityPy.load(os.path.join(data_dir, f))
+            except Exception:                                  # noqa: BLE001
+                continue
+            for o in sorted(e2.objects, key=lambda o: o.path_id):
+                if o.type.name != "Texture2D":
+                    continue
+                t = o.read()
+                nm = getattr(t, "m_Name", "") or ""
+                if nm not in want:
+                    continue
+                want.discard(nm)
+
+                def build_extra(t=t, nm=nm):
+                    r = _decode_texture(t, tex_cap, 0)
+                    if r is None:
+                        rep["textures_failed"] += 1
+                        return None
+                    r["name"] = pb.name(nm)
+                    return r
+                pb.add_texture(("extra", nm), build_extra)
+        rep["extra_textures_missing"] = sorted(want)
     # audio: every clip of the data folder's asset files, name order, mono + rate cap, until the budget is used (the world picks by name)
     budget = int(audio_budget_mb * 1024 * 1024)
     used = 0
@@ -1358,6 +1456,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=2048, audio_budget_mb
     ix = int(scene_file[5:]) if scene_file.startswith("level") and scene_file[5:].isdigit() else -1
     meta = dict(game=os.path.basename(os.path.dirname(os.path.normpath(data_dir))) if False else "", scene=scene_file,
                 scene_name=sc_names[ix] if 0 <= ix < len(sc_names) else "", unity=str(objs[0].assets_file.unity_version) if objs else "")
+    pb.prof = build_profile(profile, goi, tr, world, rep)
     data = pb.build(meta)
     rep.update(pack_bytes=len(data), scene=scene_file, counts=json.loads(read_pack(data)["INDX"][0])["counts"], audio_bytes=used)
     rep["font_atlas_bytes"] = sum(len(pb.texs[f["tex"]]["data"]) for f in pb.fonts)
@@ -1439,7 +1538,7 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, **opts):
 MOD = "unity"
 # known Unity games: id (the <game> of unity.<game>.<scene>) -> Steam app, install folder, data folder. The converter itself stays
 # game-agnostic; this table is the only per-game knowledge the companion needs to find an install.
-GAMES = {"cloverpit": dict(appid=3314790, name="CloverPit", folder="CloverPit", data="CloverPit_Data")}
+GAMES = {"cloverpit": dict(appid=3314790, name="CloverPit", folder="CloverPit", data="CloverPit_Data",)}
 NAME = " / ".join(g["name"] for g in GAMES.values())
 HINT = "CloverPit not found: install it via Steam (app 3314790) or start the companion with --unity-root <folder>"
 
@@ -1555,7 +1654,8 @@ class CompanionBuilder:
         data = find_data_dir(game_root)
         if data is None:
             raise RuntimeError("no Unity *_Data folder in this install")
-        r = build_cached(data, cache_dir, scene, log=log)
+        prof = load_profile(game)
+        r = build_cached(data, cache_dir, scene, log=log, extra_textures=tuple(prof.get("extra_textures", ())), profile=prof)
         return dict(path=r["path"], size=r["size"], key=r["key"], cached=r["cached"], seconds=round(time.monotonic() - t0, 3))
 
 
@@ -1566,7 +1666,7 @@ def main(argv=None):
     e = sub.add_parser("export"); e.add_argument("data"); e.add_argument("--out", required=True); e.add_argument("--scene", default="auto")
     e.add_argument("--tex-cap", type=int, default=2048); e.add_argument("--audio-budget-mb", type=float, default=12.0); e.add_argument("--include-inactive", action="store_true")
     e.add_argument("--lm-cap", type=int, default=1024, help="max lightmap edge (box downscale)"); e.add_argument("--lm-encoding", default="auto", choices=("auto", "rgbm", "dldr", "hdr8"))
-    e.add_argument("--no-text", action="store_true"); e.add_argument("--screen-ui-text", action="store_true", help="also export texts of screen-space canvases (HUD)")
+    e.add_argument("--game", default="", help="per-game profile companion/unitygame_profiles/<game>.json"); e.add_argument("--no-text", action="store_true"); e.add_argument("--screen-ui-text", action="store_true", help="also export texts of screen-space canvases (HUD)")
     e.add_argument("--font-atlas-cap", type=int, default=512, help="TMP font atlas edge cap, 0 = no font atlases")
     i = sub.add_parser("inspect"); i.add_argument("pack")
     a = ap.parse_args(argv)
@@ -1574,7 +1674,7 @@ def main(argv=None):
         print(json.dumps(inventory(a.data), indent=1, sort_keys=True))
     elif a.cmd == "export":
         data, rep = export_scene(a.data, a.scene, tex_cap=a.tex_cap, audio_budget_mb=a.audio_budget_mb, include_inactive=a.include_inactive,
-                                 lm_cap=a.lm_cap, lm_encoding=a.lm_encoding, text=not a.no_text, screen_ui_text=a.screen_ui_text, font_atlas_cap=a.font_atlas_cap)
+                                 lm_cap=a.lm_cap, lm_encoding=a.lm_encoding, text=not a.no_text, screen_ui_text=a.screen_ui_text, font_atlas_cap=a.font_atlas_cap, profile=load_profile(a.game) if a.game else None)
         validate_pack(data)
         with open(a.out, "wb") as fh:
             fh.write(data)

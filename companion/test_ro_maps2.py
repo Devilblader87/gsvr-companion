@@ -55,7 +55,7 @@ class Table(unittest.TestCase):
         self.assertEqual(tuple(api.MAP_ORDER[maps2.MAPS2_BASE:maps2.MAPS2_BASE + 12]), maps2.NAMES)
         self.assertEqual([maps2.world_id(m) for m in maps2.NAMES], list(range(50, 62)))
         self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)                         # 62 of the 255 world map ids (w52)
-        self.assertEqual(len(api.MAP_ORDER), 75)                                         # w53: + the 13 maps of the dungeons3 lane (test_ro_maps3.py)
+        self.assertEqual(len(api.MAP_ORDER), 98)                                         # w53: + the 13 maps of the dungeons3 lane (test_ro_maps3.py); w54: + the 12 maps of the maps4a lane (test_ro_maps4a.py), + the 11 of maps4b (ids 87..97)
         for n in maps2.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps2.AREA[n], maps2.AREAS)

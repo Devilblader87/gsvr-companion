@@ -26,6 +26,8 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
  VUV0  V x f32 2 (texture tiles; the shader takes frac())      VREC V x f32 4 atlas rect (x, y, w, h) of the vertex's texture, 0 = untextured, x = -1 = car paint
  VCOL  V x u8 4 RGBA (prelight / material colour; car glass alpha)   VNRM V x f32 3 (car only)     IDX  I x i32
  ATLS  i32 w, h, mips, then RGBA32 mip levels (row 0 = v 0 = the first image row; NFS uv are D3D style so no flip)   count = mips
+ ATLB  nfsu2pack-10, tracks: same header, DXT5 (BC3) mip levels instead of RGBA32 (block row 0 = v 0, 16 B per 4 x 4 block; 1 B / texel = 4x the texels in the same bytes);
+       a pack carries ATLB or ATLS, the loader prefers ATLB. Event tracks keep the game's own texture sizes (<= 1024), 8 px wrap gutter, 6 mips.
  VFLG  V x u8 4 (optional, nfsu2pack-2): [0] class. World: 0 opaque, 1 cut-out, 2 alpha = reflection mask (worldreflect.efx: rgb = 2 tex vcol + reflection x tex.a x vcol.a),
        3 additive (TextureInfo AlphaBlendType 2: neon, flares, lit windows), 4 alpha blend (AlphaBlendType 1), 5 sky. Car: 0 solid, 1 paint, 2 headlight, 3 brake light,
        4 chrome / metal, 5 glass, 6 tyre, 7 decal, 8 window glass. [1] reserved, [2] reserved, [3] reserved. World atlas alpha: class 1 = 0 / 255, class 2 = 128 + mask / 2 (an old loader's cut-off
@@ -51,9 +53,10 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
        (GLOBALB 0x135200; 0 / 0 = class default), class 7 = decal; XMS3 = extra MESH records, role 12 car decals (badges, alpha blended, same
        vertex / index arrays); PNTM = per PNTL paint 12 f32 (cartex.paint_params: grazing rgb, facing rgb, env min, env range, env power, flake,
        spec power, 0) from the paint's light material.
- XMS4  track only (nfsu2-tracks, additive: older loaders skip it): extra MESH records, role 13 = the track hologram PREVIEW: the event's road +
-       structures decimated by vertex clustering (per atlas rect, grid cell grown until <= PREVIEW_TRIS triangles), same vertex / index arrays, same
-       track-local frame as role 3, textured from the same ATLS (VREC / VUV0 of the cluster's first vertex)
+ XMS4  track only (nfsu2-tracks, additive: older loaders skip it): extra MESH records, role 13 = the track hologram PREVIEW: the event's own
+       ROAD surfaces (submesh flag 0x40 / ROAD material) inside the route corridor, cut at the event's barrier walls, plus start-grid / start /
+       finish / checkpoint markers from the race data; deterministic cell decimation to <= PREVIEW_TRIS triangles, same vertex / index arrays,
+       same track-local frame as role 3, textured from the same ATLS / ATLB (VREC / VUV0; markers sample a generated white texel)
  carfix  (nfsu2pack-6, docs/carlook.md "carfix"): role 2 wheels / rims sit on the correct side (the native wheel faces -Y; LEFT wheels turn 180 deg about Z,
        carparts.wheel_flip), centred on the tyre middle (record origin = the mount = tyre centre since nfsu2pack-8 carfix3; -7: wheel_centre inward), and are
        STORED INSIDE OUT (winding + normals reversed): the world loader reverses every role-2 mesh (nfsu2-vrfix). Car VFLG
@@ -78,7 +81,7 @@ import array, json, math, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex          # noqa: E402
 
-VERSION = "nfsu2pack-9"
+VERSION = "nfsu2pack-12"
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
@@ -87,8 +90,14 @@ ROLE_ADD, ROLE_BLEND, ROLE_SKY = 6, 7, 8          # XMSH only (an old loader rej
 ROLE_FAR, ROLE_FAR_ADD, ROLE_MARKER = 9, 10, 11  # XMS2 only (nfsu2pack-3; nfsu2pack-2 loaders reject roles > 8 in XMSH)
 ROLE_DECAL = 12                                  # XMS3 only (nfsu2pack-5 carlook; nfsu2pack-3/-4 loaders reject roles > 11 in XMS2)
 ROLE_PREVIEW = 13                                # XMS4 only (nfsu2-tracks: the track hologram; older loaders skip the tag)
-PREVIEW_MAX_PART = 350.0                         # parts larger than this (terrain slabs, panorama cards) stay out of the preview
-PREVIEW_TRIS = 20000                             # target triangle count of the hologram preview (vertex clustering of the structures / road)
+PREVIEW_TRIS = 20000                             # hard triangle limit of the hologram preview (road + markers)
+PREVIEW_ROAD_FLAG = 0x40                         # submesh shader flag 0x40 = worldreflect = road / drive surface (docs/formats.md trackfx)
+PREVIEW_ROAD_CORRIDOR = 28.0                     # road triangles farther than this from the route spline stay out of the preview
+PREVIEW_ROAD_HEIGHT = 6.0                        # ... and more than this above / below the route point (keeps overpasses out)
+PREVIEW_CHECKPOINT_M = 750.0                     # one checkpoint gate per ~750 m of race length (route / event data)
+PREVIEW_MAX_CHECKPOINTS = 24
+PREVIEW_MARKER_TEX = 0xFFFFFF01                  # generated 8 x 8 white atlas texel for the vertex-coloured markers
+PREVIEW_ROAD_MAT = ug2geom.bhash('ROAD')          # material 0 is ROAD in the track streams (docs/formats.md)
 CL_OPAQUE, CL_CUTOUT, CL_MASK, CL_ADD, CL_BLEND, CL_SKY = 0, 1, 2, 3, 4, 5
 CAR_SOLID, CAR_PAINT, CAR_HEAD, CAR_BRAKE, CAR_METAL, CAR_GLASS, CAR_TYRE, CAR_DECAL = 0, 1, 2, 3, 4, 5, 6, 7
 CAR_WINDOW = 8                                   # nfsu2pack-6 carfix: WINDSHIELD / WINDOWMASK glass (old glass shaders draw it like class 5)
@@ -156,19 +165,29 @@ class Geo:
 
 
 # ───────────────────────── texture atlas ─────────────────────────
+def _avg_bytes(a, b, ceil=True):
+    """bytewise (a + b + 1) >> 1 (ceil) or (a + b) >> 1 of two equally long byte strings on big ints (SWAR: no per-byte Python loop)."""
+    n = len(a)
+    if n == 0: return b''
+    x = int.from_bytes(a, 'little'); y = int.from_bytes(b, 'little'); lo = int.from_bytes(b'\x01' * n, 'little')
+    # (x | y) - (((x ^ y) >> 1) & 0x7f..) = ceil average per byte without carries between bytes
+    h = ((x ^ y) >> 1) & (lo * 0x7f)
+    return ((x | y) - h if ceil else (x & y) + h).to_bytes(n, 'little')
+
+
 def downscale(rgba, w, h):
-    """2x2 box filter (w, h >= 2 each, else 1-D)."""
+    """2x2 box filter (w, h >= 2 each, else 1-D); whole-image slice / big-int arithmetic (nfsu2pack-10: 100x faster than the per-pixel loop)."""
     nw, nh = max(1, w // 2), max(1, h // 2)
-    out = bytearray(nw * nh * 4)
-    sx = 2 if w > 1 else 1; sy = 2 if h > 1 else 1
-    for y in range(nh):
-        r0 = (y * sy) * w * 4; r1 = (y * sy + sy - 1) * w * 4; o = y * nw * 4
-        for x in range(nw):
-            a = r0 + x * sx * 4; b = a + (sx - 1) * 4; c = r1 + x * sx * 4; d = c + (sx - 1) * 4
-            for k in range(4):
-                out[o + k] = (rgba[a + k] + rgba[b + k] + rgba[c + k] + rgba[d + k] + 2) >> 2
-            o += 4
-    return out, nw, nh
+    rgba = bytes(rgba)
+    if h > 1:                                                       # vertical: rows 2y and 2y + 1
+        st = w * 4; rows = []
+        for y in range(nh): rows.append(_avg_bytes(rgba[2 * y * st:(2 * y + 1) * st], rgba[(2 * y + 1) * st:(2 * y + 2) * st], False))
+        rgba = b''.join(rows)
+    if w > 1:                                                       # horizontal: pixels 2x and 2x + 1 (w is even, so the flat index parity = the x parity)
+        out = bytearray(nw * nh * 4)
+        for c in range(4): out[c::4] = _avg_bytes(rgba[c::8], rgba[4 + c::8])
+        return out, nw, nh
+    return bytearray(rgba), nw, nh
 
 
 class AtlasFull(RuntimeError):
@@ -667,63 +686,233 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
     g.end()
 
 
-def emit_preview(g, parts, texrect, skip_keys, classes, recentre, target=PREVIEW_TRIS):
-    """lane nfsu2-tracks: the track hologram (role 13). Structures / road parts (tier 0, opaque / cut-out / mask classes) -> vertex clustering: every
-    vertex snaps to the first vertex seen in its grid cell (cells also split by atlas rect, so textures do not bleed), degenerate and duplicate
-    triangles drop; the cell grows x1.25 until <= target triangles. -> (triangles, cell size m)."""
+class RouteIndex:
+    """spatial lookup of the route polyline for the preview (nfsu2pack-12): nearest route point within a few grid cells (a per-triangle scan
+    over every route segment was ~30 M segment tests on a 10 km sprint). Deterministic: ties keep the earliest segment."""
+    def __init__(self, pts, closed=True, cell=25.0):
+        self.cell = cell
+        n = len(pts)
+        self.segs = [(pts[i][0], pts[i][1], pts[i][2], pts[(i + 1) % n][0], pts[(i + 1) % n][1], pts[(i + 1) % n][2])
+                     for i in range(n if closed else n - 1)]
+        self.grid = {}
+        for k, (ax, ay, _az, bx, by, _bz) in enumerate(self.segs):
+            for ix in range(int(math.floor(min(ax, bx) / cell)), int(math.floor(max(ax, bx) / cell)) + 1):
+                for iy in range(int(math.floor(min(ay, by) / cell)), int(math.floor(max(ay, by) / cell)) + 1):
+                    self.grid.setdefault((ix, iy), []).append(k)
+
+    def nearest(self, x, y, reach):
+        """-> (distance, nearest x, nearest y, route z there) or None when no route segment lies within `reach` metres."""
+        c = self.cell; r = int(math.ceil(reach / c)) + 1
+        cx, cy = int(math.floor(x / c)), int(math.floor(y / c))
+        best = None; seen = set()
+        for ix in range(cx - r, cx + r + 1):
+            for iy in range(cy - r, cy + r + 1):
+                for k in self.grid.get((ix, iy), ()):
+                    if k in seen: continue
+                    seen.add(k)
+                    ax, ay, az, bx, by, bz = self.segs[k]; dx, dy = bx - ax, by - ay; L2 = dx * dx + dy * dy or 1e-9
+                    t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2)); px, py = ax + dx * t, ay + dy * t
+                    d = math.hypot(px - x, py - y)
+                    if d <= reach and (best is None or d < best[0]): best = (d, px, py, az + (bz - az) * t)
+        return best
+
+
+def _seg_grid(segs, cell=40.0):
+    g = {}
+    for a, b in segs:
+        for ix in range(int(math.floor(min(a[0], b[0]) / cell)), int(math.floor(max(a[0], b[0]) / cell)) + 1):
+            for iy in range(int(math.floor(min(a[1], b[1]) / cell)), int(math.floor(max(a[1], b[1]) / cell)) + 1):
+                g.setdefault((ix, iy), []).append((a, b))
+    return g
+
+
+def _crosses_wall(cx, cy, px, py, grid, cell=40.0):
+    """the straight line from a road triangle centre to the route crosses one of the event's barrier walls (side-street branches end there)."""
+    seen = set()
+    for ix in range(int(math.floor(min(cx, px) / cell)) - 1, int(math.floor(max(cx, px) / cell)) + 2):
+        for iy in range(int(math.floor(min(cy, py) / cell)) - 1, int(math.floor(max(cy, py) / cell)) + 2):
+            for a, b in grid.get((ix, iy), ()):
+                if (a, b) in seen: continue
+                seen.add((a, b))
+                if seg_cross((cx, cy), (px, py), a, b): return True
+    return False
+
+
+def _preview_road_parts(parts, texrect, skip_keys, classes):
+    """ROAD-surface triangles of the event (submesh shader flag 0x40 = worldreflect; a stream without the flag word falls back to the ROAD
+    material 0 / bStringHash('ROAD')). No vertex snapping: the triangles are used as stored, so the hologram shows the real road."""
     tris = []
-    lo = [1e18, 1e18, 1e18]; hi = [-1e18, -1e18, -1e18]
     for p in parts:
         if p.get('tier', 0) != 0 or p.get('name', '').upper().startswith(('PAN', 'SKY')): continue
-        if 'xy' in p and max(p['xy'][1] - p['xy'][0], p['xy'][3] - p['xy'][2]) > PREVIEW_MAX_PART: continue
-        V = p['verts']; ix = p['idx']
-        for cnt, texi, _mati, start in p['subs']:
+        V = p['verts']; ix = p['idx']; flags = p.get('subflags')
+        for si, (cnt, texi, mati, start) in enumerate(p['subs']):
+            if flags is not None and si < len(flags):
+                if not (flags[si] & PREVIEW_ROAD_FLAG): continue
+            else:
+                mats = p.get('mats') or ()
+                mat = mats[mati] if 0 <= mati < len(mats) else (0 if mati == 0 else None)
+                if mati != 0 and mat != PREVIEW_ROAD_MAT: continue
             key = p['slots'][texi] if texi < len(p['slots']) else None
             if key in skip_keys: continue
-            cls = classes.get(key, CL_OPAQUE) if classes is not None else CL_OPAQUE
-            if cls not in (CL_OPAQUE, CL_CUTOUT, CL_MASK): continue
             rect = texrect.get(key, (0.0, 0.0, 0.0, 0.0))
+            cls = classes.get(key, CL_OPAQUE) if classes is not None else CL_OPAQUE
             if start >= len(ix): continue
             cnt = min(cnt, len(ix) - start)
             for t in range(start, start + cnt - 2, 3):
                 a, b, c = ix[t], ix[t + 1], ix[t + 2]
                 if a == b or b == c or a == c or max(a, b, c) >= len(V): continue
-                tri = (V[a], V[b], V[c])
-                for v in tri:
-                    for k in range(3):
-                        if v[k] < lo[k]: lo[k] = v[k]
-                        if v[k] > hi[k]: hi[k] = v[k]
-                tris.append((tri, rect, cls))
-    if not tris: return 0, 0.0
+                tris.append(((V[a], V[b], V[c]), rect, cls))
+    return tris
+
+
+def _preview_corridor(tris, pts, closed, corridor, barrier_segs):
+    """keep the road triangles within `corridor` metres of the route spline, except the ones cut off by an event barrier wall. The corridor
+    is symmetric (both carriageways / travel directions) and no face is culled (branches are cut, not the opposite lane)."""
+    if not pts: return tris
+    ri = RouteIndex(pts, closed)
+    bg = _seg_grid(barrier_segs) if barrier_segs else None
+    out = []
+    for tri, rect, cls in tris:
+        cx = (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0; cy = (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0
+        cz = (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0
+        hit = ri.nearest(cx, cy, corridor)
+        if hit is None or abs(cz - hit[3]) > PREVIEW_ROAD_HEIGHT: continue
+        if bg is not None and _crosses_wall(cx, cy, hit[1], hit[2], bg): continue
+        out.append((tri, rect, cls))
+    return out
+
+
+def _preview_decimate(tris, target):
+    """deterministic simplification: one triangle (the largest) per spatial cell, cells split by atlas rect; the cell starts at
+    sqrt(road area / target) and grows x1.25 until <= target. -> (triangles, cell size m). No vertex is moved, so the kept surface is exactly
+    the game's road."""
+    if target <= 0: return [], 0.0
+    if len(tris) <= target: return tris, 0.0
+    lo = [1e18, 1e18]; hi = [-1e18, -1e18]; area_sum = 0.0
+    for tri, _r, _c in tris:
+        a, b, c = tri
+        ux, uy = b[0] - a[0], b[1] - a[1]; vx, vy = c[0] - a[0], c[1] - a[1]
+        area_sum += abs(ux * vy - uy * vx) * 0.5
+        for v in tri:
+            for k in (0, 1):
+                if v[k] < lo[k]: lo[k] = v[k]
+                if v[k] > hi[k]: hi[k] = v[k]
     ext = max(hi[0] - lo[0], hi[1] - lo[1], 1.0)
-    cell = max(1.0, ext / 600.0)
+    cell = max(1.0, math.sqrt(area_sum / target)) if area_sum > 0 else max(1.0, ext / 600.0)
     while True:
-        rep_ = {}; out = []; seen = set()
+        best = {}
         for tri, rect, cls in tris:
-            ks = []
-            for v in tri:
-                k = (int(math.floor(v[0] / cell)), int(math.floor(v[1] / cell)), int(math.floor(v[2] / cell)), rect)
-                if k not in rep_: rep_[k] = (v, cls)
-                ks.append(k)
-            if ks[0] == ks[1] or ks[1] == ks[2] or ks[0] == ks[2]: continue
-            tk = tuple(sorted(ks))
-            if tk in seen: continue
-            seen.add(tk); out.append((ks, rect))
-        if len(out) <= target or cell > ext: break
+            cx = (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0; cy = (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0
+            cz = (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0
+            key = (int(math.floor(cx / cell)), int(math.floor(cy / cell)), int(math.floor(cz / cell)), rect)
+            a, b, c = tri
+            ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]; vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+            area = (uy * vz - uz * vy) ** 2 + (uz * vx - ux * vz) ** 2 + (ux * vy - uy * vx) ** 2
+            cur = best.get(key)
+            if cur is None or area > cur[0]: best[key] = (area, (tri, rect, cls))
+        if len(best) <= target or cell > ext * 2.0: break
         cell *= 1.25
+    return [best[k][1] for k in sorted(best)], cell
+
+
+def _pv_quad(tris, pts, rgba, rect):
+    """two triangles, both windings (marker panels are visible from either side)."""
+    a, b, c, d = pts
+    tris += [((a, b, c), rgba, rect), ((a, c, d), rgba, rect), ((a, c, b), rgba, rect), ((a, d, c), rgba, rect)]
+
+
+def _pv_gate(tris, p, heading, half_w, height, rgba, rect, beam_rgba=None, depth=0.45):
+    """a start / finish / checkpoint gate: two vertical posts + a horizontal top beam, in NFS world xy (heading = atan2(dx, dy) of point_at)."""
+    dx, dy = math.sin(heading), math.cos(heading); lx, ly = -dy, dx
+    def P(lat, along, z): return (p[0] + lx * lat + dx * along, p[1] + ly * lat + dy * along, p[2] + z)
+    for side in (-1.0, 1.0):
+        lat = side * half_w
+        _pv_quad(tris, [P(lat, -depth, 0.05), P(lat, depth, 0.05), P(lat, depth, height), P(lat, -depth, height)], rgba, rect)
+    _pv_quad(tris, [P(-half_w, -depth, height), P(half_w, -depth, height), P(half_w, depth, height), P(-half_w, depth, height)],
+             beam_rgba or rgba, rect)
+
+
+def _pv_strip(tris, p, heading, half_w, depth, rgba, rect):
+    dx, dy = math.sin(heading), math.cos(heading); lx, ly = -dy, dx
+    def P(lat, along, z): return (p[0] + lx * lat + dx * along, p[1] + ly * lat + dy * along, p[2] + z)
+    _pv_quad(tris, [P(-half_w, -depth, 0.06), P(half_w, -depth, 0.06), P(half_w, depth, 0.06), P(-half_w, depth, 0.06)], rgba, rect)
+
+
+def _pv_pad(tris, x, y, z, theta, rgba, rect):
+    dx, dy = math.cos(theta), math.sin(theta); lx, ly = -dy, dx
+    def P(lat, along): return (x + lx * lat + dx * along, y + ly * lat + dy * along, z + 0.05)
+    _pv_quad(tris, [P(-0.85, -1.35), P(0.85, -1.35), P(0.85, 1.35), P(-0.85, 1.35)], rgba, rect)
+
+
+def _preview_markers(pts, closed, line_s, finish_s, grid, rect):
+    """start grid pads (TrackPosMarkers / synth grid), start + finish gates and checkpoint gates every ~PREVIEW_CHECKPOINT_M of race length.
+    All positions come from the event data: the route spline, the marker table and the catalog finish distance. -> [(tri, rgba, rect)]."""
+    if not pts or line_s is None or rect is None: return []
+    cum = [0.0]
+    for i in range(1, len(pts)): cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    total = cum[-1] + (math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) if closed else 0.0)
+    if total <= 1.0: return []
+    end_s = total if finish_s is None else finish_s
+    if closed: end_s = line_s + total
+    both = bool(closed)                 # a lap starts and finishes on the same line: one combined gate
+    GREEN, WHITE, CYAN = (60, 255, 120, 255), (255, 255, 255, 255), (70, 170, 255, 255)
+    tris = []
+    p0, h0 = point_at(pts, cum, total, line_s, closed)
+    if both:
+        _pv_gate(tris, p0, h0, 6.0, 5.0, GREEN, rect, beam_rgba=WHITE)
+        _pv_strip(tris, p0, h0, 6.0, 0.7, WHITE, rect)
+    else:
+        _pv_gate(tris, p0, h0, 6.0, 5.0, GREEN, rect)
+        _pv_strip(tris, p0, h0, 6.0, 0.7, GREEN, rect)
+        pe, he = point_at(pts, cum, total, end_s, closed)
+        _pv_gate(tris, pe, he, 6.0, 5.0, WHITE, rect)
+        _pv_strip(tris, pe, he, 6.0, 0.7, WHITE, rect)
+    if grid:
+        for x, y, z, th in grid.get('slots', ())[:8]:
+            # markers carry the road height; a synthetic grid (SH drifts) has z = 0 -> use the route height at the nearest node
+            zz = z
+            near = min(pts, key=lambda q: (q[0] - x) ** 2 + (q[1] - y) ** 2)
+            if abs(zz - near[2]) > 3.0: zz = near[2]
+            _pv_pad(tris, x, y, zz, th, (40, 210, 110, 210), rect)
+    length = max(0.0, end_s - line_s)
+    if length > 40.0:
+        n = min(PREVIEW_MAX_CHECKPOINTS, max(1, int(round(length / PREVIEW_CHECKPOINT_M))))
+        for k in range(1, n + 1):
+            s = line_s + length * k / (n + 1.0)
+            if closed: s %= total
+            pc, hc = point_at(pts, cum, total, s, closed)
+            _pv_gate(tris, pc, hc, 5.0, 3.8, CYAN, rect)
+    return tris
+
+
+def emit_preview(g, parts, texrect, skip_keys, classes, recentre, target=PREVIEW_TRIS, route=None, closed=True, line_s=None,
+                 finish_s=None, grid=None, barrier_segs=None, marker_rect=None):
+    """lane nfsu2-tracks (rewritten nfsu2pack-12): the track hologram (role 13) is the event's REAL road, not a decimated piece of scenery.
+    `route` = ordered NFS world nodes (x, y, z), `line_s` / `finish_s` = start line / finish distance along it, `grid` = TrackPosMarkers entry
+    (NFS world), `barrier_segs` = the event's barrier walls (2D), `marker_rect` = atlas rect of the generated white marker texel. Road triangles:
+    submesh flag 0x40 (or ROAD material when the stream has no flag word), within PREVIEW_ROAD_CORRIDOR of the route, not cut off by a barrier.
+    Then one largest-area triangle per spatial cell (deterministic) until <= target triangles including the markers. -> (triangles, cell m)."""
+    road = _preview_road_parts(parts, texrect, skip_keys, classes)
+    if route is not None:
+        road = _preview_corridor(road, route, closed, PREVIEW_ROAD_CORRIDOR, barrier_segs)
+    marks = _preview_markers(route, closed, line_s, finish_s, grid, marker_rect) if route is not None else []
+    if len(marks) > target: marks = marks[:target]
+    road, cell = _preview_decimate(road, max(0, target - len(marks)))
+    if not road and not marks: return 0, 0.0
     g.begin(ROLE_PREVIEW)
-    vid = {}
-    for ks, rect in out:
+    for tri, rgba, rect in marks:
+        ids = [g.vert(conv(v[0] - recentre[0], v[1] - recentre[1], v[2] - recentre[2]), (0.5, 0.5), rect, rgba, flg=CL_OPAQUE) for v in tri]
+        g.tri(ids[0], ids[1], ids[2])
+    for tri, rect, cls in road:
         ids = []
-        for k in ks:
-            if k not in vid:
-                v, cls = rep_[k]; col = v[6]
-                vid[k] = g.vert(conv(v[0] - recentre[0], v[1] - recentre[1], v[2] - recentre[2]), (v[7], v[8]), rect,
-                                ((col >> 16) & 255, (col >> 8) & 255, col & 255, (col >> 24) & 255), flg=cls)
-            ids.append(vid[k])
+        for v in tri:
+            col = v[6]
+            ids.append(g.vert(conv(v[0] - recentre[0], v[1] - recentre[1], v[2] - recentre[2]), (v[7], v[8]), rect,
+                              ((col >> 16) & 255, (col >> 8) & 255, col & 255, (col >> 24) & 255), flg=cls))
         g.tri(ids[0], ids[2], ids[1])
     g.end()
-    return len(out), cell
+    return len(marks) + len(road), cell
+
 
 
 def texture_set(packs, keys, max_px, stage, classes=None):
@@ -898,7 +1087,9 @@ PROP_TALL_R = 60.0
 FAR_MIN_H = 18.0       # far ring: instances at least this tall (skyline), trees excluded
 STRUCT_PREFIX = ('TRN', 'XB', 'XW', 'ZPM', 'TEMP', 'PAN', 'UC', 'OSH', 'MEMARCH', 'MODERN', 'THE', 'CUSTOM', 'OBJECT', 'ON')
 RSPN_STEP = 5.0        # respawn points along the lap (m)
-PACK_BUDGET = 34 * 1024 * 1024 + 512 * 1024      # track pack target (bytes): the atlas size follows from what the geometry leaves
+PACK_BUDGET = 56 * 1024 * 1024                   # track pack target (bytes): the atlas size follows from what the geometry leaves (MAX_PACK is 100 MB)
+TRACK_MAX_PX = 1024                              # nfsu2pack-10: event tracks keep the game's own texture size (largest in the install: 1024 x 128 / 512 x 512)
+TRACK_GUTTER, TRACK_MIPS, TRACK_MAX_W = 8, 6, 4096   # DXT5 atlas: wrap gutter (a multiple of 4 = whole blocks), mip levels, max side
 # lane nfsu2-tracks: long events (city sprints up to 10 km) - detail levels tried in order until the geometry estimate fits GEO_TARGET:
 # (corridor margin m, far ring m, (LOD-A props m, props m, tall props m, smallest prop m)). The pack may then grow to PACK_MAX_LONG (atlas >= 2048 x 1024).
 DETAIL = [(80.0, FAR_R, (20.0, 40.0, 60.0, 0.8)), (60.0, 450.0, (15.0, 30.0, 45.0, 1.2)), (45.0, 300.0, (10.0, 22.0, 35.0, 2.0)),
@@ -1155,6 +1346,8 @@ def event_route(root, reg, ev):
         pts = trackdata.path_order(segs)
         if mk: pts, _rev = nfsu2_race.orient_route(pts, mk)
         r = {'pts': pts, 'closed': True, 'line': None, 'finish': None, 'join': 6.0, 'ratio': 0.0, 'line_moved': False}
+    r['markers'] = mk                          # nfsu2pack-12: the event's own start grid / line (preview markers)
+    r['info'] = info                           # catalog entry (length / kind)
     return r
 
 
@@ -1163,6 +1356,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     no start line / minimap); origin = (x, y, z) NFS world point that becomes Unity (0, 0, 0) so all tiles of the city share one frame."""
     reg, ev = spec[0].upper(), spec[1:]
     closed = True; rinfo = None
+    if route is None: max_px = max(max_px, TRACK_MAX_PX)      # nfsu2pack-10: event tracks take the game's full texture size (city tiles keep their small limit)
     if route is not None: nodes = list(route)
     else:
         rinfo = event_route(root, reg, ev)
@@ -1200,6 +1394,16 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     ev_on_path = [(f, q) for f, q in ev_walls if any(seg_cross(a, b, na, nb)
                                                      for xy in [_wseg(q)] for j, a in enumerate(xy) for b in xy[j + 1:] for na, nb in path_pairs(nodes, closed))]
     quads += [fq for fq in ev_walls if fq not in ev_on_path]
+    # the event's barrier walls as 2D cutting segments for the preview (side-street branches end at these walls; nfsu2pack-12). Walls that cross
+    # the driven route itself (start / finish gates) are not cutting segments: they would cut the road the preview must show.
+    barrier_segs = []
+    for _f, q in ev_walls:
+        if (_f, q) in ev_on_path: continue
+        xy = _wseg(q)
+        if len(xy) < 2: continue
+        a, b = max(((xy[i], xy[j]) for i in range(len(xy)) for j in range(i + 1, len(xy))),
+                   key=lambda s: (s[0][0] - s[1][0]) ** 2 + (s[0][1] - s[1][1]) ** 2)
+        if math.hypot(a[0] - b[0], a[1] - b[1]) >= 1.0: barrier_segs.append((a, b))
     ground_q = [(f, q) for f, q in quads if not is_wall(q)]
     gpts = [(sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4, sum(p[2] for p in q) / 4) for f, q in ground_q]
     lvl = 0
@@ -1274,6 +1478,10 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         for k in sky['slots']: want(keymap.get(k, k), 512, -1)
     cls = {}
     texs, skip = texture_set(packs, set(lim), max_px, 'textures', cls)
+    n_texs = len(texs)
+    if route is None:                                        # nfsu2pack-12: one generated white texel for the vertex-coloured preview markers
+        texs[PREVIEW_MARKER_TEX] = (8, 8, bytes((255, 255, 255, 255)) * 64)
+        cls[PREVIEW_MARKER_TEX] = CL_OPAQUE
     if os.environ.get('NFSU2_ATLAS_DEBUG'):
         import collections as _c
         dd = _c.Counter((cat.get(k), min(lim[k], max(t[0], t[1]))) for k, t in texs.items())
@@ -1281,19 +1489,22 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     progress('atlas', 0, 1)
     geo_bytes = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w in keep) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl) \
         + len(quads) * (4 * 44 + 2 * 12) + (len(sky['verts']) * 44 if sky else 0) + 300000
-    max_h = 2048
+    max_h = 4096
     if os.environ.get("NFSU2_GEO_DEBUG"): print("geo", round(geo_bytes / 1048576, 1), "MB near", len(keep), "far", len(farl), "quads", len(quads), file=sys.stderr)
-    budget = PACK_BUDGET if geo_bytes + 2048 * 1024 * 4 * 4 // 3 <= PACK_BUDGET else min(PACK_MAX_LONG, geo_bytes + 2048 * 1024 * 4 * 4 // 3)
-    while max_h > 256 and geo_bytes + 2048 * max_h * 4 * 4 // 3 > budget: max_h -= 256
+    abytes = lambda W_, H_: W_ * H_ * 4 // 3                   # DXT5 = 1 B / texel, + the mip chain
+    budget = PACK_BUDGET if geo_bytes + abytes(TRACK_MAX_W, 1024) <= PACK_BUDGET else min(PACK_MAX_LONG, geo_bytes + abytes(TRACK_MAX_W, 1024))
+    while max_h > 256 and geo_bytes + abytes(TRACK_MAX_W, max_h) > budget: max_h -= 256
     shrink = None
     for sch in ATLAS_SHRINK:
         big = {k: (v if cat.get(k, 0) < 0 else max(8, v // sch[cat.get(k, 0)])) for k, v in lim.items()}
         try:
-            W, H, levels, rects = pack_atlas(texs, max_px, big=big, max_w=2048, max_h=max_h); shrink = sch; break
+            W, H, levels, rects = pack_atlas(texs, max_px, big=big, max_w=TRACK_MAX_W, max_h=max_h, gutter=TRACK_GUTTER, mips=TRACK_MIPS); shrink = sch; break
         except AtlasFull:
             continue
-    if shrink is None: raise AtlasFull("track textures do not fit a 2048 x %d atlas" % max_h)
-    progress('atlas', 1, 1)
+    if shrink is None: raise AtlasFull("track textures do not fit a %d x %d atlas" % (TRACK_MAX_W, max_h))
+    progress('atlas', 1, 2)
+    levels = [dxt.encode_dxt5(lv, max(1, W >> i), max(1, H >> i)) for i, lv in enumerate(levels)]     # nfsu2pack-10: DXT5 atlas (section ATLB)
+    progress('atlas', 2, 2)
     g = Geo()
     emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
     emit_world_parts(g, keep, rects, skip, ROLE_ADD, recentre=O, classes=cls)
@@ -1307,7 +1518,13 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     emit_world_parts(g, fparts, rects, skip, ROLE_FAR_ADD, recentre=O, classes=cls, role_of=far_role)
     if marker is not None:
         emit_world_parts(g, [marker], rects, skip, ROLE_MARKER, classes=cls, role_of=lambda c: ROLE_MARKER)
-    prev_tris, prev_cell = emit_preview(g, keep, rects, skip, cls, O) if route is None else (0, 0.0)
+    preview_grid = None
+    if rinfo is not None:
+        preview_grid = nfsu2_race.synth_markers(nodes, closed, s_line, 0.0) if rinfo.get('line_moved') else rinfo.get('markers')
+    prev_tris, prev_cell = emit_preview(g, keep, rects, skip, cls, O, route=pts3, closed=closed, line_s=s_line,
+                                        finish_s=(None if closed else (rinfo['finish'] if rinfo else None)),
+                                        grid=preview_grid, barrier_segs=barrier_segs,
+                                        marker_rect=rects.get(PREVIEW_MARKER_TEX)) if route is None else (0, 0.0)
     walls = barrier_walls(bar, gpts) if not bnames else []        # the real barrier collision (above) replaces the instance walls
     on_path = [wl for wl in walls if any(seg_cross(wl[0], wl[1], na, nb) for na, nb in path_pairs(nodes, closed))]
     walls = [wl for wl in walls if wl not in on_path]
@@ -1368,10 +1585,10 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     roles = lambda r: sum(m[3] for m in g.meshes if m[4] == r) // 3
     dname = 'L4R%s event %s' % (reg, ev)
     if rc and rc.get('info') and rc['info'].get('name'): dname = rc['info']['name']      # the event's display name (NAME line 2, shown on the track board)
-    return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'path': path, 'trak': trak, 'name': dname, 'mapt': mapt,
+    return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'atlas_dxt5': True, 'path': path, 'trak': trak, 'name': dname, 'mapt': mapt,
             'rspn': rspn, 'grid': rc['grid'] if rc else None, 'race': rc['race'] if rc else None, 'rspd': rc['rspd'] if rc else None,
             'stats': {'tris': len(g.idx) // 3, 'render_tris': roles(ROLE_WORLD), 'collide_tris': len(gt) + len(wt),
-                      'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': len(texs), 'missing_textures': len(set(lim) - set(texs) - skip),
+                      'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': n_texs, 'missing_textures': len(set(lim) - set(texs) - skip),
                       'atlas': '%dx%d' % (W, H), 'atlas_shrink': list(shrink), 'geo_estimate_mb': round(geo_bytes / 1048576, 1), 'objects': len(keep),
                       'instances': ist, 'event_walls_dropped': n_ev_walls, 'event_walls': len(ev_walls) - len(ev_on_path), 'event_walls_on_path': len(ev_on_path),
                       'event_barrier_groups': sorted(bnames[i] for i in ev_ids), 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
@@ -1498,7 +1715,7 @@ def encode(pk, spec):
     sec.append((b'IDX ', g.idx.tobytes(), len(g.idx)))
     if 'atlas' in pk:
         W, H, levels = pk['atlas']
-        sec.append((b'ATLS', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
+        sec.append((b'ATLB' if pk.get('atlas_dxt5') else b'ATLS', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
     if pk.get('catl'):
         W, H, levels = pk['catl']
         sec.append((b'CATL', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
@@ -1570,10 +1787,13 @@ def decode(b):
         if fv < 0 or vc < 0 or fv + vc > V or fi < 0 or ic < 0 or fi + ic > I or ic % 3 or role not in roles: raise ValueError("mesh %d out of range" % i)
         idx = struct.unpack_from('<%di' % ic, b, secs['IDX '][0] + 4 * fi)
         if idx and (min(idx) < 0 or max(idx) >= vc): raise ValueError("mesh %d index out of range" % i)
-    for t in ('ATLS', 'CATL'):
+    for t in ('ATLS', 'CATL', 'ATLB'):
         if t in secs:
             o, s, c = secs[t]; W, H, mips = struct.unpack_from('<3i', b, o)
-            if not (8 <= W <= 4096 and 8 <= H <= 4096 and 1 <= mips <= 8) or 12 + sum((W >> l) * (H >> l) * 4 for l in range(mips)) != s: raise ValueError("atlas size")
+            if t == 'ATLB':          # DXT5: whole 4 x 4 blocks per level (a level below 4 px still holds one block)
+                if not (8 <= W <= 4096 and 8 <= H <= 4096 and W % 4 == 0 and H % 4 == 0 and 1 <= mips <= 8) or \
+                        12 + sum(max(1, (W >> l) // 4) * max(1, (H >> l) // 4) * 16 for l in range(mips)) != s: raise ValueError("atlas size")
+            elif not (8 <= W <= 4096 and 8 <= H <= 4096 and 1 <= mips <= 8) or 12 + sum((W >> l) * (H >> l) * 4 for l in range(mips)) != s: raise ValueError("atlas size")
     if 'SHDW' in secs:
         o, sz, _c = secs['SHDW']
         if kind != KIND_CAR or sz < 24: raise ValueError("SHDW size")

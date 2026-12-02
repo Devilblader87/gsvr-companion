@@ -9,13 +9,13 @@ Run: python3 -I companion/test_nfsu2.py
         byte-identical, a bad spec is refused before any converter run, cache hit on the second request.
 No game files (synthetic data only), no network beyond 127.0.0.1.
 """
-import array, hashlib, json, os, shutil, socket, struct, subprocess, sys, tempfile, time, unittest, urllib.request
+import array, hashlib, json, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time, unittest, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 TOOLS = os.path.join(REPO, "tools")
 sys.path.insert(0, HERE)
-import games, nfsu2, runtime                       # noqa: E402
+import buildprog, games, nfsprebuild, nfsu2, runtime    # noqa: E402
 sys.path.insert(0, os.path.join(HERE, "packaging"))
 import toolfiles                                   # noqa: E402
 NOLOG = lambda *_: None                            # noqa: E731
@@ -324,6 +324,25 @@ class Packs(unittest.TestCase):
         self.assertNotIn("TRACKS/ROUTESL4RA/RoutesAll.bin", rels)
         self.assertEqual(nfsu2.tracks_in(root), ["c4301", "a4011", "a4101"])
 
+    def test_track_ids_events_catalogue(self):
+        """nfsu2-tracks: the pre-build queue = the route ids of the cached event catalogue (nfsu2.events.all), in catalogue order; without
+        a catalogue of this converter version the index / install route list is used"""
+        entry = {"game_root": "/g", "tracks": ["c4301", "a4011", "a4101"]}
+        self.assertEqual(nfsu2.track_ids(entry), ["c4301", "a4011", "a4101"])
+        cache = os.path.join(self.d, "cache")
+        os.makedirs(cache)
+        cat = {"v": 1, "events": [{"id": "a4101", "ok": 1}, {"id": "c4301", "ok": 0}, {"id": "", "ok": 0},
+                                  {"id": "a4011", "ok": 1, "kind": "circuit"}]}
+        v = "v-0123456789ab"
+        good = os.path.join(cache, "nfsu2-events-all-0123456789abcdef-%s.gsn" % v)
+        with open(good, "w") as fh:
+            fh.write(json.dumps(cat))
+        self.assertEqual(nfsu2.track_ids(entry, cache, v), ["a4101", "c4301", "a4011"])
+        self.assertEqual(nfsu2.track_ids(entry, cache, "v-ffffffffffff"), ["c4301", "a4011", "a4101"])      # other converter version: ignore it
+        with open(good, "w") as fh:
+            fh.write("{broken")                                                                       # a broken catalogue never breaks the queue
+        self.assertEqual(nfsu2.track_ids(entry, cache, v), ["c4301", "a4011", "a4101"])
+
     def test_career_pack(self):
         """lane career: validation of the career pack JSON (good / not JSON / too short / malformed event), cache input = GLOBALB only, converter script routing."""
         p = os.path.join(self.d, "career.gsn")
@@ -376,6 +395,7 @@ class Packs(unittest.TestCase):
         cache = os.path.join(self.d, "cache")
         r0 = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
         self.assertIn("nfsu2-car-test-", r0["key"])
+        self.assertEqual(b.cache_path(cache, "nfsu2.car.test", root), r0["path"])     # nfsu2-tracks: the skip-cached stat check uses build()'s key
         self.assertTrue(b.build(cache, "nfsu2.car.test", root, log=NOLOG)["cached"])
         self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 1)
         for i in range(nfsu2.KEEP + 2):                  # more packs than KEEP: the oldest go
@@ -431,6 +451,141 @@ class Packs(unittest.TestCase):
             self.assertEqual(len(r4["parts"]), 1)
         finally:
             nfsu2.BATCH_MAX = old
+
+
+class FakeTrackPB:
+    """nfsprebuild.TrackPrebuilder builder: records every build, optional gate (a slow converter) and per-track cached result."""
+    version = "v-track"
+
+    def __init__(self, cached=()):
+        self.calls, self.gate = [], None
+        self.cached = set(cached)
+
+    def build(self, cache_dir, mod, game_root, log=print):
+        self.calls.append(mod)
+        if self.gate is not None:
+            self.gate.wait(5)
+            tok = getattr(buildprog._tls, "token", None)
+            if tok is not None and tok.is_set():            # what buildprog.run does with a cancelled CancelToken
+                raise buildprog.Cancelled()
+        return {"size": 4 << 20, "cached": mod.rsplit(".", 1)[-1] in self.cached, "seconds": 0.1, "path": "/x", "key": mod}
+
+
+class TrackPrebuild(unittest.TestCase):
+    """nfsu2-tracks: the synthetic track queue of nfsprebuild.TrackPrebuilder (no converter, no install)."""
+    IDS = ["c4301", "a4011", "a4101"]
+
+    def mk(self, cached=(), pause=lambda: None, enabled=True, cached_fn=None):
+        entry = {"game_root": "/g", "tracks": list(self.IDS)}
+        pb = FakeTrackPB(cached)
+        if cached_fn is None:                              # a track in `cached` has a valid cached pack: no converter run
+            cached_fn = lambda _pb, _e, ident: 4 << 20 if ident in cached else None
+        t = nfsprebuild.TrackPrebuilder("/c", lambda: (entry, pb), pause, log=lambda *_a: None, enabled=enabled, cached=cached_fn)
+        return t, pb
+
+    def test_queue_order_and_progress(self):
+        t, pb = self.mk()
+        self.assertEqual([t.step() for _ in range(3)], ["built"] * 3)
+        self.assertEqual(pb.calls, ["nfsu2.track.c4301", "nfsu2.track.a4011", "nfsu2.track.a4101"])
+        self.assertEqual(t.step(), "all-ready")
+        p = t.public()
+        self.assertEqual((p["done"], p["total"], p["current"], p["state"], p["failed"]), (3, 3, None, "ready", 0))
+        for k in ("done", "total", "current", "enabled", "state", "paused"):
+            self.assertIn(k, p)
+        self.assertEqual(len(pb.calls), 3)                 # all-ready: nothing is built again
+
+    def test_pause_on_play_and_resume(self):
+        why = {"v": "play"}
+        t, pb = self.mk(pause=lambda: why["v"])
+        self.assertEqual(t.step(), "paused")
+        self.assertEqual(pb.calls, [])
+        p = t.public()
+        self.assertEqual((p["paused"], p["state"], p["done"], p["total"]), ("play", "paused", 0, 3))
+        self.assertEqual(t.step(), "paused")               # play=1 heartbeat: stays paused, nothing starts
+        self.assertEqual(pb.calls, [])
+        why["v"] = None                                    # play=0: resume with the SAME first track, then the rest in order
+        self.assertEqual(t.step(), "built")
+        self.assertEqual(t.step(), "built")
+        self.assertEqual(t.step(), "built")
+        self.assertEqual(pb.calls, ["nfsu2.track.c4301", "nfsu2.track.a4011", "nfsu2.track.a4101"])
+        self.assertIsNone(t.public()["paused"])
+
+    def test_pause_after_progress_keeps_position(self):
+        why = {"v": None}
+        t, pb = self.mk(pause=lambda: why["v"])
+        self.assertEqual(t.step(), "built")                # c4301 done
+        why["v"] = "live"
+        self.assertEqual(t.step(), "paused")               # a models request arrived: no new item
+        why["v"] = None
+        self.assertEqual([t.step() for _ in range(2)], ["built", "built"])
+        self.assertEqual(pb.calls, ["nfsu2.track.c4301", "nfsu2.track.a4011", "nfsu2.track.a4101"])
+
+    def test_skip_cached(self):
+        t, pb = self.mk(cached=("a4011",))
+        self.assertEqual([t.step() for _ in range(3)], ["built", "cached", "built"])
+        self.assertEqual(pb.calls, ["nfsu2.track.c4301", "nfsu2.track.a4101"])       # a4011: no converter run
+        p = t.public()
+        self.assertEqual((p["done"], p["total"], p["state"]), (3, 3, "ready"))
+        self.assertEqual(p["bytes"], 3 * (4 << 20))
+
+    def test_skip_cached_with_the_real_cache_key(self):
+        """the production skip: PackBuilder.cache_path (input fingerprint + converter version) hits a valid cached track pack, no converter run"""
+        d = tempfile.mkdtemp(prefix="nfstrackc")
+        try:
+            root = synth_install(os.path.join(d, "NFSU2"))
+            os.makedirs(os.path.join(root, "TRACKS", "ROUTESL4RC"))
+            for rel in (("TRACKS", "STREAML4RC.BUN"), ("TRACKS", "ROUTESL4RC", "Paths4301.bin")):
+                with open(os.path.join(root, *rel), "wb") as fh:
+                    fh.write(b"x")
+            pb = nfsu2.PackBuilder(converter=os.path.join(HERE, "nothing.py"), frozen=False)
+            cache = os.path.join(d, "cache")
+            os.makedirs(cache)
+            with open(pb.cache_path(cache, "nfsu2.track.c4301", root), "wb") as fh:
+                fh.write(tiny_pack(3))
+            t = nfsprebuild.TrackPrebuilder(cache, lambda: ({"game_root": root, "tracks": ["c4301"]}, pb), lambda: None, log=NOLOG)
+            self.assertEqual(t.step(), "cached")
+            self.assertEqual((t.public()["done"], t.public()["total"]), (1, 1))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_stop_immediately_and_retry(self):
+        t, pb = self.mk()
+        pb.gate = threading.Event()
+        th = threading.Thread(target=t.step)
+        th.start()
+        for _ in range(300):
+            if t.public()["current"]:
+                break
+            time.sleep(0.01)
+        self.assertEqual(t.public()["current"], "nfsu2.track.c4301")
+        self.assertTrue(t.stop("play=1"))                  # play=1 / a models request: the converter is aborted
+        pb.gate.set()
+        th.join(5)
+        self.assertEqual(t.public()["done"], 0)            # not counted: it stays first in the queue
+        self.assertEqual(t.public()["stopped"], 1)
+        pb.gate = None
+        self.assertEqual(t.step(), "built")                # resume: the same track again
+        self.assertEqual(pb.calls, ["nfsu2.track.c4301", "nfsu2.track.c4301"])
+
+    def test_off_and_no_install(self):
+        t, pb = self.mk(enabled=False)
+        self.assertEqual(t.step(), "off")
+        self.assertEqual(t.public()["state"], "off")
+        t2 = nfsprebuild.TrackPrebuilder("/c", lambda: None, lambda: None, log=lambda *_a: None)
+        self.assertEqual(t2.step(), "no-install")
+
+    def test_companion_wiring(self):
+        """the companion wires the queue: pause reason, stop on play=1 / a models request / leaving the world, status.json, the off switch."""
+        with open(os.path.join(HERE, "companion.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        for want in ('st.nfstracks = nfsprebuild.TrackPrebuilder(a.cache_dir, st.nfsu2_ctx, st.nfsu2_track_pause_reason',
+                     'threading.Thread(target=st.nfstracks.run, args=(stop,)',
+                     'tpub = self.nfstracks.public()', 'd["nfsu2_prebuild"]["tracks"] = tpub',
+                     'd["nfsu2_track_prebuild"] = tpub', '"--no-nfsu2-tracks"',
+                     'tp.stop("play=1")', 'tp.stop("models request")', 'tp.stop("world request")', 'tp.stop("world changed")'):
+            self.assertIn(want, src)
+        with open(os.path.join(HERE, "companion.py"), encoding="utf-8") as fh:
+            self.assertIn("def nfsu2_track_pause_reason(self):", fh.read())
 
 
 def free_port():

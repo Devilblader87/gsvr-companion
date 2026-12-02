@@ -29,7 +29,7 @@ from bchunk import walk
 from ug2geom import bhash
 
 SKIN = 'SKIN'                       # pseudo key of the composited body skin (DOORLINE overlay)
-DOORLINE_BASE = 59                  # DOORLINE alpha where there is no detail
+DOORLINE_BASE = 59                  # fallback only (cartex rev 10 measures the per-car base: skin_base)
 LINE_MAX = 0.55                     # coverage of a full panel line (black)
 LIGHTS = {'HEADLIGHT_LEFT': '%s_%s_HEADLIGHT_OFF', 'HEADLIGHT_RIGHT': '%s_%s_HEADLIGHT_OFF',
           'HEADLIGHT_GLASS_LEFT': '%s_%s_HEADLIGHT_GLASS_OFF', 'HEADLIGHT_GLASS_RIGHT': '%s_%s_HEADLIGHT_GLASS_OFF',
@@ -108,13 +108,27 @@ class CarTextures:
         return w, h, skin_overlay(px, mp)
 
 
-def skin_overlay(px, mask=None, base=DOORLINE_BASE):
-    """DOORLINE RGBA (+ optional MASK RGBA of the same size) -> overlay RGBA in place (pure; tests/test_carlook.py)."""
+def skin_base(px):
+    """cartex rev 10 (cartex pass 2026-12-02): the DOORLINE alpha where there is no detail differs per car (53 on 350Z / Golf / Mazda3, 54 RX8 / TT,
+    55 Focus / RX7 / Skyline, 59 Civic / Hummer / Sentra, 0 Peugeot) - NOT the constant 59 - and IS300's DOORLINE is fully opaque (alpha 255 everywhere,
+    AlphaUsageType 0: the alpha carries no coverage). -> the modal alpha (0..255)."""
+    cnt = [0] * 256
+    for a in px[3::4]: cnt[a] += 1
+    return max(range(256), key=lambda a: cnt[a])
+
+
+def skin_overlay(px, mask=None, base=None):
+    """DOORLINE RGBA (+ optional MASK RGBA of the same size) -> overlay RGBA in place (pure; tests/test_carlook.py). base None = skin_base(px).
+    Alpha-carrying DOORLINE (base < 128): coverage = (a - base) / (255 - base). Opaque DOORLINE (base >= 128, IS300): the art is on black, so the coverage
+    comes from the colour (max channel x 255 / 24, clamped) - the old fixed 59 made the whole IS300 body 100 % 'detail' = black."""
     n = len(px) // 4
-    span = 255 - base
+    if base is None: base = skin_base(px)
+    opaque = base >= 128
+    span = max(1, 255 - base)
     for i in range(n):
         a = px[i * 4 + 3]
-        cov = (a - base) * 255 // span if a > base else 0
+        if opaque: cov = min(255, max(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]) * 255 // 24)
+        else: cov = (a - base) * 255 // span if a > base else 0
         if cov < 8 and mask is not None:
             mv = mask[i * 4]
             if 0 < mv < 100:          # 128 = detail area of the vinyl mask, not a line

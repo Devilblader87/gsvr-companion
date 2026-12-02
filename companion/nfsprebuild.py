@@ -13,7 +13,15 @@ Stdlib only. Same rules as codprebuild.py (CoD) - and the same preemption (comp-
     cache keeps its other 100 (room, tracks, sound sets);
   * OFF: companion --no-nfsu2-prebuild (or --no-prewarm); the world's own requests still build on demand.
 
-status.json "nfsu2_prebuild" = public(): {enabled, ready, total, bytes, current, paused, failed, done, state, stalled_s}."""
+The TRACK pre-build (TrackPrebuilder, nfsu2-tracks) is the second, even lower priority queue: while the player is IN the NFSU2 world (the world
+has no worlds.WORLDS row yet, so any allowed unregistered world counts), no models request is pending and play=0, it builds the missing
+nfsu2.track.<route> packs of the event catalogue one at a time (~8 MB each, 1-3 min each). A models request or play=1 stops the running
+converter at once (CancelToken, .tmp removed); the item stays in the plan and is retried when the world is idle again. Packs that are
+already cached (same install fingerprint + converter version) are skipped without a converter run. The queue order is the cached event
+catalogue (nfsu2.events.all -> route ids), else the index / install route order.
+
+status.json "nfsu2_prebuild" = public(): {enabled, ready, total, bytes, current, paused, failed, done, state, stalled_s}
+(the track pre-build below adds "tracks" to that object, and "nfsu2_track_prebuild" with its own {done, total, current})."""
 import os, threading, time
 
 import buildprog, nfsu2
@@ -206,5 +214,166 @@ class Prebuilder:
                 if not logged:
                     logged = True
                     self.log(f"nfsu2 pre-build: {self.total} garage packs in the background (one at a time, paused in other worlds)")
+                continue
+            stop.wait(ALL_READY_S if r in ("all-ready", "off") else IDLE_S)
+
+
+class TrackPrebuilder:
+    """nfsu2-tracks: the missing nfsu2.track.<route> packs in the background - only in the NFSU2 world, one at a time, lowest priority.
+    get_ctx() -> (index entry, PackBuilder) or None; pause_reason() -> None | "world" | "play" | "live" (State.nfsu2_track_pause_reason).
+    stop() aborts the converter running now (a models request / play=1): nothing is lost, the item stays first in the queue."""
+
+    def __init__(self, cache_dir, get_ctx, pause_reason, log=print, enabled=True, clock=time.monotonic, ids=None, cached=None):
+        self.cache_dir, self.get_ctx, self.pause_reason, self.log = cache_dir, get_ctx, pause_reason, log
+        self.enabled = bool(enabled)
+        self.clock = clock
+        self.ids = ids or (lambda entry, cache_dir, version: nfsu2.track_ids(entry, cache_dir, version))
+        self.cached = cached or self._cached_size
+        self.cond = threading.Condition()
+        self.done, self.failed = {}, {}
+        self.total = 0
+        self.current, self.token, self.paused = None, None, None
+        self.stopped = 0
+        self.epoch = 0                              # stop() count: a stop that lands between "no pause reason" and "build starts" still cancels
+        self.pct_seen_key = self.pct_seen = self.pct_t = None
+
+    def public(self):
+        with self.cond:
+            cur, tok, now = self.current, self.token, self.clock()
+            stalled = 0
+            if cur is not None and tok is not None:
+                p = tok.pct()
+                if cur != self.pct_seen_key or p != self.pct_seen:
+                    self.pct_seen_key, self.pct_seen, self.pct_t = cur, p, now
+                stalled = int(max(0.0, now - (self.pct_t if self.pct_t is not None else now)))
+            else:
+                self.pct_seen_key = self.pct_seen = self.pct_t = None
+            done, total, failed = len(self.done), self.total, len(self.failed)
+            if not self.enabled:
+                state = "off"
+            elif total <= 0:
+                state = "noinst"
+            elif done >= total:
+                state = "ready"
+            elif cur is not None:
+                state = "stuck" if stalled >= STALL_S else "building"
+            elif failed:
+                state = "error"
+            elif self.paused:
+                state = "paused"
+            else:
+                state = "idle"
+            return {"enabled": self.enabled, "done": done, "ready": done, "total": total, "bytes": int(sum(self.done.values())),
+                    "current": (mod_of(("track", cur)) if cur else None), "paused": self.paused, "failed": failed,
+                    "state": state, "stalled_s": stalled, "stopped": self.stopped}
+
+    def stop(self, why="request"):
+        """abort the track converter running now (models request / play=1 / leave the world); True = a build was stopped"""
+        with self.cond:
+            self.epoch += 1
+            cur, tok = self.current, self.token
+            if cur is None or tok is None:
+                return False
+            self.stopped += 1
+        tok.cancel()
+        self.log(f"nfsu2 track pre-build: {mod_of(('track', cur))} stopped ({why}), it stays first in the queue")
+        return True
+
+    def _cached_size(self, pb, entry, ident):
+        """size of the cached pack of this track (same input fingerprint + converter version), None when it must be built. A corrupt
+        pack is not skipped: build() rejects + replaces it."""
+        fn = getattr(pb, "cache_path", None)
+        if fn is None:
+            return None
+        try:
+            p = fn(self.cache_dir, mod_of(("track", ident)), entry.get("game_root"))
+        except Exception:                           # noqa: BLE001 - a missing input file is build()'s job (it fails with a message)
+            return None
+        if not p or not os.path.isfile(p):
+            return None
+        try:
+            return nfsu2.validate_pack(p)
+        except RuntimeError:
+            return None
+
+    def step(self):
+        """-> "off" | "no-install" | "paused" | "all-ready" | "built" | "cached" | "stopped" | "failed" (what this step did)"""
+        if not self.enabled:
+            return "off"
+        with self.cond:
+            epoch = self.epoch
+        ctx = self.get_ctx()
+        if not ctx or ctx[0] is None or ctx[1] is None:
+            return "no-install"
+        entry, pb = ctx
+        try:
+            ids = list(self.ids(entry, self.cache_dir, getattr(pb, "version", None)) or ())
+        except Exception as ex:                     # noqa: BLE001 - the converter / a broken file must not kill the thread
+            with self.cond:
+                self.failed["*"] = (self.clock(), str(ex)[:200])
+            self.log(f"nfsu2 track pre-build: no track list: {ex}")
+            return "failed"
+        items = [i for i in dict.fromkeys(str(t).lower() for t in ids) if nfsu2.TRACK_ID.match(i)]
+        now = self.clock()
+        with self.cond:
+            self.total = len(items)
+            self.failed.pop("*", None)
+            for k in [k for k in self.done if k not in items]:
+                del self.done[k]
+            for k in [k for k in self.failed if k != "*" and k not in items]:
+                del self.failed[k]
+            todo = [it for it in items if it not in self.done and (it not in self.failed or now - self.failed[it][0] >= FAIL_RETRY_S)]
+        if not todo:
+            with self.cond:
+                self.paused = None
+            return "all-ready"
+        why = self.pause_reason()
+        with self.cond:
+            self.paused = why
+        if why:
+            return "paused"
+        it = todo[0]
+        size = self.cached(pb, entry, it)
+        if size is not None:                        # nfsu2-tracks: already cached (skip cached): no converter run
+            with self.cond:
+                self.done[it] = int(size)
+                self.failed.pop(it, None)
+            return "cached"
+        tok = buildprog.CancelToken()
+        with self.cond:
+            self.current, self.token = it, tok
+            stale = self.epoch != epoch                   # a request / play=1 arrived while this item was picked
+        if stale:
+            tok.cancel()
+        try:
+            with buildprog.cancel_scope(tok):
+                r = pb.build(self.cache_dir, mod_of(("track", it)), entry["game_root"], log=self.log)
+            with self.cond:
+                self.done[it] = int(r.get("size") or 0)
+                self.failed.pop(it, None)
+            if not r.get("cached"):
+                self.log(f"nfsu2 track pre-build: nfsu2.track.{it} ready ({r.get('size')} bytes in {r.get('seconds')} s), "
+                         f"{len(self.done)} of {self.total}")
+            return "cached" if r.get("cached") else "built"
+        except buildprog.Cancelled:
+            return "stopped"
+        except Exception as ex:                     # noqa: BLE001 - one broken track must not stop the others
+            with self.cond:
+                self.failed[it] = (self.clock(), str(ex)[:200])
+            self.log(f"nfsu2 track pre-build: nfsu2.track.{it} failed: {ex}")
+            return "failed"
+        finally:
+            with self.cond:
+                self.current, self.token = None, None
+                self.cond.notify_all()
+
+    def run(self, stop):
+        logged = False
+        while not stop.is_set():
+            r = self.step()
+            if r in ("built", "cached", "stopped"):
+                if not logged and r == "built":
+                    logged = True
+                    self.log(f"nfsu2 track pre-build: {self.total} track packs in the background (one at a time, only in the NFSU2 world)")
                 continue
             stop.wait(ALL_READY_S if r in ("all-ready", "off") else IDLE_S)

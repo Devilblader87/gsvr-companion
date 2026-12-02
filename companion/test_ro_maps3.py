@@ -54,7 +54,7 @@ class Table(unittest.TestCase):
         self.assertEqual(tuple(api.MAP_ORDER[maps3.MAPS3_BASE:maps3.MAPS3_BASE + 13]), maps3.NAMES)
         self.assertEqual([maps3.world_id(m) for m in maps3.NAMES], list(range(62, 75)))
         self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 75)
+        self.assertEqual(len(api.MAP_ORDER), 98)                                         # w54: + the 12 maps of the maps4a lane (ids 75..86) + the 11 maps4b maps (87..97)
         for n in maps3.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps3.AREA[n], maps3.AREAS)
@@ -183,10 +183,10 @@ class Builder(unittest.TestCase):
         self.assertEqual(names, list(api.MAP_ORDER))
         b = maps3.MAPS3_BASE
         self.assertIn('RoMaps3Base = %d' % b, src)
-        self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:], [maps3.LABEL[m] for m in maps3.NAMES])
-        self.assertEqual(builder_list(src, 'RoMapCluster', False)[b:], [-2] * len(maps3.NAMES))
-        self.assertEqual(builder_list(src, 'RoMapTerrNeed', False)[b:], [maps3.MEASURED[m][0] for m in maps3.NAMES])
-        self.assertEqual(builder_list(src, 'RoMapObjNeed', False)[b:], [maps3.MEASURED[m][1] for m in maps3.NAMES])
+        self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + len(maps3.NAMES)], [maps3.LABEL[m] for m in maps3.NAMES])
+        self.assertEqual(builder_list(src, 'RoMapCluster', False)[b:b + len(maps3.NAMES)], [-2] * len(maps3.NAMES))
+        self.assertEqual(builder_list(src, 'RoMapTerrNeed', False)[b:b + len(maps3.NAMES)], [maps3.MEASURED[m][0] for m in maps3.NAMES])
+        self.assertEqual(builder_list(src, 'RoMapObjNeed', False)[b:b + len(maps3.NAMES)], [maps3.MEASURED[m][1] for m in maps3.NAMES])
         self.assertIn('const float RoOnDemandBudgetMB = %df;' % maps3.ONDEMAND_BUDGET_MB, src)
         self.assertIn('RoMaps3WarpsPath', src)
         self.assertIn('ro_maps3_warps.txt', src)
@@ -228,9 +228,9 @@ class Data(unittest.TestCase):
             self.assertRegex(dg, r'(?m)^mvp %d %s ' % (mid, mp))
             self.assertRegex(dg, r'(?m)^mvpexp %d \d+' % mid)
             self.assertRegex(dg, r'(?m)^mvpdrop %d \d+ \d+' % mid)
-        self.assertEqual(len(re.findall(r'(?m)^mvp \d+ ', dg)), 10)                      # 2 dungeon lane + 5 (w52) + 3 (w53) = 10 <= GsvrRoDungeon.SlotN
+        self.assertEqual(len(re.findall(r'(?m)^mvp \d+ ', dg)), 13)                      # 2 dungeon lane + 5 (w52) + 3 (w53) = 10 <= GsvrRoDungeon.SlotN
         src = rd(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoDungeon.cs')
-        self.assertIn('SlotN = 12;', src)
+        self.assertIn('SlotN = 16;', src)          # w54 maps4b: 12 -> 16
 
     def test_merged_table_holds_the_lane(self):
         spawn_all = self.kind('spawn', self.all)
@@ -270,7 +270,7 @@ class Data(unittest.TestCase):
         for n in maps3.NAMES:
             self.assertRegex(fl, r'(?m)^mapflag %s [a-z ]*nomemo' % n)                   # npc/mapflag/nomemo.txt lists every one of the 13
         self.assertRegex(fl, r'(?m)^mapflag gef_dun03 noteleport nomemo$')               # npc/mapflag/noteleport.txt: gef_dun03
-        self.assertIn('# 60 of 75 maps flagged', fl)
+        self.assertIn('# 80 of 98 maps flagged', fl)                                      # w54 maps4a: 60 of 75 + 10 of the 12 maps4a maps + 10 of the 11 maps4b maps
 
     def test_no_game_data_words(self):
         self.assertNotRegex(self.txt.lower(), r'\.(spr|act|gat|gnd|rsw|rsm|bmp)\b')
