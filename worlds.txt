@@ -19,3 +19,5 @@ wrld_171e8c2c-31dd-4d30-9748-b5e163fdc33e
 wrld_d17a870d-3305-42b8-8ce1-a502fdeef241
 # Need for Speed Underground 2 (test)
 wrld_c5be4e6c-6b75-4bba-a516-2e43b738d4ab
+# CloverPit VR (test, private)
+wrld_b2a53dbe-e895-4ea4-a837-8f0c9c3cd89e
