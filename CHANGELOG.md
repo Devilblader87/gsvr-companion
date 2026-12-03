@@ -25,14 +25,12 @@ All versions of the GSVR Companion, newest first. Downloads: [Releases](https://
 
 - Need for Speed Underground 2 (test): cars look like in the game - textured grille, badges, door handles, tyres, rims and lights, glossy paint with clear coat, metallic flakes and pearl colours. Every NFS car pack rebuilds once.
 - Need for Speed Underground 2 (test): the companion prepares the car and tuning parts of all 29 garage cars in the background (lowest priority, about 400-500 MB of disk), so the world can switch cars, rims and paint instantly. Track packs keep only the walls of the event you drive.
-- Call of Duty: World at War (test): bullets pass through window grates and glass like in the game, surface types of models fixed (pack revision 19, CoD packs rebuild once).
 - While a world reports a match / driving, background builds wait and resume afterwards; builds use fewer CPU threads.
 - Fixed: the pack cache key was constant in the installed build, so old cached packs were served after converter updates.
 - Beta only: Stable installs stay on stable (v0.9.65).
 
 ## 0.9.67-beta.5 (beta channel test build)
 
-- Call of Duty: World at War (test, bring your own game): CoD 8.0 support - weapons sit properly in your hand (grip frames from the original view models), menu skin images, zombie traps. CoD packs rebuild once (pack revision 18).
 - The companion never makes you wait for background warm-up builds: what you need right now (match start, nation pack, map change) goes first.
 - ROSE Online: skill fire and hit sounds, monster drop and speech data, clan marks, look and projectile data for the newest ROSE world (0.9.63 converter).
 - Need for Speed Underground 2 (test): car part and geometry converter fixes; the cache keeps more NFS packs, so browsing cars does not throw out rooms, tracks or sounds.
@@ -43,7 +41,6 @@ All versions of the GSVR Companion, newest first. Downloads: [Releases](https://
 
 - Need for Speed Underground 2 (test, bring your own game): cockpit and interiors, races, engine and world sound, tuning and VR controls, all built from your own install (the matching world update follows separately).
 - Z-fighting fix for all worlds: overlapping surfaces, road paint and far geometry no longer flicker. All maps rebuild once on the first start after the update.
-- Call of Duty: World at War (test): Verrueckt electric traps in the zombie packs.
 - Beta only: Stable installs stay on stable (v0.9.65).
 
 ## 0.9.67-beta.3 (beta channel test build)
@@ -60,7 +57,6 @@ All versions of the GSVR Companion, newest first. Downloads: [Releases](https://
 
 **Update channel Stable / Beta** - Settings -> Update channel. Beta gets the test builds for new games first (tags `beta/<version>`; companions up to 0.9.66 never see them). Stable is the default; a beta build (GSVR-Setup-beta.exe) starts on Beta.
 - Need for Speed Underground 2 (test, bring your own game): car, garage and track packs from your own install for the NFSU2 test world.
-- Includes everything of 0.9.66-cod11 (Call of Duty: World at War test build 11).
 
 ## 0.9.65
 
