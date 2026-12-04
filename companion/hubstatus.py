@@ -1,11 +1,11 @@
 """status.json "hub" (comp-status): ONE small, honest per game summary for the hub world's board (GsvrHubWorld).
 
-Why: the world used to derive "100 %" itself from rose_build / ro_build "packs" (fresh / all packs) and codwaw_prebuild (ready / total).
+Why: the world used to derive "100 %" itself from rose_build / ro_build "packs" (fresh / all packs) and a plug-in pre-build (ready / total).
 Ragnarok showed 73 % for ever: 42 of its 161 packs (dungeons, job maps, extra towns) are NO_PREBUILD - built only when the world asks -
 so "fresh / all" can never reach 100 % from the background pre-build, and a finished pre-build looked like a hang (2026-11-30).
 The companion knows the difference, so it says it:
 
-  "hub": {"rev": 1, "up": <companion uptime s>, "g": {"ro": G, "rose": G, "codwaw": G, "nfsu2": G}}   ("g", not "games": the world finds the top-level "games" list by key search)
+  "hub": {"rev": 1, "up": <companion uptime s>, "g": {"ro": G, "rose": G, "<plug-in game>": G, "nfsu2": G}}   ("g", not "games": the world finds the top-level "games" list by key search)
   G = {"st": state, "ready": n, "total": n, "stale": n, "missing": n, "err": n, "od": n, "od_ready": n, "stall_s": n, "age": n}
     ready / total = the BACKGROUND set only (NO_PREBUILD packs excluded); a pack counts as ready only when it is fresh (same converter
       version + same install fingerprint + same size as the build recorded), so a converter / PACK_REV bump drops it back to stale;
@@ -63,8 +63,8 @@ def game(st, no_prebuild=(), stall_s=STALL_S, pause=None):
             "od": od, "od_ready": od_ready, "stall_s": stalled, "age": int(st.get("rows_age_s", -1))}
 
 
-def cod(pub):
-    """codprebuild.Prebuilder.public() / nfsprebuild.Prebuilder.public() -> G (od = 0: no on-demand set in the plan; stale = packs of an
+def prebuild(pub):
+    """a background pre-build's public() dict (nfsprebuild.Prebuilder / a plug-in game) -> G (od = 0: no on-demand set in the plan; stale = packs of an
     older converter version that the update made outdated, missing = never built)"""
     if not isinstance(pub, dict):
         return {"st": "noinst", "ready": 0, "total": 0, "stale": 0, "missing": 0, "err": 0, "od": 0, "od_ready": 0, "stall_s": 0, "age": 0}
@@ -75,14 +75,15 @@ def cod(pub):
             "stall_s": int(pub.get("stalled_s") or 0), "age": 0}
 
 
-def build(ro=None, rose=None, codwaw=None, up=0, nfsu2=None):
+def build(ro=None, rose=None, extra=None, up=0, nfsu2=None):
     games = {}
     if ro is not None:
         games["ro"] = ro
     if rose is not None:
         games["rose"] = rose
-    if codwaw is not None:
-        games["codwaw"] = codwaw
+    for k, v in (extra or {}).items():            # plug-in games (plugins.py): one G each
+        if v is not None:
+            games[k] = v
     if nfsu2 is not None:
         games["nfsu2"] = nfsu2
     return {"rev": 1, "up": int(up), "g": games}

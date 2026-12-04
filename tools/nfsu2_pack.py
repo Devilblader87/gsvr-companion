@@ -9,6 +9,7 @@ Vendored into the goldsrc repo as tools/nfsu2_pack.py with its readers (tools/nf
   nfsu2_pack.py build tune 350z  --game-root <install> --out pack.gsn      garage options of the car: rims, spoilers, neon (kind 4, docs/tuning.md)
   nfsu2_pack.py build city a      --game-root <install> --out city.gsc      open city index (GSC1: road graph, streaming tiles, traffic routes; docs/city.md)
   nfsu2_pack.py build tile a17    --game-root <install> --out tile.gsn      streaming tile 17 of the city plan (GSN1 kind 3, one shared city frame)
+  nfsu2_pack.py build tile a17 ... --record-recipe tile.grc                  T2: record the analysis decisions into a GRC1 recipe (track / tile)
   nfsu2_pack.py build events all  --game-root <install> --out events.json    event catalogue (JSON: kind, name, laps, route, grid, barriers, outline)
   nfsu2_pack.py check pack.gsn [--json]      validate + summary (exit 1 on error)
   nfsu2_pack.py --version
@@ -53,6 +54,11 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
        (GLOBALB 0x135200; 0 / 0 = class default), class 7 = decal; XMS3 = extra MESH records, role 12 car decals (badges, alpha blended, same
        vertex / index arrays); PNTM = per PNTL paint 12 f32 (cartex.paint_params: grazing rgb, facing rgb, env min, env range, env power, flake,
        spec power, 0) from the paint's light material.
+ vinyls (nfsu2pack-13, docs/carlook.md "vinyls"): `build car ... --vinyl TRIBAL_000 --vinyl-colour 220,30,30 --vinyl-colour ...`
+       bakes one selected vinyl style (1..4 layer pieces, up to 4 VINYL_COLOUR slots) into the CATL skin overlay. Remap vinyls
+       use the art palette's red / green / blue ramps as colour indices; fixed-art vinyls (flags, logos, ART FACTORY, unique)
+       keep their art colours. DOORLINE details / panel lines stay on top and DOORLINE_MASK 128 clips the vinyl. No new pack
+       section and no shader change (the overlay is the skin the body already samples).
  XMS4  track only (nfsu2-tracks, additive: older loaders skip it): extra MESH records, role 13 = the track hologram PREVIEW: the event's own
        ROAD surfaces (submesh flag 0x40 / ROAD material) inside the route corridor, cut at the event's barrier walls, plus start-grid / start /
        finish / checkpoint markers from the race data; deterministic cell decimation to <= PREVIEW_TRIS triangles, same vertex / index arrays,
@@ -77,11 +83,11 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
  TRAK  track only, f32 16: [0..2] start xyz [3] start yaw (rad, Unity: 0 = +z, + = right) [4] lap length [5] start line distance along PATH
        [6..8] recentre offset (NFS world x, y, z) [9] node count [10] quads used [11] objects used [12..15] 0
 """
-import array, json, math, os, struct, sys, time
+import array, hashlib, json, math, os, struct, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex          # noqa: E402
+import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls    # noqa: E402
 
-VERSION = "nfsu2pack-12"
+VERSION = "nfsu2pack-13"       # 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
@@ -104,7 +110,7 @@ CAR_WINDOW = 8                                   # nfsu2pack-6 carfix: WINDSHIEL
 CAR_ATLAS_PX, CAR_SKIN_PX, CAR_MIPS = 256, 512, 5
 PAINT_PARAMS = 12
 CAR_CLASS = {'HEADLIGHT': CAR_HEAD, 'HEADLIGHTGLASS': CAR_HEAD, 'HEADLIGHTREFLECTOR': CAR_HEAD, 'BRAKELIGHT': CAR_BRAKE, 'BRAKELIGHTGLASS': CAR_BRAKE,
-             'CHROME': CAR_METAL, 'MAGCHROME': CAR_METAL, 'ALUMINUM': CAR_METAL, 'MAGSILVER': CAR_METAL, 'EXHAUST_TIP': CAR_METAL, 'MIRROR': CAR_METAL,
+             'CHROME': CAR_METAL, 'MAGCHROME': CAR_METAL, 'ALUMINUM': CAR_METAL, 'MAGSILVER': CAR_METAL, 'EXHAUST_TIP': CAR_METAL, 'MIRROR': CAR_SOLID,
              'USER_RIMS': CAR_METAL, 'MAGGUNMETAL': CAR_METAL, 'RUBBER': CAR_TYRE, 'WINDSHIELD': CAR_WINDOW, 'WINDOWMASK': CAR_WINDOW}
 SKY_NIGHT = {'SKY_SUNRISE_A': 'SKY_NIGHT_A', 'SKY_SUNRISE_A_CAP': 'SKY_NIGHT_A_CAP', 'SKY_SUNSET_A': 'SKY_NIGHT_A', 'SKY_SUNSET_A_CAP': 'SKY_NIGHT_A_CAP'}
 # HUD pieces (GLOBAL InGameRace.bun / InGameCommon.bun / HUD_CustomTextures_00.bin): tach dial art, needles, N2O arc, boost gauge, minimap frame
@@ -124,6 +130,234 @@ P_EBRAKE = 58        # 9 engine-braking torque points (Nm)
 P_AERO, P_FREQF, P_FREQR, P_DRIVE, P_CGH = 67, 68, 69, 70, 71
 PHYS_COUNT = 72
 SKIP_TEX = ()                         # nfsu2pack-2: GLOW / FLARE sprites go to the additive mesh (TextureInfo AlphaBlendType 2) instead of being dropped
+
+# ───────────────────────── recipe recorder (T2) ─────────────────────────
+# Optional, off by default.  `--record-recipe <file>` sets REC for one build and logs the analysis
+# decisions of docs/conversion_recipes.md (instance selection, texture modes, atlas rectangles,
+# node_z winning quad indices) into a GRC1 recipe.  No replay here (T3/T4); a normal build never
+# imports recipe.py and sees no behaviour change beyond the `REC is not None` checks.
+REC = None
+NO_QUAD = (1 << 32) - 1               # node_z had no quad at all (empty ground / every candidate outside)
+
+
+def source_version():
+    """Same 'n-<12 hex>' as companion/nfsu2.py source_version(): sha1 of the converter manifest."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(here, 'nfsu2_SOURCE.txt'), 'rb') as fh:
+            return 'n-' + hashlib.sha1(fh.read()).hexdigest()[:12]
+    except OSError:
+        return 'n-unknown'
+
+
+def _resolve_rel(root, rel):
+    """Case-insensitive install-relative path -> actual relative path, or None."""
+    cur = root
+    for part in rel.split('/'):
+        try:
+            hit = next((e for e in os.listdir(cur) if e.lower() == part.lower()), None)
+        except OSError:
+            return None
+        if hit is None: return None
+        cur = os.path.join(cur, hit)
+    return os.path.relpath(cur, root).replace(os.sep, '/')
+
+
+def _recipe_input_paths(root, kind, ident):
+    """The install files whose bytes decide this pack (hashes only; the recipe never holds content)."""
+    reg = ident[0].upper()
+    rels = ['TRACKS/STREAML4R%s.BUN' % reg, 'TRACKS/L4R%s.BUN' % reg, 'TRACKS/LOC4DYNTEX.BIN',
+            'GLOBAL/GLOBALB.BUN', 'GLOBAL/InGameCommon.bun']
+    if kind == 'tile':
+        d = _resolve_rel(root, 'TRACKS/ROUTESL4R%s' % reg)
+        if d:
+            for fn in sorted(os.listdir(os.path.join(root, *d.split('/')))):
+                low = fn.lower()
+                if low.startswith('paths') and low.endswith('.bin'):
+                    rels.append('TRACKS/ROUTESL4R%s/%s' % (reg, fn))
+    else:
+        ev = ident[1:]
+        rels += ['TRACKS/ROUTESL4R%s/Paths%s.bin' % (reg, ev),
+                 'TRACKS/ROUTESL4R%s/TrackPosMarkersAll.bin' % reg,
+                 'TRACKS/TRACKMAP%s.BIN' % ev]
+    out = []
+    for rel in rels:
+        got = _resolve_rel(root, rel)
+        if got and os.path.isfile(os.path.join(root, *got.split('/'))): out.append(got)
+    return sorted(set(out))
+
+
+def _region_code(reg):
+    """Region letter -> small integer index (A=1); recipe arrays are integers only."""
+    reg = str(reg).upper()
+    return ord(reg[0]) - ord('A') + 1 if len(reg) == 1 and 'A' <= reg <= 'Z' else 0
+
+
+def _key_order(key):
+    try: return (0, int(key))
+    except (TypeError, ValueError): return (1, str(key))
+
+
+def _use_recorder(rec):
+    """Set REC here and in the imported copy of this module (the converter runs as __main__)."""
+    global REC
+    REC = rec
+    mod = sys.modules.get('nfsu2_pack')
+    if rec is not None and mod is not None and mod is not sys.modules[__name__]:
+        mod.REC = rec
+
+
+class Recorder:
+    """Collects the per-pack analysis decisions and writes one GRC1 recipe entry.
+
+    Legal by construction: integer table indices, enum decisions, our atlas rectangles, hashes.  The
+    instance list is a global index into the player's own section/instance table (section order +
+    instance order from scenery.sections), tier 0 road / 1 prop / 2 far.
+    """
+
+    def __init__(self, kind=None, ident=None, root=None, files=None, conv=None):
+        self.kind, self.ident, self.root, self.files = kind, ident, root, files
+        self.conv = conv or source_version()
+        self.region = None; self.tile_id = None; self.plan_hash = None; self.edges = []
+        self.track_id = None
+        self.z = []                                   # node_z winning quad indices, call order
+        self._inst_index = {}; self.inst_ids = []; self.inst_tiers = []
+        self.texture_src = {}; self.texture_modes = {}; self.skipped = set()
+        self.atlas_px = {}; self.atlas_dims = None; self.shrink = None
+        self.params = None; self._collision_regions = None
+
+    # -- hooks -----------------------------------------------------------------
+    def node_z(self, quad_index):
+        self.z.append(int(quad_index))
+
+    def begin_instances(self, secs):
+        """Reset the staging list and index the player's deterministic section/instance table."""
+        self._inst_index = {}; self.inst_ids = []; self.inst_tiers = []
+        n = 0
+        for sec in secs:
+            for it in sec['insts']:
+                self._inst_index.setdefault((sec['id'], it['idx']), n)
+                n += 1
+
+    def instance(self, sid, idx, tier):
+        self.inst_ids.append(self._inst_index.get((sid, idx), 0))
+        self.inst_tiers.append(int(tier))
+
+    def begin_textures(self):
+        self.texture_src = {}; self.texture_modes = {}; self.skipped = set()
+
+    def texture_source(self, key, w, h, fmt, alpha):
+        self.texture_src[key] = (int(w), int(h), fmt, alpha)
+
+    def texture_skip(self, key):
+        self.skipped.add(key)
+
+    def atlas(self, W, H, rects_px):
+        """pack_atlas hook: exact pixel rectangles of OUR output atlas."""
+        self.atlas_dims = (int(W), int(H))
+        self.atlas_px = {k: tuple(int(v) for v in rect) for k, rect in rects_px.items()}
+
+    def atlas_shrink(self, scheme_index):
+        self.shrink = int(scheme_index)
+
+    def texture_decisions(self, keys, W, H, mask, gutter):
+        """Final per-texture mode. copy = every atlas block of the texture came from a source DXT block."""
+        Wb = W // 4
+        for k in keys:
+            rect = self.atlas_px.get(k)
+            if rect is None:
+                self.texture_modes[k] = ('skip', None, None); continue
+            px, py, w, h = rect
+            full = False
+            if mask is not None and w >= 4 and h >= 4:
+                bx0 = max(0, (px - gutter) // 4); bx1 = min(Wb, (px + w + gutter) // 4)
+                by0 = max(0, (py - gutter) // 4); by1 = min(H // 4, (py + h + gutter) // 4)
+                full = bx1 > bx0 and by1 > by0 and all(
+                    mask[by * Wb + bx] for by in range(by0, by1) for bx in range(bx0, bx1))
+            self.texture_modes[k] = ('copy' if full else 'resize', int(w), int(h))
+
+    def tile_plan(self, plan, ti):
+        """nfsu2_city hook: edge indices in the local road graph's deterministic order + region plan hash."""
+        g = plan['graph']; t = plan['tiles'][ti]
+        order = {e: i for i, e in enumerate(g.edges())}
+        self.region = str(plan['region']).lower(); self.tile_id = int(t['id'])
+        self.edges = [order[(min(a, b), max(a, b))] for a, b in t['edges']]
+        payload = json.dumps({'nodes': g.nodes, 'edges': g.edges()}, sort_keys=True, separators=(',', ':'))
+        self.plan_hash = hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+    def track_ident(self, reg, ev):
+        self.region = str(reg).lower(); self.track_id = str(ev)
+
+    def collision_regions(self, regions):
+        self._collision_regions = list(regions)
+
+    def params_hook(self, detail, max_px, far):
+        self.params = {'detail': int(detail), 'max_px': int(max_px), 'far': int(round(far))}
+
+    # -- recipe ----------------------------------------------------------------
+    def entry(self):
+        import recipe
+        e = {'kind': self.kind}
+        if self.kind == 'tile':
+            e['edges'] = list(self.edges)
+            if self.z: e['zq'] = list(self.z)
+        elif self.z:
+            e['zlog'] = recipe.pack_ints(self.z)
+        if self.inst_ids:
+            e['inst'] = {'ids': recipe.pack_ints(self.inst_ids), 'tier': list(self.inst_tiers)}
+        if self.kind == 'track' and self._collision_regions:
+            e['collision_regions'] = [_region_code(r) for r in self._collision_regions]
+        tex = {}
+        for k in sorted(set(self.texture_modes) | self.skipped, key=_key_order):
+            mode, w, h = self.texture_modes.get(k, ('skip', None, None))
+            item = {'mode': mode}
+            if mode != 'skip':
+                item['w'] = w; item['h'] = h
+                alpha = self.texture_src.get(k, (None, None, None, None))[3]
+                if alpha is not None: item['alpha'] = int(alpha)
+            tex[str(int(k))] = item
+        if tex: e['tex'] = tex
+        if self.atlas_dims is not None:
+            W, H = self.atlas_dims
+            atlas = {'w': W, 'h': H,
+                     'rects': {str(int(k)): [x, y, w, h] for k, (x, y, w, h) in self.atlas_px.items()}}
+            if self.shrink is not None: atlas['shrink'] = self.shrink
+            e['atlas'] = atlas
+        if self.params: e['params'] = dict(self.params)
+        return e
+
+    def build_recipe(self):
+        import recipe
+        files = self.files
+        if files is None:
+            paths = _recipe_input_paths(self.root, self.kind, self.ident) if self.root and self.kind and self.ident else []
+            files = recipe.hash_files(self.root, paths) if paths else {}
+        obj = {'format': recipe.FORMAT, 'game': 'nfsu2', 'conv': self.conv, 'pack_rev': PACK_REV,
+               'gamekey': recipe.gamekey(files), 'files': files, 'region': {}, 'tracks': {}}
+        entry = self.entry()
+        if self.kind == 'tile':
+            region = self.region or (self.ident[0].lower() if self.ident else 'a')
+            tid = self.tile_id if self.tile_id is not None else (int(self.ident[1:]) if self.ident else 0)
+            rentry = {'tiles': {str(tid): entry}}
+            if self.plan_hash: rentry['plan'] = self.plan_hash
+            obj['region'][str(region)] = rentry
+        else:
+            tid = self.track_id or (self.ident[1:] if self.ident else '0')
+            obj['tracks'][str(tid)] = entry
+        recipe.validate(obj)
+        recipe.lint(obj)
+        return obj
+
+    def write(self, path):
+        """Write the GRC1 recipe (linted) and return its byte size."""
+        import recipe
+        obj = self.build_recipe()
+        blob = recipe.dumps(obj, lint_recipe=True)
+        path = os.fspath(path)
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, 'wb') as fh: fh.write(blob)
+        return len(blob)
 
 
 def progress(stage, done, total):
@@ -237,6 +471,8 @@ def pack_atlas(texs, max_px=256, gutter=4, mips=4, min_w=256, big=None, max_w=40
     levels = [bytes(base)]; cur, cw, chh = base, W, H
     for _ in range(1, mips):
         cur, cw, chh = downscale(cur, cw, chh); levels.append(bytes(cur))
+    if REC is not None:                     # T2: exact pixel rectangles (the normalised rects lose 1 px at the edges)
+        REC.atlas(W, H, {k: (place[k][0], place[k][1], w, h) for k, w, h, _rgba in items})
     return W, H, levels, rects
 
 
@@ -254,10 +490,51 @@ def tex_class(t):
     return CL_OPAQUE
 
 
+TEX_CACHE_DIR = None      # set by build(): decoded textures are shared between tracks (all routes of a city use the same TPKs)
+_TEX_CACHE_MAGIC = b'NTX1'
+
+
+def _cache_read(path, nbytes):
+    """cached payload -> bytes, or None when missing / truncated / checksum mismatch (a bad cache entry is rebuilt, never used)."""
+    try:
+        with open(path, 'rb') as fh: data = fh.read()
+    except OSError:
+        return None
+    if len(data) != 20 + nbytes or data[:4] != _TEX_CACHE_MAGIC: return None
+    w, h, ln, crc = struct.unpack_from('<4I', data, 4)
+    if ln != nbytes or zlib.crc32(data[20:]) != crc: return None
+    return data[20:]
+
+
+def _cache_write(path, payload, w, h):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = '%s.%d.tmp' % (path, os.getpid())
+        with open(tmp, 'wb') as fh: fh.write(_TEX_CACHE_MAGIC + struct.pack('<4I', w, h, len(payload), zlib.crc32(payload)) + payload)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _tex_decode(t):
+    """tpk.to_rgba with an on-disk cache keyed by the packed pixel data (format / size / pixels / palette)."""
+    if TEX_CACHE_DIR is None or 'pix' not in t: return tpk.to_rgba(t)
+    h = hashlib.sha1()
+    h.update(b'%d|%d|%d|' % (t['fmt'], t['w'], t['h'])); h.update(t['pix'])
+    if t.get('pal'): h.update(b'|p|'); h.update(t['pal'])
+    key = h.hexdigest(); path = os.path.join(TEX_CACHE_DIR, key[:2], key + '.rgba')
+    nbytes = t['w'] * t['h'] * 4
+    data = _cache_read(path, nbytes)
+    if data is not None: return data
+    data = bytes(tpk.to_rgba(t))
+    _cache_write(path, data, t['w'], t['h'])
+    return data
+
+
 def tex_rgba(t, force_opaque, cls=None):
     """tpk texture -> RGBA with the atlas alpha convention of its class (header: VFLG). force_opaque / cls None = the old rule (DXT1 keeps its
     1-bit alpha, everything else opaque)."""
-    rgba = bytearray(tpk.to_rgba(t))
+    rgba = bytearray(_tex_decode(t))
     if cls is None:
         if force_opaque or t['fmt'] != 0x22:
             rgba[3::4] = b'\xff' * (len(rgba) // 4)
@@ -269,6 +546,62 @@ def tex_rgba(t, force_opaque, cls=None):
     elif cls in (CL_OPAQUE, CL_SKY) and not (cls == CL_SKY and t['fmt'] != 0x22):
         rgba[3::4] = b'\xff' * (len(rgba) // 4)
     return rgba
+
+
+_DXT5_OPAQUE = b'\xff\xff\0\0\0\0\0\0'
+
+
+def atlas_passthrough_blocks(srcs, rects, W, H, gutter, classes, big, max_px):
+    """Blocks of the DXT5 atlas that can be copied through instead of decoded + re-encoded. srcs: {key: tpk texture dict} with fmt
+    0x26 (DXT5) or 0x22 (DXT1). A DXT5 block is copied unchanged; a DXT1 4-colour block is repacked as a BC3 block with alpha 255
+    (it decodes to exactly the same RGBA). A source texture is eligible when it was not downscaled, its atlas placement is 4-pixel
+    (block) aligned and the atlas alpha convention does not change its alpha (CL_ADD / CL_BLEND) or only forces fully opaque alpha
+    (CL_OPAQUE / CL_SKY, such blocks must already decode to alpha 255). CL_CUTOUT is eligible for DXT1 only (the 128 threshold is a
+    no-op on DXT1's 0 / 255 alpha). The padded gutter repeats the texture, so every 4 x 4 block there is a whole source block as well.
+    -> (block bytes, 1 B/block mask) or (None, None)."""
+    Wb = W // 4; n = Wb * (H // 4)
+    big = big or {}
+    blocks = mask = None
+    for k, t in srcs.items():
+        r = rects.get(k)
+        fmt = t.get('fmt')
+        if r is None or fmt not in (0x22, 0x26): continue
+        w, h = t['w'], t['h']
+        if w > big.get(k, max_px) or h > big.get(k, max_px) or w % 4 or h % 4: continue
+        cls = classes.get(k)
+        if cls in (CL_ADD, CL_BLEND):
+            opaque = False
+        elif cls in (CL_OPAQUE, CL_SKY):
+            opaque = True
+        elif cls == CL_CUTOUT and fmt == 0x22:
+            opaque = False                       # DXT1 alpha is 0 / 255: the 128 threshold is a no-op
+        else:                                    # CUTOUT / MASK on DXT5 rewrite alpha; unknown class = old opaque rule
+            continue
+        px = int(round(r[0] * W)); py = int(round(r[1] * H))
+        if px % 4 or py % 4: continue            # a previous odd-sized texture broke block alignment
+        nbx, nby = w // 4, h // 4
+        pix = t.get('pix')
+        bs = 8 if fmt == 0x22 else 16
+        if not pix or len(pix) < nbx * nby * bs: continue
+        bx0 = max(0, (px - gutter) // 4); bx1 = min(Wb, (px + w + gutter) // 4)
+        by0 = max(0, (py - gutter) // 4); by1 = min(H // 4, (py + h + gutter) // 4)
+        for by in range(by0, by1):
+            sby = ((by * 4 - py) // 4) % nby
+            base = sby * nbx * bs
+            for bx in range(bx0, bx1):
+                blk = pix[base + (((bx * 4 - px) // 4) % nbx) * bs:][:bs]
+                if len(blk) != bs: continue
+                if fmt == 0x22:
+                    if (blk[0] | blk[1] << 8) <= (blk[2] | blk[3] << 8): continue   # 3-colour DXT1: BC3 always uses 4 colours
+                    blk = _DXT5_OPAQUE + blk                                          # BC3 layout: alpha first, then the DXT1 colour block
+                elif opaque:
+                    if blk[0] != 255 or blk[1] != 255: continue      # alpha would have to be re-encoded
+                    blk = _DXT5_OPAQUE + blk[8:]                     # normalise the all-opaque alpha indices
+                if blocks is None:
+                    blocks = bytearray(n * 16); mask = bytearray(n)
+                i = by * Wb + bx
+                blocks[i * 16:i * 16 + 16] = blk; mask[i] = 1
+    return blocks, mask
 
 
 # ───────────────────────── car ─────────────────────────
@@ -446,7 +779,7 @@ def ride_lift(body_parts_, mounts):
     return max(0.0, sum(m['radius'] - m['pos'][2] for m in mounts) / len(mounts))
 
 
-def build_car(root, cid, paint=(200, 20, 30)):
+def build_car(root, cid, paint=(200, 20, 30), vinyl=None):
     car = cid.upper()
     items, _m = carparts.build(root, car, paint)
     rec = carparts.phys_record(root, car)
@@ -462,6 +795,13 @@ def build_car(root, cid, paint=(200, 20, 30)):
     # carlook (nfsu2pack-5, docs/carlook.md): the car's own textures in a car atlas (CATL), per-vertex rects in VREC (paint: x = -1 - rect x),
     # light-material envmap levels in VFLG [2] / [3], badges as decal mesh (XMS3 role 12), paint material params (PNTM)
     tx = cartex.CarTextures.load(root, car, find_dir, gb)
+    vin = None
+    if vinyl:
+        # nfsu2pack-13 vinyls: one selected style (1..4 layer pieces) baked into the CATL skin overlay (docs/carlook.md)
+        pack, parts, cols, part = vinyls.prepare(root, car, find_dir, gb, vinyl['id'], vinyl.get('group'), vinyl.get('colours'))
+        tx.vinyl = (pack, parts, cols)
+        vin = {'id': part['name'], 'stem': part['stem'], 'group': part['group'], 'layers': [p['stem'] for p in parts],
+               'colours': [list(c) for c in cols], 'remap': part['remap']}
     lmats = cartex.materials(gb) if gb else {}
     wheel_items = [(ow['front_wheel'], 'wheel')] + ([(ow['rear_wheel'], 'wheel')] if ow['rear_wheel'] is not ow['front_wheel'] else [])
     shd = shadow_tex(tx, car, body)
@@ -518,6 +858,7 @@ def build_car(root, cid, paint=(200, 20, 30)):
             'stats': {'tris': len(g.idx) // 3, 'wheels': len(order), 'hud': len(hud[3]) if hud else 0, 'paints': len(pl[0]) if pl else 0,
                       'car_textures': len(texs), 'car_atlas': ('%dx%d' % catl[:2]) if catl else None, 'decal_tris': dec,
                       'skin': cartex.SKIN in texs, 'plate': pl_item is not None, 'shadow': ('%dx%d' % (shd['w'], shd['h'])) if shd else None,
+                      'vinyl': vin,
                       'default_paint': ('%s %s (%s)' % (pl[0][pl[1]]['name'], pl[0][pl[1]]['rgb'], preset or 'first gloss')) if pl else None}}
 
 
@@ -528,6 +869,7 @@ def emit_car_part(g, p, role, paint, want_glass, off, tc=None, decal=False, insi
     V = p['verts']; remap = {}
     for si, (cnt, texi, mati, start) in enumerate(p['subs']):
         name = carparts.mat_of(p, si)
+        if name == 'CHROME' and 'MIRROR' in str(p.get('name', '')).upper(): name = 'MIRROR'     # nfsu2-int10-vis: the side-mirror GLASS is the chrome submesh of *_SIDE_MIRROR (350Z: 6 tris) = a blown-out white block; MIRROR = dark env glass
         rgb, alpha, kind = carparts.mat_style(name, paint)
         if decal:
             if name != 'DECAL' or tc is None: continue
@@ -654,12 +996,19 @@ def build_tune(root, cid, paint=(200, 20, 30)):
 ROLE_OF_CLASS = {CL_ADD: ROLE_ADD, CL_BLEND: ROLE_BLEND, CL_SKY: ROLE_SKY}
 
 
+PAN_GLOW_EDGE = 600.0     # nfsu2-int10-vis: panorama / vista additive cards with a triangle edge over this (m) are dropped (see emit_world_parts)
+
+
 def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0), classes=None, keymap=None, role_of=None):
     """parts in NFS world space; texrect {key: rect}; one mesh for all parts (role). classes {key: CL_*} (nfsu2pack-2): only the submeshes whose
     class maps to `role` (ROLE_OF_CLASS, others = the opaque role) are emitted, with the class in VFLG. keymap {key: key} swaps textures (sky)."""
     g.begin(role, origin)
     for p in parts:
         V = p['verts']; remap = {}
+        # nfsu2-int10-vis: the game draws its PAN_* panorama cards (skyline, hills, ocean) and the XO_VISTA_SPOTLIGHT beams camera-centred, far behind
+        # everything; here they are static world geometry, so their additive glow cards (2 km sprites 600 - 1400 m up) hung over the road as streaky
+        # light blobs (a4002 / a4101 sky). Additive triangles of those parts with an edge > PAN_GLOW_EDGE are not emitted (the small flares stay).
+        big_glow = role in (ROLE_ADD, ROLE_FAR_ADD) and str(p.get('name', '')).upper().startswith(('PAN_', 'XO_VISTA'))
         for cnt, texi, _mati, start in p['subs']:            # submesh +0x1C texture-slot index, +0x20 material index (docs/formats.md)
             key = p['slots'][texi] if texi < len(p['slots']) else None
             if keymap: key = keymap.get(key, key)
@@ -675,6 +1024,7 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
             for t in range(start, start + cnt - 2, 3):
                 a, b, c = ix[t], ix[t + 1], ix[t + 2]
                 if a == b or b == c or a == c or max(a, b, c) >= len(V): continue         # (a few L4RA index buffers point past their vertices)
+                if big_glow and glow_cut(V[a], V[b], V[c]): continue
                 out = []
                 for k in (a, b, c):
                     if k not in remap:
@@ -684,6 +1034,13 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
                     out.append(remap[k])
                 g.tri(out[0], out[2], out[1])
     g.end()
+
+
+def glow_cut(a, b, c):
+    """True when a triangle of game-space vertices (x, y, z, ...) has an edge longer than PAN_GLOW_EDGE"""
+    for p, q in ((a, b), (b, c), (c, a)):
+        if (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2 > PAN_GLOW_EDGE ** 2: return True
+    return False
 
 
 class RouteIndex:
@@ -922,13 +1279,18 @@ def texture_set(packs, keys, max_px, stage, classes=None):
     for t in packs:
         if 'pix' in t and t['key'] in keys and t['key'] not in by: by[t['key']] = t
     out, skip = {}, set()
+    if REC is not None: REC.begin_textures()
     for n, (k, t) in enumerate(sorted(by.items())):
         nm = t['name'].upper()
-        if nm.startswith('SHD_') or any(w in nm for w in SKIP_TEX): skip.add(k); continue
+        if nm.startswith('SHD_') or any(w in nm for w in SKIP_TEX):
+            skip.add(k)
+            if REC is not None: REC.texture_skip(k)
+            continue
         cls = tex_class(t) if classes is not None else None
         try:
             out[k] = (t['w'], t['h'], tex_rgba(t, False, cls))
             if classes is not None: classes[k] = cls
+            if REC is not None: REC.texture_source(k, t['w'], t['h'], t.get('fmt'), cls)
         except Exception:          # noqa: BLE001 - one undecodable texture must not stop the pack (drawn untextured)
             pass
         progress(stage, n + 1, len(by))
@@ -957,13 +1319,50 @@ def build_room(root, rid, max_px=256):
 
 
 # ───────────────────────── track ─────────────────────────
+def _pin4(p, x, y):
+    """Even-odd test of a 4-point polygon whose xy are flattened in p (x0, y0, x1, y1, ...). Same arithmetic as point_in_quad."""
+    x0, y0, x1, y1, x2, y2, x3, y3 = p
+    inside = False
+    if (y0 > y) != (y3 > y) and x < (x3 - x0) * (y - y0) / ((y3 - y0) or 1e-9) + x0: inside = not inside
+    if (y1 > y) != (y0 > y) and x < (x0 - x1) * (y - y1) / ((y0 - y1) or 1e-9) + x1: inside = not inside
+    if (y2 > y) != (y1 > y) and x < (x1 - x2) * (y - y2) / ((y1 - y2) or 1e-9) + x2: inside = not inside
+    if (y3 > y) != (y2 > y) and x < (x2 - x3) * (y - y3) / ((y2 - y3) or 1e-9) + x3: inside = not inside
+    return inside
+
+
 def point_in_quad(q, x, y):
     """q: 4 (x, y, z) points (may repeat: triangle). Even-odd test."""
+    if len(q) == 4:
+        return _pin4((q[0][0], q[0][1], q[1][0], q[1][1], q[2][0], q[2][1], q[3][0], q[3][1]), x, y)
     inside = False; n = len(q)
     for i in range(n):
         x1, y1 = q[i][0], q[i][1]; x2, y2 = q[i - 1][0], q[i - 1][1]
         if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-9) + x1: inside = not inside
     return inside
+
+
+def _prepare_quad(q):
+    """(xy flat for _pin4, bbox, [(a, b, c, det)] triangles, mean z) precomputed once per collision quad (same arithmetic as point_in_quad / quad_z)."""
+    xy = (q[0][0], q[0][1], q[1][0], q[1][1], q[2][0], q[2][1], q[3][0], q[3][1]) if len(q) == 4 else None
+    xs = [p[0] for p in q]; ys = [p[1] for p in q]
+    tris = []
+    for i in range(1, len(q) - 1):
+        a, b, c = q[0], q[i], q[i + 1]
+        det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        tris.append((a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], det))
+    return xy, (min(xs), max(xs), min(ys), max(ys)), tris, sum(p[2] for p in q) / len(q)
+
+
+def _prep_z(prep, x, y):
+    """quad_z on a _prepare_quad result."""
+    _xy, _bb, tris, mean = prep
+    for ax, ay, az, bx, by, bz, cx, cy, cz, det in tris:
+        if abs(det) < 1e-9: continue
+        l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / det
+        l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / det
+        l3 = 1 - l1 - l2
+        if l1 >= -1e-6 and l2 >= -1e-6 and l3 >= -1e-6: return l1 * az + l2 * bz + l3 * cz
+    return mean
 
 
 def is_infinite(q):
@@ -988,19 +1387,188 @@ def is_wall(q):
     return L < 1e-9 or nz / L < 0.57
 
 
+def route_z_profile(nodes, closed, ground, seed=None):
+    """node heights from a 1 m walk (node_z chain) so a synthetic drag-strip floor reached between two sparse Paths nodes
+    raises / lowers the following nodes too (the old per-node nearest-centre fallback kept the drag route metres above the road).
+    ground: [(flag, quad)] or a GroundGrid."""
+    n = len(nodes); out = []
+    prev = seed
+    for i in range(n if closed else n - 1):
+        ax, ay = nodes[i]; bx, by = nodes[(i + 1) % n]; L = math.hypot(bx - ax, by - ay); k = max(1, int(round(L)))
+        z = node_z(ground, ax, ay, prev); out.append(z); prev = z
+        for j in range(1, k):
+            t = j / k; prev = node_z(ground, ax + (bx - ax) * t, ay + (by - ay) * t, prev)
+    if not closed: out.append(node_z(ground, nodes[-1][0], nodes[-1][1], prev))
+    return out
+
+
+def densify_path(pts3, closed, ground, seed=None, step=3.0):
+    """Resample the PATH nodes every `step` m and take each height from the ground walk (node_z).  Sparse Paths nodes (a
+    drag / sprint can have 5-40 nodes over 2-10 km) interpolate linearly and end up up to ~1 m above / below the collision,
+    which makes the car's py + 0.5 down 3 m probe miss even though the collision triangle is there.
+    ground: [(flag, quad)] or a GroundGrid."""
+    n = len(pts3); out = []; prev = seed
+    for i in range(n if closed else n - 1):
+        ax, ay, _az = pts3[i]; bx, by, _bz = pts3[(i + 1) % n]
+        L = math.hypot(bx - ax, by - ay); k = max(1, int(round(L / step)))
+        for j in range(k):
+            t = j / k; x, y = ax + (bx - ax) * t, ay + (by - ay) * t
+            z = node_z(ground, x, y, prev); prev = z; out.append((x, y, z))
+    if not closed:
+        x, y = pts3[-1][0], pts3[-1][1]; z = node_z(ground, x, y, prev); out.append((x, y, z))
+    return out
+
+
+CELLS_MAX = 4096              # bbox cells one quad / triangle may fill; more = a garbage / degenerate box, indexed separately
+
+
+def _box_cells(xs, ys, cell):
+    """(gx0, gx1, gy0, gy1) or None for a non-finite / absurd box (a broken vertex once asked for 1e35 cells)."""
+    if not all(math.isfinite(v) for v in list(xs) + list(ys)):
+        return None
+    if max(abs(min(xs)), abs(max(xs)), abs(min(ys)), abs(max(ys))) > 1.0e7:
+        return None
+    gx0, gx1 = int(min(xs) // cell), int(max(xs) // cell)
+    gy0, gy1 = int(min(ys) // cell), int(max(ys) // cell)
+    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > CELLS_MAX:
+        return None
+    return gx0, gx1, gy0, gy1
+
+
+def _ground_cells(quads, cell=8.0):
+    """quad point lookup grid (same 8 m cells as Ground.height) for the missing-floor scan. Boxes that cannot be a
+    road quad (NaN, > 1000 km, > CELLS_MAX cells: a corrupt 0x134B01 vertex) go to the `big` list instead of
+    filling billions of dict entries -> (grid, big)."""
+    g, big = {}, []
+    for f, q in quads:
+        r = _box_cells([p[0] for p in q], [p[1] for p in q], cell)
+        if r is None:
+            big.append((f, q)); continue
+        gx0, gx1, gy0, gy1 = r
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1): g.setdefault((gx, gy), []).append((f, q))
+    return g, big
+
+
+def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
+    """Fill route samples with no 0x34134 ground quad from the rendered road surface (nfsu2-dragfloor).
+
+    The drag strips are built from TRN_RDP_DRAG* / TRN_RDP_RUNWAY / TEMP_ROAD solids whose surface exists only as rendered
+    geometry (STREAML4R* 0x80134000/0x80134100); their 0x34134 collision quads are empty (or only the narrow rails of a
+    train track).  For every 1 m route sample outside the collision quads, take the horizontal rendered triangles that cover
+    that (x, y) and lie within dz of the route height (the surrounding collision / path height), and return them as synthetic
+    ground quads.  Ground/road-ish parts only (shader flag 0x40 or ROAD / RUNWAY / TRACK / TEMP / DRAG / FOUNDATION /
+    PARKINGLOT / GRASS in the object name), which keeps terrain shells, building roofs and moving props out.
+    -> ([(0x11000000, [3 vertices])], number of samples that were missing)."""
+    if not keep: return [], 0
+    cells, big = _ground_cells(ground_q)
+    def has_ground(x, y):
+        return any(point_in_quad(q, x, y) for _f, q in list(cells.get((int(x // 8), int(y // 8)), ())) + big)
+    # 1 m samples along the route (xy linear; z is only the reference for the vertical window)
+    samples = []
+    n = len(pts3)
+    for i in range(n if closed else n - 1):
+        ax, ay, az = pts3[i]; bx, by, bz = pts3[(i + 1) % n]
+        L = math.hypot(bx - ax, by - ay); k = max(1, int(round(L)))
+        for j in range(k):
+            t = j / k; samples.append((ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t))
+    missing = [p for p in samples if not has_ground(p[0], p[1])]
+    if not missing: return [], 0
+    # horizontal rendered ground triangles near the missing samples
+    tris = {}; grid = {}; bigt = []
+    for w in keep:
+        nm = w.get('name', '').upper()
+        if not (nm.startswith(('TRN', 'TEMP', 'ZPM')) or any(k in nm for k in ('ROAD', 'RUNWAY', 'TRACK', 'DRAG'))): continue
+        V = w['verts']; idx = w['idx']
+        for si, (cnt, _mat, _slot, start) in enumerate(w['subs']):
+            flag = w['subflags'][si] if si < len(w['subflags']) else 0
+            if not (flag & 0x40 or any(k in nm for k in ('ROAD', 'RUNWAY', 'TRACK', 'TEMP', 'DRAG', 'TUNNEL', 'UNDERPASS', 'FOUNDATION', 'PARKINGLOT', 'GRASS'))): continue
+            cnt = min(cnt, len(idx) - start)
+            for t in range(start, start + cnt - 2, 3):
+                a, b, c = idx[t], idx[t + 1], idx[t + 2]
+                if max(a, b, c) >= len(V): continue
+                A, B, C = V[a], V[b], V[c]
+                zs = (A[2], B[2], C[2])
+                if max(zs) - min(zs) > 1.2: continue
+                key = (round(A[0], 2), round(A[1], 2), round(A[2], 2), round(B[0], 2), round(B[1], 2), round(B[2], 2),
+                       round(C[0], 2), round(C[1], 2), round(C[2], 2))
+                if key in tris: continue
+                tri = (A, B, C); tris[key] = tri
+                r = _box_cells((A[0], B[0], C[0]), (A[1], B[1], C[1]), 8)
+                if r is None:
+                    bigt.append(tri); continue        # a corrupt box is still tested per sample, never rasterised
+                gx0, gx1, gy0, gy1 = r
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1): grid.setdefault((gx, gy), []).append(tri)
+    out = {}; hits = 0
+    for x, y, zref in missing:
+        found = False
+        for A, B, C in list(grid.get((int(x // 8), int(y // 8)), ())) + bigt:
+            z = (A[2] + B[2] + C[2]) / 3
+            if abs(z - zref) > dz or not point_in_quad([A, B, C], x, y): continue
+            found = True
+            key = (A, B, C)
+            # 0x13 top byte marks synthetic ground: node_z prefers it where the stream had no 0x34134 quad
+            if key not in out: out[key] = (0x13000000, [A, B, C])
+        hits += found
+    return list(out.values()), len(missing)
+
+
+class GroundGrid:
+    """spatial hash of ground quads for node_z (nfs-track-zindex): build it once per track and the 1 m / 3 m route walks only test the quads
+    whose bbox covers the query cell instead of every collision quad of the stream.  Cells are filled in list order and a quad is filed in every
+    bbox cell, so the candidate list is the linear scan's matching subset in the same order: node_z returns the same z (a point outside every
+    quad still falls back to the full list for the nearest-centre pick)."""
+    def __init__(self, quads, cell=32.0):
+        self.cell = cell; self.quads = quads; self.g = {}
+        self.big = []                                  # quads with a corrupt box: tested at every query, never rasterised
+        self.pos = None                                # id(quad) -> linear index, built only for the recorder
+        for f, q in quads:
+            r = _box_cells([p[0] for p in q], [p[1] for p in q], cell)
+            if r is None:
+                self.big.append((f, q)); continue
+            gx0, gx1, gy0, gy1 = r
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    self.g.setdefault((gx, gy), []).append((f, q))
+
+    def near(self, x, y):
+        cell = self.g.get((int(x // self.cell), int(y // self.cell)), ())
+        return list(cell) + self.big if self.big else cell
+
+    def index_of(self, q, default):
+        """Linear-list index of a quad (only the recipe recorder asks; never used by a normal build)."""
+        if self.pos is None:
+            self.pos = {id(item): i for i, (_f, item) in enumerate(self.quads)}
+        return self.pos.get(id(q), default)
+
+
 def node_z(ground, x, y, prev):
-    """height of the drivable surface under (x, y): the quad containing it whose z is closest to prev (None: highest)."""
-    best = None
-    for f, q in ground:
+    """height of the drivable surface under (x, y): the quad containing it whose z is closest to prev (None: highest).
+    Synthetic ground (flag top byte 0x13, synthetic_ground) wins over a real quad at the same point: it is the rendered road
+    that the stream's 0x34134 set left out, and the route must follow it rather than a nearby roof / bridge quad.
+    `ground` is [(flag, quad)] or a GroundGrid (same result, only the quads of (x, y)'s cell are scanned)."""
+    idx = ground if isinstance(ground, GroundGrid) else None
+    best = None; syn = None; best_i = syn_i = None
+    entries = idx.near(x, y) if idx is not None else ground
+    for j, (f, q) in enumerate(entries):
         xs = [p[0] for p in q]; ys = [p[1] for p in q]
         if not (min(xs) <= x <= max(xs) and min(ys) <= y <= max(ys)) or not point_in_quad(q, x, y): continue
         z = sum(p[2] for p in q) / 4
-        if best is None or (abs(z - prev) < abs(best - prev) if prev is not None else z > best): best = z
-    if best is None:     # outside every quad: nearest centre
+        if (f >> 24) == 0x13:
+            if syn is None or (abs(z - prev) < abs(syn - prev) if prev is not None else z > syn):
+                syn = z
+                if REC is not None: syn_i = idx.index_of(q, j) if idx is not None else j
+        elif best is None or (abs(z - prev) < abs(best - prev) if prev is not None else z > best):
+            best = z
+            if REC is not None: best_i = idx.index_of(q, j) if idx is not None else j
+    if best is None: best, best_i = syn, syn_i          # synthetic ground only fills points with no real 0x34134 quad
+    if best is None:     # outside every quad: nearest centre (full list: the pick is global, not cell-local)
         d = None
-        for f, q in ground:
+        for j, (f, q) in enumerate(idx.quads if idx is not None else ground):
             cx = sum(p[0] for p in q) / 4; cy = sum(p[1] for p in q) / 4; dd = (cx - x) ** 2 + (cy - y) ** 2
-            if d is None or dd < d: d = dd; best = sum(p[2] for p in q) / 4
+            if d is None or dd < d: d = dd; best = sum(p[2] for p in q) / 4; best_i = j
+    if REC is not None: REC.node_z(NO_QUAD if best_i is None else best_i)
     return best if best is not None else 0.0
 
 
@@ -1032,6 +1600,50 @@ def point_at(pts3, cum, total, s, closed=True):
     return pts3[0], 0.0
 
 
+def select_collision_regions(root, reg, nodes, closed, X0, X1, Y0, Y1, dist, margin):
+    """Choose the STREAML4R?.BUN stream whose 0x34134 ground covers the event route (nfsu2-dragfloor).
+
+    An event's Paths folder letter is its route / race family, not always the map stream that carries its road: the airport
+    drag b4221 is stored in ROUTESL4RB but 100 % of its runway collision is in STREAML4RG (B has only the rendered runway and
+    ~20 % incidental quads).  Take the stream with the most route samples on collision ground; the event's own stream is
+    checked first and returned immediately when it already covers >= 98 % (no cross-stream read for ordinary tracks).
+    -> [(region letter, base ground quads)] with one entry (or [] when no stream has ground)."""
+    tdir = find_dir(root, 'TRACKS')
+    files = sorted(f for f in os.listdir(tdir) if f.startswith('STREAML4R') and f.endswith('.BUN') and len(f) == len('STREAML4RB.BUN'))
+    samples = []
+    n = len(nodes)
+    for i in range(n if closed else n - 1):
+        ax, ay = nodes[i]; bx, by = nodes[(i + 1) % n]; L = math.hypot(bx - ax, by - ay); k = max(1, int(L // 5))
+        for j in range(k): t = j / k; samples.append((ax + (bx - ax) * t, ay + (by - ay) * t))
+    if not samples: return []
+    ev_fn = 'STREAML4R%s.BUN' % reg
+    cands = []
+    for fn in [ev_fn] + [f for f in files if f != ev_fn]:
+        r = fn[len('STREAML4R')]
+        try: b = open(os.path.join(tdir, fn), 'rb').read()
+        except OSError: continue
+        qs = [q for q in trackdata.collision_quads(b) if any(X0 - 20 < p[0] < X1 + 20 and Y0 - 20 < p[1] < Y1 + 20 for p in q[1])]
+        qs = [q for q in qs if dist(sum(p[0] for p in q[1]) / 4, sum(p[1] for p in q[1]) / 4) <= margin + 40.0]
+        # ground + the always-solid walls (low flag byte 0); walls of another event's barrier group are dropped
+        base = [(f, q) for f, q in qs if not is_wall(q) or (f & 0xFF) == 0]
+        if not base: continue
+        cells, big = _ground_cells(base)
+        hit = {i for i, (x, y) in enumerate(samples)
+               if any(point_in_quad(q, x, y) for _f, q in list(cells.get((int(x // 8), int(y // 8)), ())) + big)}
+        cands.append((r, base, hit))
+        if r == reg and len(hit) >= 0.98 * len(samples):
+            if REC is not None: REC.collision_regions([r])
+            return [(r, base)]      # own stream is complete: no cross-read
+    if not cands: return []
+    # One stream only.  Merging the second-best stream is unsafe: the city has vertically stacked roads (A/D town decks
+    # over the B industrial / train yard), so quads from the overlapping stream sit 10-20 m above the driven surface and
+    # pull the route (b4211) off the drag strip.  Rendered geometry in the event stream is complete, so any remaining
+    # route samples are filled by synthetic_ground below.
+    r, base, _hit = max(cands, key=lambda c: len(c[2]))
+    if REC is not None: REC.collision_regions([r])
+    return [(r, base)]
+
+
 def split_event_walls(quads, ev_ids):
     """collision quads -> (base quads, the event's own barrier walls, number of other events' barrier walls dropped). A barrier wall = a wall
     quad with a non-zero low flag byte (= its barrier group id, trackdata.barrier_groups); ground quads keep their id (L4RC stadium ground
@@ -1050,6 +1662,9 @@ def collision_tris(quads, ground_for_walls):
     """-> (ground tris, wall tris) in NFS space. Ground quads -> 2 tris (degenerate skipped); infinite walls (z +-127) are extruded over the height
     range of the drivable quads within 8 m (min - 1 .. max + 3 m); walls are emitted double sided."""
     ground, walls = [], []
+    gcell = {}                                                # 8 m grid of the drivable quad centres: an infinite wall only looks at its 8 m
+    for x, y, z in ground_for_walls:                          # neighbourhood instead of scanning every ground point (same points, same zs)
+        gcell.setdefault((int(x // 8), int(y // 8)), []).append((x, y, z))
     for f, q in quads:
         pts = []
         for p in q:
@@ -1064,7 +1679,10 @@ def collision_tris(quads, ground_for_walls):
                 if not any(abs(p[0] - a) + abs(p[1] - b) < 1e-3 for a, b in xy): xy.append((p[0], p[1]))
             if len(xy) < 2: continue
             mx, my = (xy[0][0] + xy[1][0]) / 2, (xy[0][1] + xy[1][1]) / 2
-            zs = [z for gx, gy, z in ground_for_walls if (gx - mx) ** 2 + (gy - my) ** 2 < 64.0]
+            near = []
+            for gx in range(int((mx - 8.0) // 8), int((mx + 8.0) // 8) + 1):
+                for gy in range(int((my - 8.0) // 8), int((my + 8.0) // 8) + 1): near += gcell.get((gx, gy), ())
+            zs = [z for gx, gy, z in near if (gx - mx) ** 2 + (gy - my) ** 2 < 64.0]
             if not zs: continue
             z0, z1 = min(zs) - 1.0, max(zs) + 3.0
             a, b = xy[0], xy[1]
@@ -1106,28 +1724,44 @@ def path_pairs(nodes, closed=True):
 
 
 class PathDist:
-    """distance (m, xy) from a point to the lap polyline (closed) or the open route."""
-    def __init__(self, nodes, reach, closed=True):
+    """distance (m, xy) from a point to the lap polyline (closed) or the open route. A 100 m segment grid keeps every other distance call to a
+    few nearby segments; the rings expand only as far as the best distance found so the result is the exact nearest distance."""
+    def __init__(self, nodes, reach, closed=True, cell=100.0):
         self.segs = path_pairs(nodes, closed)
-        self.reach = reach
+        self.reach = reach; self.cell = cell; self.grid = {}
+        for k, ((ax, ay), (bx, by)) in enumerate(self.segs):
+            for gx in range(int(min(ax, bx) // cell), int(max(ax, bx) // cell) + 1):
+                for gy in range(int(min(ay, by) // cell), int(max(ay, by) // cell) + 1): self.grid.setdefault((gx, gy), []).append(k)
 
     def __call__(self, x, y):
-        best = 1e18
-        for (ax, ay), (bx, by) in self.segs:
-            dx, dy = bx - ax, by - ay; L2 = dx * dx + dy * dy or 1e-9
-            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2)); px, py = ax + dx * t - x, ay + dy * t - y
-            d = px * px + py * py
-            if d < best: best = d
+        cell = self.cell; cx, cy = int(x // cell), int(y // cell)
+        best = 1e18; r = 0
+        while True:
+            if r == 0: cells = ((cx, cy),)
+            else:
+                cells = [(gx, cy - r) for gx in range(cx - r, cx + r + 1)] + [(gx, cy + r) for gx in range(cx - r, cx + r + 1)] \
+                        + [(cx - r, gy) for gy in range(cy - r + 1, cy + r)] + [(cx + r, gy) for gy in range(cy - r + 1, cy + r)]
+            for key in cells:
+                for k in self.grid.get(key, ()):
+                    (ax, ay), (bx, by) = self.segs[k]
+                    dx, dy = bx - ax, by - ay; L2 = dx * dx + dy * dy or 1e-9
+                    t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2)); px, py = ax + dx * t - x, ay + dy * t - y
+                    d = px * px + py * py
+                    if d < best: best = d
+            if best < 1e18 and (r * cell) ** 2 > best: break
+            r += 1
+            if r > 100000: break
         return math.sqrt(best)
 
 
-def select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, margin, far, props=None):
+def select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, margin, far, props=None, dcache=None):
     """scenery instances -> (near [(part world, name, inst, tier)], far [(part world, name)], barriers [(inst, model)], stats).
     tier: 0 road / terrain / structure, 1 prop. Hidden instances (flag 0x200) only when one of the event's groups shows them; the BW (reverse)
     start banner stays hidden (the lap runs forward)."""
     near, farl, bar = [], [], []
     pa, pr, pt, tiny = props if props else (NEAR_PROP_A, PROP_R, PROP_TALL_R, 0.8)
     st = {'hidden': 0, 'shown': 0, 'near': 0, 'far': 0, 'tiny': 0}
+    if REC is not None: REC.begin_instances(secs)      # the last DETAIL level wins (earlier calls are estimates only)
     for sec in secs:
         for it in sec['insts']:
             bb = it['bb']
@@ -1141,7 +1775,10 @@ def select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, margin, far, props=
             if on: st['shown'] += 1
             dx, dy, dz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
             cx, cy = (bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2
-            d = max(0.0, dist(cx, cy) - math.hypot(dx, dy) / 2)
+            d = dcache.get(key) if dcache is not None else None
+            if d is None:
+                d = max(0.0, dist(cx, cy) - math.hypot(dx, dy) / 2)
+                if dcache is not None: dcache[key] = d
             struct_ = on or nu.startswith(STRUCT_PREFIX) or (max(dx, dy) > 12.0 and not nu.startswith('XT_'))
             if d <= margin and (bb[3] >= X0 and bb[0] <= X1 and bb[4] >= Y0 and bb[1] <= Y1):
                 if struct_: p = byh.get(hA) or byh.get(hB)
@@ -1152,13 +1789,16 @@ def select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, margin, far, props=
                     else: continue
                 if p is None: continue
                 w = scenery.place(p, it); w['name'] = p['name']
-                near.append((w, nu, it, 0 if struct_ else 1)); st['near'] += 1
+                tier = 0 if struct_ else 1
+                near.append((w, nu, it, tier)); st['near'] += 1
+                if REC is not None: REC.instance(sec['id'], it['idx'], tier)
                 if on and 'BARRIER' in nu: bar.append((it, p))
             elif d <= far and dz >= FAR_MIN_H and nu.startswith(('XB', 'TRN', 'PAN', 'UC')):
                 p = byh.get(hZ) or (byh.get(hB) if not nu.startswith('TRN') else None) or (byh.get(hA) if nu.startswith('XB') else None)
                 if p is None: continue
                 w = scenery.place(p, it); w['name'] = p['name']
                 farl.append((w, nu)); st['far'] += 1
+                if REC is not None: REC.instance(sec['id'], it['idx'], 2)
     return near, farl, bar, st
 
 
@@ -1187,7 +1827,7 @@ def seg_cross(p, q, r, s):
 class Ground:
     """drivable ground quads + wall segments of the collision, 8 m grid. height(x, y, ref) = z of the ground quad containing (x, y) closest to ref."""
     def __init__(self, quads, extra_walls=()):
-        self.g = {}; self.w = {}; self.gq = []; self.walls = []
+        self.g = {}; self.w = {}; self.gq = []; self.walls = []; self.gp = []
         for f, q in quads:
             xs = [p[0] for p in q]; ys = [p[1] for p in q]
             if is_wall(q):
@@ -1201,7 +1841,7 @@ class Ground:
                 else:
                     self._addw(xy[0], xy[1], q)      # steep quad: sliced at the probe heights (an arch / sign above the road does not block)
                 continue
-            k = len(self.gq); self.gq.append((f, q))
+            k = len(self.gq); self.gq.append((f, q)); self.gp.append(_prepare_quad(q))
             for gx in range(int(min(xs) // 8), int(max(xs) // 8) + 1):
                 for gy in range(int(min(ys) // 8), int(max(ys) // 8) + 1): self.g.setdefault((gx, gy), []).append(k)
         for a, b, _quad in extra_walls: self._addw(a, b, None)
@@ -1215,9 +1855,10 @@ class Ground:
     def height(self, x, y, ref, tol=2.5):
         best = None
         for k in self.g.get((int(x // 8), int(y // 8)), ()):
-            f, q = self.gq[k]
-            if not point_in_quad(q, x, y): continue
-            z = quad_z(q, x, y)
+            prep = self.gp[k]; xy, bb, _t, _m = prep
+            if x < bb[0] or x > bb[1] or y < bb[2] or y > bb[3]: continue
+            if not (_pin4(xy, x, y) if xy is not None else point_in_quad(self.gq[k][1], x, y)): continue
+            z = _prep_z(prep, x, y)
             if abs(z - ref) <= tol and (best is None or abs(z - ref) < abs(best - ref)): best = z
         return best
 
@@ -1356,6 +1997,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     no start line / minimap); origin = (x, y, z) NFS world point that becomes Unity (0, 0, 0) so all tiles of the city share one frame."""
     reg, ev = spec[0].upper(), spec[1:]
     closed = True; rinfo = None
+    if REC is not None and route is None: REC.track_ident(reg, ev)
     if route is None: max_px = max(max_px, TRACK_MAX_PX)      # nfsu2pack-10: event tracks take the game's full texture size (city tiles keep their small limit)
     if route is not None: nodes = list(route)
     else:
@@ -1385,7 +2027,20 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     # event's walls are dropped (they stand across side streets and intersections of other routes; free roam / city tiles: all dropped).
     # A pack without the table (older install layout): the nfsu2pack-3 fallback = drop all and wall the shown barrier instances (barrier_walls).
     ev_ids = trackdata.event_barrier_ids(bnames, ev) if (bnames and route is None) else set()
-    quads, ev_walls, n_ev_walls = split_event_walls(quads, ev_ids)
+    base_ev, ev_walls, n_ev_walls = split_event_walls(quads, ev_ids)
+    # nfsu2-dragfloor: the route may cross the map streams of other regions (Airport Drag b4221 is ROUTESL4RB but its
+    # runway collision is STREAML4RG; Industrial Drag b4211 needs B + A/D).  Pick the streams that cover the route; keep
+    # the event's own barrier walls from its own stream in every case.
+    if route is None:
+        sel = select_collision_regions(root, reg, nodes, closed, X0, X1, Y0, Y1, dist, margin)
+        if not sel: sel = [(reg, base_ev)]
+        quads = []
+        for r, base in sel:
+            quads += base if r == reg else [(f, q) for f, q in base if not is_wall(q) or (f & 0xFF) == 0]
+        collision_regions = [r for r, _b in sel]
+    else:
+        quads = list(base_ev); collision_regions = [reg]
+    if REC is not None: REC.collision_regions(collision_regions)
     def _wseg(q):
         xy = []
         for p in q:
@@ -1405,13 +2060,15 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
                    key=lambda s: (s[0][0] - s[1][0]) ** 2 + (s[0][1] - s[1][1]) ** 2)
         if math.hypot(a[0] - b[0], a[1] - b[1]) >= 1.0: barrier_segs.append((a, b))
     ground_q = [(f, q) for f, q in quads if not is_wall(q)]
+    gidx = GroundGrid(ground_q)                        # nfs-track-zindex: one spatial index per track for every node_z walk below
     gpts = [(sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4, sum(p[2] for p in q) / 4) for f, q in ground_q]
-    lvl = 0
+    lvl = 0; dcache = {}
     for lvl, (mg, fr, props) in enumerate(DETAIL if route is None else DETAIL[:1]):
         mg = min(mg, margin); fr = min(fr, far)
-        near, farl, bar, ist = select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, mg, fr, props)
+        near, farl, bar, ist = select_instances(secs, byh, shown, dist, X0, X1, Y0, Y1, mg, fr, props, dcache)
         est = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu, _it, _t in near) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl)
         if est + len(quads) * 200 <= GEO_TARGET: break
+    if REC is not None: REC.params_hook(lvl, max_px, far)
     sel = []
     for w, nu, it, tier in near:
         px = [v[0] for v in w['verts']]; py = [v[1] for v in w['verts']]; pz = [v[2] for v in w['verts']]
@@ -1421,7 +2078,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     prev = sf['zr'][0] if sf else None
     pts3 = []
     for x, y in nodes:
-        z = node_z(ground_q, x, y, prev); prev = z; pts3.append((x, y, z))
+        z = node_z(gidx, x, y, prev); prev = z; pts3.append((x, y, z))
     cum = [0.0]
     for i in range(1, len(pts3)): cum.append(cum[-1] + math.hypot(pts3[i][0] - pts3[i - 1][0], pts3[i][1] - pts3[i - 1][1]))
     total = cum[-1] + (math.hypot(pts3[0][0] - pts3[-1][0], pts3[0][1] - pts3[-1][1]) if closed else 0.0)
@@ -1439,16 +2096,35 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
             if under and z0 > max(under) + 3.0 and any(x0 <= x <= x1 and y0 <= y <= y1 for x, y in nodes) and 'POWERLINE' not in w['name'].upper():
                 dropped.append(w['name']); continue
         keep.append(w)
+    # nfsu2-dragfloor: the drag strips' road surface is rendered geometry (TRN_RDP_DRAG* / RUNWAY / TEMP_ROAD) without
+    # 0x34134 collision quads, so the car falls through.  Fill those route samples from the rendered ground triangles.
+    synth, synth_missing = synthetic_ground(keep, pts3, closed, ground_q)
+    if synth:
+        quads += synth
+        ground_q = [(f, q) for f, q in quads if not is_wall(q)]
+        gidx = GroundGrid(ground_q)                    # the synthetic floor joins the index for the dense PATH walks
+        gpts = [(sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4, sum(p[2] for p in q) / 4) for f, q in ground_q]
+    if route is None:
+        # dense PATH: sparse Paths nodes (drag / sprint) put the linear height up to ~1 m off the collision between nodes
+        zs = route_z_profile(nodes, closed, gidx, sf['zr'][0] if sf else None)
+        pts3 = densify_path([(x, y, zs[i]) for i, (x, y) in enumerate(nodes)], closed, gidx, zs[0])
+        cum = [0.0]
+        for i in range(1, len(pts3)): cum.append(cum[-1] + math.hypot(pts3[i][0] - pts3[i - 1][0], pts3[i][1] - pts3[i - 1][1]))
+        total = cum[-1] + (math.hypot(pts3[0][0] - pts3[-1][0], pts3[0][1] - pts3[-1][1]) if closed else 0.0)
     # recentre on the start line
     (sx, sy, sz), _h = point_at(pts3, cum, total, s_line, closed)
     O = tuple(origin) if origin is not None else (sx, sy, sz)
     # textures: stream TPKs + LOC4DYNTEX (compressed) + InGameCommon / GLOBALB raw TPKs
     marker, mpacks = marker_model(root)
     packs = tpk.read_raw_packs(buf)
-    try: packs += tpk.read_pack(open(find_dir(root, 'TRACKS', 'LOC4DYNTEX.BIN'), 'rb').read())
+    try: packs += tpk.read_pack_cached(find_dir(root, 'TRACKS', 'LOC4DYNTEX.BIN'), version=VERSION)   # T6: decoded container cached per install
     except (OSError, FileNotFoundError, ValueError): pass
     packs += mpacks
     try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read())
+    except (OSError, FileNotFoundError): pass
+    # nfsu2-globaltex: GLOBAL/GlobalTexturesNA.bin holds the shared billboard / ad textures (ADS_*), referenced by every region's stream
+    # models but not in the stream TPKs.  Fallback source after the track / region packs (first definition of a key still wins).
+    try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GlobalTexturesNA.bin'), 'rb').read())
     except (OSError, FileNotFoundError): pass
     # per texture size limit + shrink category: 0 road / terrain (max_px), 1 structures (max_px), 2 props (max_px / 2), 3 far ring only (max_px / 4),
     # sky 512 and the marker 128 never shrink. The atlas (RGBA32 + 3 mips) gets what the geometry leaves of PACK_BUDGET; categories shrink
@@ -1478,6 +2154,13 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         for k in sky['slots']: want(keymap.get(k, k), 512, -1)
     cls = {}
     texs, skip = texture_set(packs, set(lim), max_px, 'textures', cls)
+    srcs = {}
+    seen = set()
+    for t in packs:                                          # DXT1 / DXT5 sources that may go through the atlas unchanged (no decode/re-encode)
+        k = t.get('key')
+        if 'pix' in t and k in texs and k not in seen:       # first pack wins, exactly like texture_set's by{}
+            seen.add(k)
+            if t.get('fmt') in (0x22, 0x26): srcs[k] = t
     n_texs = len(texs)
     if route is None:                                        # nfsu2pack-12: one generated white texel for the vertex-coloured preview markers
         texs[PREVIEW_MARKER_TEX] = (8, 8, bytes((255, 255, 255, 255)) * 64)
@@ -1494,8 +2177,8 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     abytes = lambda W_, H_: W_ * H_ * 4 // 3                   # DXT5 = 1 B / texel, + the mip chain
     budget = PACK_BUDGET if geo_bytes + abytes(TRACK_MAX_W, 1024) <= PACK_BUDGET else min(PACK_MAX_LONG, geo_bytes + abytes(TRACK_MAX_W, 1024))
     while max_h > 256 and geo_bytes + abytes(TRACK_MAX_W, max_h) > budget: max_h -= 256
-    shrink = None
-    for sch in ATLAS_SHRINK:
+    shrink = None; shrink_i = None
+    for shrink_i, sch in enumerate(ATLAS_SHRINK):
         big = {k: (v if cat.get(k, 0) < 0 else max(8, v // sch[cat.get(k, 0)])) for k, v in lim.items()}
         try:
             W, H, levels, rects = pack_atlas(texs, max_px, big=big, max_w=TRACK_MAX_W, max_h=max_h, gutter=TRACK_GUTTER, mips=TRACK_MIPS); shrink = sch; break
@@ -1503,7 +2186,13 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
             continue
     if shrink is None: raise AtlasFull("track textures do not fit a %d x %d atlas" % (TRACK_MAX_W, max_h))
     progress('atlas', 1, 2)
-    levels = [dxt.encode_dxt5(lv, max(1, W >> i), max(1, H >> i)) for i, lv in enumerate(levels)]     # nfsu2pack-10: DXT5 atlas (section ATLB)
+    if REC is not None: REC.atlas_shrink(shrink_i)
+    pblocks, pmask = atlas_passthrough_blocks(srcs, rects, W, H, TRACK_GUTTER, cls, big, max_px) if srcs else (None, None)
+    if REC is not None: REC.texture_decisions(texs.keys(), W, H, pmask, TRACK_GUTTER)
+    bcache = {}      # one block cache across the mip levels: a downscaled level repeats blocks of the level above
+    # level 0 may pass source DXT1 / DXT5 blocks through; the mips are still built from the same RGBA levels as before.
+    levels = [dxt.encode_dxt5(lv, max(1, W >> i), max(1, H >> i), bcache, pblocks if i == 0 else None, pmask if i == 0 else None)
+              for i, lv in enumerate(levels)]     # nfsu2pack-10: DXT5 atlas (section ATLB)
     progress('atlas', 2, 2)
     g = Geo()
     emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
@@ -1573,7 +2262,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         def _rf(k):
             if k == 'globalb': return open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
             return open(find_dir(root, 'TRACKS', 'ROUTESL4R' + reg, 'TrackPosMarkersAll.bin'), 'rb').read()
-        rc = nfsu2_race.race_sections(_rf, ev, nodes, closed, total, s_line, conv, O, lambda x, y, z: gr.height(x, y, z),
+        rc = nfsu2_race.race_sections(_rf, ev, [(x, y) for x, y, _z in pts3], closed, total, s_line, conv, O, lambda x, y, z: gr.height(x, y, z),
                                       finish=(rinfo['finish'] if rinfo and not closed else None), drop_grid=bool(rinfo and rinfo.get('line_moved')))
     except (OSError, FileNotFoundError, ValueError, IndexError, struct.error):
         rc = None
@@ -1588,10 +2277,11 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'atlas_dxt5': True, 'path': path, 'trak': trak, 'name': dname, 'mapt': mapt,
             'rspn': rspn, 'grid': rc['grid'] if rc else None, 'race': rc['race'] if rc else None, 'rspd': rc['rspd'] if rc else None,
             'stats': {'tris': len(g.idx) // 3, 'render_tris': roles(ROLE_WORLD), 'collide_tris': len(gt) + len(wt),
-                      'ground_tris': len(gt), 'wall_tris': len(wt), 'textures': n_texs, 'missing_textures': len(set(lim) - set(texs) - skip),
+                      'ground_tris': len(gt), 'wall_tris': len(wt), 'synthetic_ground_tris': len(synth), 'synthetic_ground_missing': synth_missing,
+                      'textures': n_texs, 'missing_textures': len(set(lim) - set(texs) - skip),
                       'atlas': '%dx%d' % (W, H), 'atlas_shrink': list(shrink), 'geo_estimate_mb': round(geo_bytes / 1048576, 1), 'objects': len(keep),
                       'instances': ist, 'event_walls_dropped': n_ev_walls, 'event_walls': len(ev_walls) - len(ev_on_path), 'event_walls_on_path': len(ev_on_path),
-                      'event_barrier_groups': sorted(bnames[i] for i in ev_ids), 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
+                      'event_barrier_groups': sorted(bnames[i] for i in ev_ids), 'collision_regions': collision_regions, 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
                       'dropped_roof': dropped, 'nodes': len(pts3), 'lap_m': round(total, 1), 'start_line_m': round(s_line, 1), 'closed': closed,
                       'route_join': rinfo.get('join') if rinfo else None, 'route_ratio': round(rinfo['ratio'], 3) if rinfo else None,
                       'route_line_moved': bool(rinfo and rinfo.get('line_moved')), 'detail_level': lvl,
@@ -1599,6 +2289,31 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
                       'start_found': sf is not None, 'sky': sky is not None, 'add_tris': roles(ROLE_ADD), 'blend_tris': roles(ROLE_BLEND),
                       'far_tris': roles(ROLE_FAR) + roles(ROLE_FAR_ADD), 'marker_tris': roles(ROLE_MARKER),
                       'respawn_points': len(rsp), 'race_kind': nfsu2_race.KIND_NAMES[int(rc['race'][1])] if rc else None, 'race_grid': bool(rc and rc['grid']), 'respawn_fallbacks': rfail, 'map_fit': round(mapt[3][6], 3) if mapt else None}}
+
+
+_DILATE_MASKS = {}
+
+
+def _dilate2(mask, W, H):
+    """two 4-neighbour dilation rounds on a 0/1 byte mask, exactly like the per-pixel loop (border pixels keep their value). Packed into an int
+    (numpy-free bitboard): the whole image is four shifts / masks per round. Returns the packed byte string, read with (b[i >> 3] >> (i & 7)) & 1."""
+    n = W * H
+    key = (W, H)
+    m = _DILATE_MASKS.get(key)
+    if m is None:
+        inside = 0
+        for y in range(1, H - 1):
+            for x in range(1, W - 1): inside |= 1 << (y * W + x)
+        m = (inside, ((1 << n) - 1) ^ inside)
+        _DILATE_MASKS[key] = m
+    inside, outside = m
+    bb = bytearray((n + 7) // 8)
+    for i, v in enumerate(mask):
+        if v: bb[i >> 3] |= 1 << (i & 7)
+    bits = int.from_bytes(bb, 'little')
+    for _ in range(2):
+        bits = (bits & outside) | ((bits | (bits << 1) | (bits >> 1) | (bits << W) | (bits >> W)) & inside)
+    return bits.to_bytes((n + 7) // 8, 'little')
 
 
 def track_map(b, pts3, O, size=256):
@@ -1623,24 +2338,20 @@ def track_map(b, pts3, O, size=256):
         mask = bytearray(1 if v >= thr else 0 for v in lum)
         cnt = sum(mask)
         if cnt < 30 or cnt > W * H // 4: continue
-        # dilate by 2 px for scoring
-        dil = bytearray(mask)
-        for _ in range(2):
-            nd = bytearray(dil)
-            for yy in range(1, H - 1):
-                r = yy * W
-                for xx in range(1, W - 1):
-                    if not dil[r + xx] and (dil[r + xx - 1] or dil[r + xx + 1] or dil[r - W + xx] or dil[r + W + xx]): nd[r + xx] = 1
-            dil = nd
+        # dilate by 2 px for scoring (bitboard)
+        dil = _dilate2(mask, W, H)
         pix = [(i % W, i // W) for i in range(W * H) if mask[i]]
         px0, px1 = min(p[0] for p in pix), max(p[0] for p in pix); py0, py1 = min(p[1] for p in pix), max(p[1] for p in pix)
+        nP = len(P)
 
         def score(m):
             hit = 0
             for x, z in P:
                 u = m[0] * x + m[1] * z + m[2]; v = m[3] * x + m[4] * z + m[5]
-                if 0 <= u < W and 0 <= v < H and dil[int(v) * W + int(u)]: hit += 1
-            return hit / len(P)
+                if 0 <= u < W and 0 <= v < H:
+                    i = int(v) * W + int(u)
+                    if (dil[i >> 3] >> (i & 7)) & 1: hit += 1
+            return hit / nP
         for swap in (False, True):
             for sx in (1, -1):
                 for sz in (1, -1):
@@ -1928,8 +2639,29 @@ def valid_id(kind, ident):
     return False
 
 
-def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0):
+def _init_caches():
+    """NFSU2_TEXCACHE: directory of the cross-track texture / blob cache, default ~/.cache/nfsu2_pack, 0 / off disables it. Same decoded bytes,
+    only the repeated decode is skipped; every entry is content-addressed and checksummed."""
+    global TEX_CACHE_DIR
+    env = os.environ.get('NFSU2_TEXCACHE')
+    if env is not None and env.strip().lower() in ('', '0', 'off', 'none', 'no'): base = None
+    elif env: base = os.path.expanduser(env)
+    else: base = os.path.join(os.path.expanduser('~'), '.cache', 'nfsu2_pack')
+    TEX_CACHE_DIR = os.path.join(base, 'textures') if base else None
+    tpk.BLOB_CACHE_DIR = os.path.join(base, 'blobs') if base else None
+
+
+def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None):
+    global REC
     if kind not in SPEC_KINDS or not valid_id(kind, ident): raise ValueError("bad pack spec %s.%s" % (kind, ident))
+    if record and kind not in ('track', 'tile'): raise ValueError("--record-recipe supports track and tile packs only")
+    if record and __name__ == '__main__':
+        # nfsu2_city imports "nfsu2_pack"; as a script this file is __main__, so alias it to keep one
+        # module (and one REC) between the tile planner and the track builder.
+        sys.modules.setdefault('nfsu2_pack', sys.modules[__name__])
+    _rec = Recorder(kind=kind, ident=ident, root=root) if record else None
+    _use_recorder(None)                # the tile planner's graph_z calls node_z too: never record those
+    _init_caches()
     print("@plan parse=1 textures=4 atlas=2 write=1", flush=True)
     t0 = time.time()
     if kind == 'events':                              # event catalogue (JSON, lane nfsu2-tracks)
@@ -1951,9 +2683,13 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0):
         else:
             ti = int(ident[1:])
             if ti >= len(plan['tiles']): raise ValueError("tile %d: the city plan has %d tiles" % (ti, len(plan['tiles'])))
+            _use_recorder(_rec)                    # record the tile build only, not build_plan's graph_z
             st = nfsu2_city.build_tile(root, plan, ti, out, min(max_px, 128)); st.update(seconds=round(time.time() - t0, 2), name='city %s tile %d' % (ident[0], ti))
+        if record: st['recipe_bytes'] = REC.write(record)
         progress('write', 1, 1); print(json.dumps(st)); return st
-    if kind == 'car': pk = build_car(root, ident, paint)
+    if vinyl and kind != 'car': raise ValueError("--vinyl applies to car packs only")
+    _use_recorder(_rec)
+    if kind == 'car': pk = build_car(root, ident, paint, vinyl)
     elif kind == 'tune': pk = build_tune(root, ident, paint)
     elif kind == 'room': pk = build_room(root, ident, max_px)
     else: pk = build_track(root, ident, max_px, margin)
@@ -1964,6 +2700,7 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0):
     os.replace(tmp, out)
     progress('write', 1, 1)
     st = dict(pk['stats']); st.update(bytes=len(data), seconds=round(time.time() - t0, 2), name=pk['name'])
+    if record: st['recipe_bytes'] = REC.write(record)
     print(json.dumps(st))
     return st
 
@@ -1985,8 +2722,16 @@ def main(argv):
         ap = argparse.ArgumentParser(); ap.add_argument('cmd'); ap.add_argument('kind'); ap.add_argument('ident')
         ap.add_argument('--game-root', required=True); ap.add_argument('--out', required=True)
         ap.add_argument('--max-px', type=int, default=256); ap.add_argument('--paint', default='200,20,30'); ap.add_argument('--margin', type=float, default=80.0)
+        ap.add_argument('--vinyl', help='car pack only: vinyl id / art stem / part hash (e.g. TRIBAL_000, FLAGS_USA, 0x342b915d)')
+        ap.add_argument('--vinyl-group', type=int, default=None, help='part group to disambiguate a repeated vinyl name (USA is in 110 and 111)')
+        ap.add_argument('--vinyl-colour', action='append', default=[], metavar='R,G,B', help='VINYL_COLOUR0_0 .. _3 slot (repeat up to 4x; missing slots repeat the last)')
+        ap.add_argument('--record-recipe', default=None, metavar='FILE', help='T2: record the analysis decisions of this track/tile build into a GRC1 recipe')
         a = ap.parse_args(argv)
-        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin)
+        vin = None
+        if a.vinyl:
+            try: vin = {'id': a.vinyl, 'group': a.vinyl_group, 'colours': vinyls.parse_colours(a.vinyl_colour)}
+            except ValueError as e: ap.error(str(e))
+        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe)
         return 0
     print(__doc__); return 2
 

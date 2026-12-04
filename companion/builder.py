@@ -12,9 +12,9 @@ Default template is auto-detected from `pack.py --help`:
   + if help has --mod:        --mod {mod}
 """
 import re
-import hashlib, os, shlex, struct, subprocess, sys
+import hashlib, os, shlex, shutil, struct, subprocess, sys
 
-import buildprog, runtime
+import buildprog, gamekeys, runtime
 
 MAX_PACK = 100 * 1024 * 1024      # VRChat string/byte download limit
 
@@ -153,9 +153,11 @@ def zfix_version(tools):
     return "z" + h.hexdigest()[:8]
 
 
-def zfix_postpass(path, tools, python, frozen, log=print, timeout=900):
+def zfix_postpass(path, tools, python, frozen, log=print, timeout=900, validate=None):
     """docs/zfix.md layer 1: resolve coplanar overlapping faces of a finished GSV3 / GSN1 pack in place (tools/zfix_pack.py apply
-    --fast). Never fails the build: on any error the untreated pack stays (it still loads; it only z-fights like before)."""
+    --fast). Never fails the build: on any error the untreated pack stays (it still loads; it only z-fights like before).
+    `validate`: the checker of the treated pack (default: this module's GSV3 validate_pack; the NFSU2 builder passes its GSN1 validator -
+    a GSN1 pack checked with the GSV3 one was always "rejected" ('bad magic b'GSN1'')). A treated pack that fails the check is rolled back."""
     script = os.path.join(tools, ZFIX_SCRIPT)
     if not zfix_version(tools):
         return False
@@ -166,22 +168,50 @@ def zfix_postpass(path, tools, python, frozen, log=print, timeout=900):
         return False
     if head not in (b"GSV3", b"GSN1"):
         return False
+    backup = path + ".prezfix"
     try:
-        r = subprocess.run(runtime.script_argv(python, script, "apply", path, "--fast", frozen=frozen), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, **runtime.low_priority_kwargs())
+        shutil.copyfile(path, backup)
+    except OSError:
+        backup = None
+    try:
+        pr = subprocess.Popen(runtime.script_argv(python, script, "apply", path, "--fast", frozen=frozen), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, **runtime.low_priority_kwargs())
+        runtime.limit_child_memory(pr)                      # a zfix pass took 22 GB on a 277k-triangle track: capped (GSVR_CONV_MEM_MB, default 8 GB)
+        try:
+            so, se = pr.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pr.kill(); pr.communicate()
+            raise
+        r = subprocess.CompletedProcess(pr.args, pr.returncode, so, se)
     except (OSError, subprocess.SubprocessError) as e:
         log(f"  zfix: skipped ({e})")
+        _zfix_restore(path, backup)
         return False
     tail = (r.stdout + r.stderr).strip().splitlines()[-1:] or [""]
     log("  zfix: " + tail[0][:300])
     if r.returncode != 0:
+        _zfix_restore(path, backup)
         return False
     try:
-        validate_pack(path)
+        (validate or validate_pack)(path)
     except RuntimeError as e:                       # must not happen (tools/test_zfix.py); keep the build alive anyway
-        log(f"  zfix: treated pack rejected ({e})")
+        log(f"  zfix: treated pack rejected ({e}) - untreated pack kept")
+        _zfix_restore(path, backup)
         return False
+    if backup:
+        try:
+            os.remove(backup)
+        except OSError:
+            pass
     return True
+
+
+def _zfix_restore(path, backup):
+    if backup and os.path.isfile(backup):
+        try:
+            os.replace(backup, path)
+        except OSError:
+            pass
 
 
 class Converter:
@@ -224,10 +254,10 @@ class Converter:
                 pass
         h = hashlib.sha1()
         d = os.path.dirname(self.converter)
-        for fn in sorted(os.listdir(d)):
-            if fn.endswith(".py"):
-                with open(os.path.join(d, fn), "rb") as fh:
-                    h.update(fn.encode() + b"\0" + fh.read())
+        names = gamekeys.closure(d, os.path.basename(self.converter))      # comp-scheduler: only THIS converter's modules (was: every *.py in the folder -
+        for fn in names or sorted(f for f in os.listdir(d) if f.endswith(".py")):      # a change of nfsu2_pack.py rebuilt every Half-Life map)
+            with open(os.path.join(d, fn), "rb") as fh:
+                h.update(fn.encode() + b"\0" + fh.read())
         h.update(self.template.encode())
         return "s-" + h.hexdigest()[:12]
 

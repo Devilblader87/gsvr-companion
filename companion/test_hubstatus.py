@@ -1,7 +1,7 @@
-"""comp-status: status.json "hub" (hubstatus.py) + rosebuild stall watchdog / size check + codprebuild state (2026-11-30 RO "73 % hang" audit)."""
+"""comp-status: status.json "hub" (hubstatus.py) + rosebuild stall watchdog / size check (2026-11-30 RO "73 % hang" audit)."""
 import json, os, sys, tempfile, time, unittest
 
-import codprebuild, hubstatus, rosebuild
+import hubstatus, rosebuild
 
 
 def packs(**kw):
@@ -45,50 +45,13 @@ class Game(unittest.TestCase):
         self.assertEqual((g["err"], g["st"]), (1, "error"))
 
     def test_json_safe_and_no_paths(self):
-        g = hubstatus.build(ro=hubstatus.game(st(packs(a="fresh"))), codwaw=hubstatus.cod({"ready": 3, "total": 4, "state": "building", "failed": 0}), up=12.7)
+        g = hubstatus.build(ro=hubstatus.game(st(packs(a="fresh"))), extra={"demo": hubstatus.prebuild({"ready": 3, "total": 4, "state": "building", "failed": 0})}, up=12.7)
         txt = json.dumps(g)
         self.assertNotIn(":\\", txt)
-        self.assertEqual(g["g"]["codwaw"]["missing"], 1)
+        self.assertEqual(g["g"]["demo"]["missing"], 1)
         self.assertEqual(g["up"], 12)
-        self.assertEqual(hubstatus.cod(None)["st"], "noinst")
+        self.assertEqual(hubstatus.prebuild(None)["st"], "noinst")
 
-
-class Cod(unittest.TestCase):
-    def mk(self, **kw):
-        t = [0.0]
-        p = codprebuild.Prebuilder(tempfile.gettempdir(), lambda: None, lambda: None, log=lambda m: None, clock=lambda: t[0], **kw)
-        return p, t
-
-    def test_states(self):
-        p, t = self.mk()
-        self.assertEqual(p.public()["state"], "noinst")
-        p.total = 3
-        p.done = {("map", "a"): 1, ("map", "b"): 1}
-        self.assertEqual(p.public()["state"], "idle")
-        p.paused = "world"
-        self.assertEqual(p.public()["state"], "paused")
-        p.failed[("map", "c")] = (0, "x")
-        self.assertEqual(p.public()["state"], "error")
-        p.failed.clear()
-        p.done[("map", "c")] = 1
-        self.assertEqual(p.public()["state"], "ready")
-        p.enabled = False
-        self.assertEqual(p.public()["state"], "off")
-
-    def test_stuck_item(self):
-        p, t = self.mk()
-        p.total = 3
-        tok = codprebuild.buildprog.CancelToken()
-        p.current, p.token = ("map", "a"), tok
-        self.assertEqual((p.public()["state"], p.public()["stalled_s"]), ("building", 0))
-        t[0] = codprebuild.STALL_S - 1
-        self.assertEqual(p.public()["state"], "building")
-        t[0] = codprebuild.STALL_S + 5
-        pub = p.public()
-        self.assertEqual(pub["state"], "stuck")
-        self.assertGreaterEqual(pub["stalled_s"], codprebuild.STALL_S)
-        p.current, p.token = None, None                      # item finished: the stall clock resets
-        self.assertEqual(p.public()["stalled_s"], 0)
 
 
 class Stub:

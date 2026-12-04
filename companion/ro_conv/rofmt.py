@@ -205,6 +205,8 @@ def rsw(d):
         light['longitude'] = r.i32(); light['latitude'] = r.i32()
         light['diffuse'] = r.fs(3); light['ambient'] = r.fs(3)
         if ver >= 0x107:
+            # ShadowmapAlpha (Ragnarok Research Lab, RSW LightParams offset 32): opacity used when BAKING the GND shadowmap.
+            # It is not a runtime light factor; our packs carry the already-baked GND lightmaps (docs/ro_lighting_check.md).
             light['opacity'] = r.f32()
     if ver >= 0x106:
         r.raw(16)                     # ground top / bottom / left / right

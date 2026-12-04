@@ -42,7 +42,7 @@ def parse(buf):
         elif cid == 0x134012: cur['slots'] = [struct.unpack_from('<I', buf, body + i * 8)[0] for i in range(size // 8)]
         elif cid == 0x134013: cur['mats'] = [struct.unpack_from('<I', buf, body + i * 8)[0] for i in range(size // 8)]
         elif cid == 0x134B01:
-            cur['vb'] = strip11(buf[body:body + size])
+            cur['vb'] = buf[body:body + size]            # raw: _decode_verts finds the 0x11 filler (a first 0x11 byte is vertex data)
         elif cid == 0x134B02:
             sb = buf[body:body + size]; sb = sb[len(sb) - len(sb) // 60 * 60:]      # filler = size % 60 (a record may itself start with 0x11: FOCUS body)
             for r in range(len(sb) // 60):
@@ -54,12 +54,35 @@ def parse(buf):
     for p in parts: _decode_verts(p)
     return parts
 
+def _vb_skip(vb, mx):
+    """byte offset of the vertex array in a 0x134B01 leaf body.
+
+    The leaf body starts with a 0x11 run (alignment filler + a per-object header, both all 0x11) that is
+    16-byte aligned in the file: the body sits at file offset %16 == 12, so the array starts at
+    body + 4 + 16*k. A first vertex byte that is itself 0x11 extends the run, so the run length alone is
+    not the offset (TRN_*_CHOP_*: 53 x 0x11 = 52 filler + the 0x11 low byte of the first x coordinate).
+    -> (skip, None) or (None, error) when no offset covers the highest index.
+    """
+    run = 0
+    while run < len(vb) and vb[run] == 0x11:
+        run += 1
+    first = 4 + 16 * ((run - 4) // 16) if run >= 4 else 0     # largest 4+16k <= run (0 for a short run)
+    cands = [first] + [first - 16 * k for k in range(1, first // 16 + 1)] + [0]
+    for skip in dict.fromkeys(cands):                        # descending filler size, then no filler
+        fits = [st for st in (24, 36, 28, 32, 40)            # world: 24 B (pos, BGRA, uv); cars: 36 B (pos, normal, BGRA, uv)
+                if (len(vb) - skip) % st == 0 and (len(vb) - skip) // st > mx]
+        if fits:
+            return skip, max(fits)                           # the widest stride: old behaviour, fewest vertices
+    return None, None
+
+
 def _decode_verts(p):
     vb = p.pop('vb', b''); mx = max(p['idx']) if p['idx'] else -1
-    best = None
-    for st in (24, 36, 28, 32, 40):          # rooms/world: 24 B (pos, BGRA, uv); cars: 36 B (pos, normal, BGRA, uv)
-        if len(vb) % st == 0 and len(vb) // st > mx and (best is None or len(vb) // st < len(vb) // best): best = st
-    if best is None: best = 36
+    skip, best = _vb_skip(vb, mx)
+    if skip is None:                          # unreadable leaf: keep the old fallback (a clear bbox / index error is better than a crash)
+        skip, best = 0, 36
+    vb = vb[skip:]
+    p['skip'] = skip
     p['stride'] = best; n = len(vb) // best
     if best == 36: p['verts'] = [struct.unpack_from('<3f3fI2f', vb, i * 36) for i in range(n)]
     elif best == 24: p['verts'] = [struct.unpack_from('<3f', vb, i * 24) + (0.0, 0.0, 1.0) + struct.unpack_from('<I2f', vb, i * 24 + 12) for i in range(n)]

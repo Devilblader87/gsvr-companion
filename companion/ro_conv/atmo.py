@@ -2,9 +2,10 @@
 as ONE small section RATM (64 bytes). Nothing of the game is in git: the numbers come from `data\\fogparametertable.txt`, `data\\mp3nametable.txt` and the map's RSW.
 
 The original client has NO sky: the 3D map is drawn over a black clear colour, the ground fades into the fog colour of fogparametertable.txt towards the far plane
-(`<map>.rsw#near#far#0xAARRGGBB#factor#`, near / far = fractions of the 240 unit far clip, 5 units = 1 GAT cell). The world therefore shows a black sky + that fog.
+(`<map>.rsw#near#far#0xAARRGGBB#factor#`, near / far = fractions of the camera's fog range, far - near plane = 1500 - 10 = 1490 world units, 5 units = 1 GAT cell).
+The world therefore shows a black sky + that fog. The last value (density) is ignored: the client uses linear fog only (docs/ro_lighting_check.md).
 
-RATM (little endian u32 x 16): version, flags (bit 0 fog, bit 1 bgm), fogNear, fogFar (permille of the far clip), fog colour 0x00RRGGBB, fog alpha 0..255, fog factor (permille),
+RATM (little endian u32 x 16): version, flags (bit 0 fog, bit 1 bgm), fogNear, fogFar (permille of the 1490-unit fog range), fog colour 0x00RRGGBB, fog alpha 0..255, fog factor (permille),
 ambient r g b (permille), diffuse r g b (permille), bgm track number (-1 none; BGM\\NN.mp3), reserved.
 """
 import struct
@@ -13,7 +14,9 @@ TAG_RATM = b'RATM'
 RATM_VERSION = 1
 RATM = struct.Struct('<16I')
 FLAG_FOG, FLAG_BGM = 1, 2
-FAR_CLIP_UNITS = 240.0          # roBrowser / client convention: fog near / far are fractions of this (RO world units, 5 units = 1 GAT cell)
+FAR_CLIP_UNITS = 1490.0         # the client's fog range = camera far plane - near plane = 1500 - 10 RO world units (RagLite / Ragnarok Research Lab,
+                                # rendering/camera-controls); fog near / far are fractions of THIS, 5 units = 1 GAT cell = 298 cells on 1 m cells.
+                                # It was 240 (roBrowser's renderer uses its own 240-unit camera, not the client's): 6.2x too short = the whole field fogged.
 UNITS_PER_CELL = 5.0
 
 

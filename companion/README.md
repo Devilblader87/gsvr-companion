@@ -30,6 +30,7 @@ the same code also runs from source. Files:
 | `firstrun.py` / `firstrun_ui.py` / `worlds.py` | Simple view = one dark checklist screen (Your games / VRChat / Allow Untrusted URLs / World connected / App version, next open row highlighted, one big Open-world button, Advanced view link); 1-click preparation, per-world status list + Help (Discord), `vrchat://` links. Screenshots without a real install: `GSVR_UI_DEMO=start\|first\|step\|ready GSVR_LANG=ja GSVR_UI_SHOT=x.png python3 -I companion/ui_demo.py` (simulated, no folders/network); see `docs/design/companion_first_run.md` |
 | `rosefind.py` / `rosebuild.py` / `rose_conv/` | ROSE install detection, build manager (on demand + background), vendored converter; see **ROSE** below |
 | `holo.py` | map hologram bundle for the mod hub (GSPV, `tools/previewpack.py`): `/pack/hologram.bin`, `holo=` command, `validate_hologram`, cache, `--prebuilt-dir` `<mod>__hologram.gspv` |
+| `prewarm.py` | hub portal prewarm: `prewarm=<game>` (the hub world asks when a player stands ~4 m in front of a game portal for > 1 s). Builds the game's spawn-area / last-played map pack (`<cache>/lastplayed.json`) into the normal pack cache and holds it in RAM; log `[prewarm] <game> ready <N> MB in <T> s`, status.json `prewarm`; the current / next slots are never touched |
 | `selftest.py` / `selftest.sh` | end-to-end self-test (`--sabotage` = must fail); also runs `selftest_update.py` |
 | `selftest_update.py` | updater / release script / frozen-dispatch tests against a local fake Gitea |
 | `packaging/` | `gsvr.spec` (PyInstaller), `build_windows.bat`, `build_linux.sh`, `release.py`, `requirements-build.txt` |
@@ -63,6 +64,14 @@ A frozen build has no `python` to run `python -X utf8 -I tools/pack.py`, so the 
 `modelpack.py` from the bundled `tools\` are accepted). UTF-8 mode is baked into both exes (`X utf8` in the spec,
 `gsvr-cli --diag` shows `utf8_mode 1`), so converter output never depends on the console code page.
 The cache key still hashes the bundled `tools\*.py`, so a converter change in an update invalidates old packs.
+
+## Optional plug-in modules
+
+`plugins.py` is a small generic hook: at start (and in the PyInstaller spec) the companion looks for module folders in `private_modules/` (next to the
+exe / the checkout, `_internal/private_modules` in a frozen build, or the folders of the environment variable `GSVR_PRIVATE_MODULES`). A module is a
+folder with `module.json` (`{"name": ..., "api": 1}`) and `gsvr_plugin.py` with `register(api)`; it can register a game (install finder, converters,
+index, pre-build, world row, texts, settings), menu entries, converter scripts and a few hooks (update source, about label). Without a module folder
+nothing changes; a broken or incompatible module is skipped. The full protocol is the docstring of `plugins.py`; `test_plugins.py` is the contract test.
 
 ## Updates
 

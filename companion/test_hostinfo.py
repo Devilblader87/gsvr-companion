@@ -67,8 +67,18 @@ class Parsers(unittest.TestCase):
         self.assertIsNone(hostinfo.cpu_pct(b, b))                        # no time passed
         self.assertIsNone(hostinfo.parse_proc_stat("intr 1 2 3"))
 
+    def test_vm_stat_available(self):
+        text = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                "Pages free:                               3694.\n"
+                "Pages active:                           169129.\n"
+                "Pages inactive:                         166572.\n"
+                "Pages speculative:                         898.\n"
+                '"Translation faults":                18758067123.\n')
+        self.assertAlmostEqual(hostinfo.parse_vm_stat(text, 16384), (3694 + 166572 + 898) * 16384 / 1048576.0)
+        self.assertIsNone(hostinfo.parse_vm_stat("garbage"))
+
     def test_this_system_answers_without_error(self):
-        p = hostinfo.HostInfo().public()                                 # real OS readers (Mac: total only, Linux: all, Windows: all)
+        p = hostinfo.HostInfo().public()                                 # real OS readers (Mac: total + vm_stat, Linux: all, Windows: all)
         self.assertEqual(set(p), KEYS)
         self.assertTrue(all(type(v) is int and v >= -1 for v in p.values()))
         json.dumps(p)

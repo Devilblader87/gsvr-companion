@@ -9,7 +9,7 @@ Part database layout: see paints.py (container 0x80034602, PartDB). What this mo
     rim (slot 28) '<BRAND>_STYLEnn_<inch>_<aspect>' (library CARS/WHEELS/GEOMETRY_<BRAND>.BIN; attrs: 0xeb0101e2 inch, 0xce7d8db5 aspect,
     0x10c98090 bStringHash('<BRAND>_STYLEnn'), 0xebb03e66 brand hash = slot 67 part hash).
   * neon (slot 54) / colour palette (slot 65): RED / GREEN / BLUE attributes (keys bStringHash('RED' / 'GREEN' / 'BLUE'), 0..255).
-  * vinyl layers (slot 50: '1A' ... ) + vinyl colours (slot 49): listed only, VINYLS.BIN decoding is a later step.
+  * vinyl layers (slot 50: '1A' ... ) + vinyl colours (slot 49): listed here; the definitions / VINYLS.BIN masks and skin baking live in tools/vinyls.py (docs/carlook.md "vinyls").
 Stdlib only (vendored into the GSVR companion converter)."""
 import os, sys, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

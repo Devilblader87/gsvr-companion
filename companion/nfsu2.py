@@ -25,6 +25,9 @@ Route (the existing model-pack route, nothing new for the world protocol):
                                                   unlock rules, performance packages, stage rules; GsvrNfsCareer, docs/nfsu2_career.md)
   [GSVR-REQ] models=nfsu2.events.all req=<n>    -> the event catalogue (JSON, nfsu2-tracks: every race event of the install with kind, display name, laps,
                                                   route length, start grid / barrier groups, 64-point route outline; GsvrNfsTrackBoard)
+TILE PREBUILD: nfsu2.TilePrebuild (companion.py models_worker) converts the first TILE_PREBUILD tiles nearest the city origin in the background at the
+lowest priority, so the world's GSB1 tile boxes (several tiles per <= 100 MB download) are cache hits and it only instantiates them; TILE_KEEP is a
+separate prune budget, --no-nfsu2-tile-prebuild / --no-prewarm turns it off (docs/nfsu2_city.md).
 status.json "ownership": {"nfsu2": true} once an install with SPEED2.EXE + GLOBAL/GLOBALB.BUN + CARS/ was found; /index.json "nfsu2" lists the
 cars (lower-case ids of CARS/<NAME>/GEOMETRY.BIN with a physics record), ROOMS and TRACKS the install has.
 
@@ -36,7 +39,7 @@ Nothing is copied or executed: the converter reads the files in place (never SPE
 """
 import hashlib, json, os, re, shlex, struct, subprocess, sys, time
 
-import buildprog, builder, runtime
+import prebuildmemo, buildprog, builder, runtime
 
 MOD = "nfsu2"
 NAME = "Need for Speed Underground 2"
@@ -352,6 +355,181 @@ def box_head(req, sizes):
     return BOX_MAGIC + struct.pack("<iii", 1, len(sizes), len(rb)) + rb + b"".join(struct.pack("<i", z) for z in sizes)
 
 
+# ─────────────────────────────── open-city tile prebuild (docs/nfsu2_city.md) ───────────────────────────────
+TILE_REGION = "a"          # the world's GsvrNfsCityStream.region default
+TILE_PREBUILD = 128        # tiles the companion keeps prebuilt around the city origin (stops there; TILE_KEEP holds them)
+TILE_KEEP = 160            # cached tile packs (own prune budget, so the 58 car / tune packs of the garage never compete)
+TILE_MAX_STREAK = 4        # failed builds in a row stop the prebuild queue
+
+
+def tile_prebuild_order(data, region, max_tiles=TILE_PREBUILD):
+    """GSC1 city index -> the tile specs the companion prebuilds, nearest the city origin (Unity 0,0) first, then lower id.
+    The city plan recentres every tile on the road-graph centre (tools/nfsu2_city.py build_plan), so the garage / start of
+    the world sits near the origin and the world's LPreloadOrder ring (nearest the spawn first) matches this order. Raises
+    RuntimeError on an index that is not GSC1 / has no TILE table."""
+    if not data or len(data) < 32 or data[:4] != b"GSC1":
+        raise RuntimeError("not a GSC1 city index")
+    ver, kind, n, doff = struct.unpack_from("<4i", data, 4)
+    if ver != 1 or kind != 10 or not 1 <= n <= 32 or doff != 32:
+        raise RuntimeError("bad GSC1 header")
+    if doff + 16 * n > len(data):
+        raise RuntimeError("GSC1 directory truncated")
+    secs = {}
+    for i in range(n):
+        tag, off, sz, _c = struct.unpack_from("<4s3i", data, 32 + 16 * i)
+        if off % 4 or off < 32 + 16 * n or sz < 0 or off + sz > len(data):
+            raise RuntimeError(f"GSC1 section {tag!r} out of bounds")
+        secs[tag] = (off, sz, _c)
+    if b"TILE" not in secs:
+        raise RuntimeError("GSC1 index has no TILE table")
+    off, sz, cnt = secs[b"TILE"]
+    if sz != cnt * 40 or off + cnt * 40 > len(data):
+        raise RuntimeError("GSC1 TILE record count does not match its size")
+    order = []
+    for i in range(cnt):
+        t = struct.unpack_from("<ii4f2f2i", data, off + 40 * i)
+        tid = t[0]
+        x0, y0, x1, y1 = t[2:6]
+        cx, cz = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        order.append((cx * cx + cz * cz, tid))
+    order.sort(key=lambda e: (e[0], e[1]))
+    if max_tiles and max_tiles > 0:
+        order = order[:max_tiles]
+    return [f"{MOD}.tile.{region}{tid}" for _d, tid in order]
+
+
+class TilePrebuild:
+    """Background prebuild of the open-city tiles (nfsu2.tile.<r><n>): the world then only instantiates a tile pack, no
+    8-20 s converter build on the garage / driving request path (docs/nfsu2_city.md).
+
+    Lowest priority: companion.State.models_worker runs one step only while no live models= request and no model prewarm
+    waits; a live request therefore waits at most one tile build (the builder subprocess is not killed). The plan starts
+    when the companion starts / finds the NFSU2 install: it builds the city index (nfsu2.city.<r>) once, then the tiles
+    nearest the city origin first (tile_prebuild_order), up to TILE_PREBUILD. `--no-nfsu2-tile-prebuild` / --no-prewarm
+    turns it off; the prebuilt packs are ordinary cache hits for every later request / box.
+
+    Failed specs (prebuildmemo.FailureMemo, persisted in the cache dir per converter version): a tile whose converter
+    timed out / failed is not retried in this session - it stays out of the queue and out of every later plan. After
+    a converter update (new PackBuilder.version) each spec is retried once. One log line per spec: the old retry loop
+    spent the same 600 s timeout on a4023 / a4083 every cycle and starved every other tile."""
+
+    def __init__(self, region=TILE_REGION, max_tiles=TILE_PREBUILD):
+        self.region, self.max_tiles = region, max_tiles
+        self.queue = []
+        self.total = self.done = self.failed = self.skipped = 0
+        self.current = None
+        self.streak = 0
+        self.bad = []                       # tiles that failed (skipped)
+        self.need_plan = False
+        self.enabled = False
+        self.memo = None
+        self.memo_version = None
+
+    def start(self):
+        self.enabled = True
+        self.need_plan = True
+
+    def active(self):
+        return self.enabled and (self.need_plan or bool(self.queue))
+
+    def _memo(self, cache_dir, builder, log=print):
+        """FailureMemo of the builder's converter version (a version change gets a clean view: one retry)."""
+        version = getattr(builder, "version", "?") or "?"
+        if self.memo is None or self.memo_version != version:
+            self.memo = prebuildmemo.memo_for(cache_dir, version, log=log)
+            self.memo_version = version
+        return self.memo
+
+    def plan(self, data, log=print, memo=None):
+        specs = tile_prebuild_order(data, self.region, self.max_tiles)
+        self.queue = []
+        self.skipped = 0
+        for spec in specs:
+            if memo is not None and memo.failed(spec):
+                self.skipped += 1
+            else:
+                self.queue.append(spec)
+        self.total, self.done, self.failed = len(specs), 0, 0
+        self.current, self.streak, self.need_plan = None, 0, False
+        extra = f", {self.skipped} skipped (failed earlier with this converter)" if self.skipped else ""
+        log(f"nfsu2: tile prebuild queue: {len(self.queue)} tiles (region {self.region}, nearest the city origin first{extra})")
+
+    def pop(self):
+        self.current = self.queue.pop(0) if self.queue else None
+        return self.current
+
+    def finish(self, ok, log=print, error=None):
+        spec, self.current = self.current, None
+        if not spec:
+            return
+        if ok:
+            self.done += 1
+            self.streak = 0
+            if self.memo is not None:
+                self.memo.clear(spec)                   # a live request built it in the meantime
+            return
+        self.failed += 1
+        self.bad.append(spec)                   # skipped cleanly: never retried by this plan
+        self.streak += 1
+        first = self.memo.record(spec, error) if self.memo is not None else True
+        if first:                                       # one line per spec, not one per retry cycle
+            log(f"nfsu2: tile prebuild {spec} failed: {str(error or 'converter error')[:200]} "
+                f"(not retried until the converter changes)")
+        if self.streak >= TILE_MAX_STREAK * 2:        # a broken install / converter: stop this plan, keep the companion alive
+            log(f"nfsu2: tile prebuild: {self.streak} different tiles failed in a row, queue dropped")
+            self.queue = []
+
+    def step(self, state, builder, log=print):
+        """One background step: build the city index and plan once, or build the next tile. -> True when it did work."""
+        if not self.enabled:
+            return False
+        entry = None
+        with state.lock:
+            entry = state.index.get(MOD)
+        if entry is None:
+            self.queue = []
+            self.need_plan = False
+            return False
+        memo = self._memo(state.args.cache_dir, builder, log=log)
+        if self.need_plan:
+            spec = f"{MOD}.city.{self.region}"
+            if memo.failed(spec):
+                self.need_plan = False
+                self.skipped += 1
+                log(f"nfsu2: tile prebuild plan skipped ({spec} failed earlier with this converter)")
+                return False
+            try:
+                r = builder.build(state.args.cache_dir, spec, entry["game_root"], log=log)
+                with open(r["path"], "rb") as fh:
+                    data = fh.read()
+                self.plan(data, log=log, memo=memo)
+            except Exception as ex:                          # noqa: BLE001 - missing files / converter error: no prebuild
+                self.need_plan = False
+                if memo.record(spec, ex):
+                    log(f"nfsu2: tile prebuild plan failed: {ex} (not retried until the converter changes)")
+            return True
+        while True:
+            spec = self.pop()
+            if not spec:
+                return False
+            if not memo.failed(spec):
+                break
+            self.skipped += 1                                # a live failure after the plan was made: skip it, next tile
+        try:
+            r = builder.build(state.args.cache_dir, spec, entry["game_root"], log=log)
+            self.finish(True, log=log)
+            log(f"nfsu2: prebuilt {spec} ({r['size']} bytes, {'cache hit' if r['cached'] else 'built'} in {r['seconds']} s, "
+                f"{self.done}/{self.total})")
+        except Exception as ex:                              # noqa: BLE001 - a bad tile must not stop the companion
+            self.finish(False, log=log, error=ex)
+        return True
+
+    def status(self):
+        return {"enabled": self.enabled, "region": self.region, "planned": not self.need_plan and self.total > 0,
+                "total": self.total, "done": self.done, "failed": self.failed, "skipped": self.skipped,
+                "queued": len(self.queue), "current": self.current or "", "cap": self.max_tiles}
+
+
 def input_files(root, kind, ident):
     """files the converter reads for one pack (cache key) -> [(rel, size, mtime)]; RuntimeError when the pack's own file is missing."""
     if kind == "sound":                                  # whole SOUND/<folder>s of the set: size + mtime of every .abk in them (cheap, no GLOBALB needed)
@@ -597,14 +775,28 @@ class PackBuilder:
         return out
 
     def prune(self, cache_dir, keep_path, log=print):
-        """oldest packs beyond KEEP go (music packs ~38 MB: own smaller budget). Pinned garage packs of the CURRENT converter version (self.pinned) are
-        exempt and not counted; a pinned spec of an older converter version is an ordinary (old) pack."""
-        for ext, keep in ((".gsn", KEEP), (".gsm", MUSIC_KEEP)):
+        """Keep KEEP non-tile GSN1 packs (cars / tunes / rooms / tracks), TILE_KEEP city tile packs (own budget, so the
+        tile prebuild of the open city never pushes a garage pack out) and MUSIC_KEEP music packs. Newest mtime wins. Pinned garage packs of the CURRENT converter version (self.pinned) are exempt and not counted;
+        a pinned spec of an older converter version is an ordinary (old) pack."""
+        groups = {"pack": [], "tile": [], "music": []}
+        try:
+            names = os.listdir(cache_dir)
+        except OSError:
+            return
+        for f in names:
+            if not f.startswith(MOD + "-"):
+                continue
+            if f.endswith(".gsm"):
+                groups["music"].append(f)
+            elif f.endswith(".gsn") and f.startswith(MOD + "-tile-"):
+                groups["tile"].append(f)
+            elif f.endswith(".gsn"):
+                groups["pack"].append(f)
+        for key, keep in (("pack", KEEP), ("tile", TILE_KEEP), ("music", MUSIC_KEEP)):
             try:
-                packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in os.listdir(cache_dir)
-                               if f.startswith(MOD + "-") and f.endswith(ext))
+                packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in groups[key])
             except OSError:
-                return
+                continue
             if self.pinned:
                 packs = [(m, f) for m, f in packs if not self.is_pinned(f)]
             for _m, f in packs[:-keep]:
@@ -650,7 +842,25 @@ class PackBuilder:
         """the cache file build() would serve for this spec (it may not exist yet)"""
         return self.cache_key(cache_dir, mod, game_root)[1]
 
+    FAIL_TTL = 900.0        # a tile whose converter failed is not tried again for this long (the open-city stream and the prebuild asked a bad tile 7 x 20 s in front of live requests)
+
     def build(self, cache_dir, mod, game_root, log=print):
+        """_build + a negative cache for tiles: the same failing tile (converter exit 1) answers at once for FAIL_TTL seconds instead of another 8-20 s
+        subprocess (docs/nfsu2_city.md)."""
+        failed = self.__dict__.setdefault("_failed", {})
+        is_tile = mod.startswith(MOD + ".tile.")
+        if is_tile:
+            bad = failed.get(mod)
+            if bad is not None and time.monotonic() - bad[0] < self.FAIL_TTL:
+                raise RuntimeError(bad[1])
+        try:
+            return self._build(cache_dir, mod, game_root, log)
+        except RuntimeError as e:
+            if is_tile:
+                failed[mod] = (time.monotonic(), str(e))
+            raise
+
+    def _build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
         os.makedirs(cache_dir, exist_ok=True)
         kind, ident = parse_spec(mod)
@@ -691,8 +901,8 @@ class PackBuilder:
         except RuntimeError as e:
             os.remove(tmp)
             raise RuntimeError(f"nfsu2 pack rejected: {e}")
-        if self.zfix:
-            builder.zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout)
+        if self.zfix and os.environ.get("GSVR_ZFIX_NFSU2") == "1":      # 2026-12-02: OFF by default for NFSU2 packs (a zfix pass ate 22 GB on a 277k-triangle track); the cache key keeps the zfix part, so cached packs stay valid
+            builder.zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout, validate=validate_pack)
             size = os.path.getsize(tmp)
         os.replace(tmp, final)
         self.prune(cache_dir, final, log)

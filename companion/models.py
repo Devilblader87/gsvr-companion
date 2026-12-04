@@ -27,7 +27,7 @@ PACK_REV nothing is adopted any more.
 """
 import hashlib, os, shlex, struct, subprocess, sys, time
 
-import buildprog, runtime, steam
+import buildprog, plugins, runtime, steam
 
 # mod -> (per-mod converter version whose output equals the old global-version output, old key tails "v-<12 hex>" of 0.9.23).
 # gsm1-2.7-9032733190c4 (the 0.9.23 sources) -> sha1 -> v-6838689b2e54. Frozen after 0.9.23: never extend for later releases
@@ -263,11 +263,15 @@ def _notify(state):
 
 def new_slot():
     return {"state": "idle", "mod": None, "req": None, "size": 0, "key": None, "error": None, "path": None,
-            "seconds": None, "_parts": None, "_head": None, "box": 0}
+            "seconds": None, "parts": [], "_parts": None, "_head": None, "box": 0}
 
 
 def public(slot):
-    return {k: v for k, v in slot.items() if k != "path" and not k.startswith("_")}
+    """status view: never a filesystem path (also not inside the extra-pack list)."""
+    out = {k: v for k, v in slot.items() if k != "path" and not k.startswith("_")}
+    if out.get("parts"):
+        out["parts"] = [{k: v for k, v in p.items() if k != "path"} for p in out["parts"]]
+    return out
 
 
 PREWARM_MODS = ("cstrike", "valve", "svencoop", "gearbox", "bshift", "ricochet", "dmc")      # mods with a modelpack.py profile
@@ -295,7 +299,7 @@ def run_job(state, mconv, job, log, cancel=None):
         log(f"models: warm {mod} dropped before it started: a live request goes first")
         return
     with state.lock:
-        state.models.update(state="building", mod=mod, req=req, error=None)
+        state.models.update(state="building", mod=mod, req=req, error=None, parts=[])
         state.seq += 1
     try:
         mod = (mod or "").lower()
@@ -303,13 +307,14 @@ def run_job(state, mconv, job, log, cancel=None):
             return run_box(state, mconv, mod, req, log)
         if not steam.SAFE_NAME.match(mod):
             raise RuntimeError("bad mod name")
-        base = mod.split(".", 1)[0]          # CoD loadout packs: models=codwaw.<code>.<code> (codwaw.py); the index knows the game
+        base = plugins.mod_of(mod)           # plug-in games: models=<game>.<code>.<code>; the index knows the game
         with state.lock:
             entry = state.index.get(base)
             own = state.ownership.get(base)
-        if entry is None and base == "codwaw" and getattr(state, "rescan_for_codwaw", None):
-            # the install may only show after a later rescan (laptop log 0.9.66-cod1: the world's first request came before it): one rescan, then retry
-            state.rescan_for_codwaw()
+        xg = plugins.game(base)
+        if entry is None and xg is not None and getattr(xg, "rescan_for", None):
+            # the install may only show after a later rescan (the world's first request came before it): one rescan, then retry
+            xg.rescan_for(state)
             with state.lock:
                 entry = state.index.get(base)
                 own = state.ownership.get(base)
@@ -324,7 +329,8 @@ def run_job(state, mconv, job, log, cancel=None):
             if cancel is not None and state.models.get("req") != req:      # a live request owns the slot now (same pack, or it overtook): its own job answers it
                 log(f"models: warm {mod} cached ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s), the slot belongs to a live request")
                 return
-            state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"], _parts=None, _head=None, box=0)
+            state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"],
+                                parts=r.get("parts", []), _parts=None, _head=None, box=0)
             state.seq += 1
             _notify(state)
         log(f"models: ready {mod} {r['size']} bytes ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s)")

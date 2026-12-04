@@ -46,6 +46,7 @@ class UpdateError(Exception):
 
 
 # ---------------------------------------------------------------------------------------------- versions
+FLAVOR_SUFFIX = "-p"     # build flavor suffix: ignored when versions are compared (tools/release.sh: same version number, flavor -p)
 BETA_TAG = "beta/"      # 0.9.67: beta-channel tags "beta/<version>" (beta/0.9.67-beta.2); <= 0.9.66 updaters cannot parse them, so they never see betas
 
 
@@ -68,6 +69,8 @@ def parse_version(s):
         s = s[len(BETA_TAG):]
     if s[:1] in ("v", "V"):
         s = s[1:]
+    if s.endswith(FLAVOR_SUFFIX):          # per-player build flavor ("0.9.67-beta.10-p"): the same version as the public release it was cut from
+        s = s[:-len(FLAVOR_SUFFIX)]
     core, _, pre = s.partition("-")
     parts = core.split(".")
     if not 1 <= len(parts) <= 4 or not all(p.isdigit() for p in parts):
@@ -529,6 +532,8 @@ def cleanup_old(root=None, kind=None, retries=1, delay=0.5):
 def install(check, base=None, token=None, root=None, kind=None, client=None, log=print, progress=None):
     """Download + verify + stage + swap the update described by `check` (from check_for_update).
     → argv that relaunches the new version. Raises UpdateError; on error the install is unchanged."""
+    import plugins
+    plugins.call("update.install_guard", check)          # a plug-in may refuse (raises UpdateError)
     if check.get("status") != "available":
         raise UpdateError(check.get("message") or "no installable update")
     root = os.path.abspath(root or runtime.install_root())
@@ -540,7 +545,7 @@ def install(check, base=None, token=None, root=None, kind=None, client=None, log
     shutil.rmtree(staging, ignore_errors=True)
     os.makedirs(staging)
     try:
-        want = parse_sha256_file(client.read(check["sha_url"], 4096).decode("utf-8", "replace"), check["asset"])
+        want = check.get("sha256") or parse_sha256_file(client.read(check["sha_url"], 4096).decode("utf-8", "replace"), check["asset"])      # a plug-in update source may carry the hash itself
         archive = os.path.join(staging, check["asset"])
         log(f"[update] downloading {check['asset']} ({check['latest']})")
         got = client.download(check["asset_url"], archive, progress=progress)

@@ -15,11 +15,12 @@ import games as games_mod
 import i18n
 import rofind
 import rosefind
+import plugins
 import steam
 import worlds
 from i18n import tr
 
-ORDER = ("rose", "ro", "valve", "cstrike", "svencoop", "gearbox", "war3", "codwaw")           # first-run list order (games that have a GSVR world)
+ORDER = ("rose", "ro", "valve", "cstrike", "svencoop", "gearbox", "war3") + tuple(g.MOD for g in plugins.games() if getattr(g, "FIRSTRUN", False))      # first-run list order (games that have a GSVR world; plug-in games last)
 GOLDSRC = ("valve", "cstrike", "svencoop", "gearbox")
 
 
@@ -49,7 +50,7 @@ def detect(settings, local_view=None, rose_find=None, ro_find=None):
     hl = (settings.get("hl_root") or "").strip() or None
     try:
         gs = {g["id"]: g for g in lv(hl, (settings.get("war3_root") or "").strip() or None, (settings.get("war3_maps") or "").strip() or None, True,
-                                           codwaw_root=(settings.get("codwaw_root") or "").strip() or None)}
+                                           plugin_settings=settings)}
     except Exception:                                          # noqa: BLE001 - a broken detection must not block the first run
         gs = {}
     out = []
@@ -96,14 +97,16 @@ def how_text(how):
 
 
 def not_found_text(gid):
+    xg = plugins.game(gid)
     return tr("err.nf.rose" if gid == "rose" else "err.nf.ro" if gid == "ro" else "err.nf.war3" if gid == "war3"
-              else "err.nf.codwaw" if gid == "codwaw" else "err.nf.goldsrc",
+              else getattr(xg, "NOT_FOUND_KEY", "err.nf.goldsrc") if xg is not None else "err.nf.goldsrc",
               game=game_name(gid))
 
 
 def help_key_not_found(gid):
+    xg = plugins.game(gid)
     return ("help.nf.rose" if gid == "rose" else "help.nf.ro" if gid == "ro" else "help.nf.war3" if gid == "war3"
-            else "help.nf.codwaw" if gid == "codwaw" else "help.nf.goldsrc")
+            else getattr(xg, "HELP_KEY", "help.nf.goldsrc") if xg is not None else "help.nf.goldsrc")
 
 
 def validate_folder(gid, path):
@@ -130,12 +133,9 @@ def validate_folder(gid, path):
         if e.get("allowed") and e.get("game_root"):
             return True, e["game_root"]
         return False, tr("err.nf.war3")
-    if gid == "codwaw":
-        import codwaw
-        e = codwaw.ownership([path] if path else None)["codwaw"] if path else {}
-        if e.get("allowed") and e.get("game_root"):
-            return True, e["game_root"]
-        return False, tr("err.bad.codwaw", why=e.get("reason", "") if path else "")
+    xg = plugins.game(gid)
+    if xg is not None and hasattr(xg, "validate_folder"):
+        return xg.validate_folder(path)
     d = steam.describe_root(path) if path else {"valid": False, "reason": ""}
     if not d.get("valid"):
         return False, tr("err.bad.goldsrc", game=game_name(gid), why=d.get("reason", ""))
@@ -163,8 +163,8 @@ def apply_choices(settings, entries):
             ch["ro_install"] = e["root"]
         elif e["id"] == "war3" and e.get("picked"):
             ch["war3_root"] = e["root"]
-        elif e["id"] == "codwaw" and e.get("picked"):
-            ch["codwaw_root"] = e["root"]
+        elif plugins.game(e["id"]) is not None and e.get("picked") and getattr(plugins.game(e["id"]), "ROOT_SETTING", None):
+            ch[plugins.game(e["id"]).ROOT_SETTING] = e["root"]
         elif e["id"] in GOLDSRC and e.get("picked"):
             ch["hl_root"] = e["root"]
     settings.update(ch)
@@ -442,9 +442,11 @@ def world_rows(entries, st, running):
                 row.update(light="yellow", state=tr("ws.building", pct=pct), hint=tr("wh.building"), can_open=True)
             else:
                 row.update(light="green", state=tr("ws.ready"), hint=tr("wh.ready"), can_open=True)
-                pre = (st or {}).get("codwaw_prebuild") if key == "codwaw" else None
-                if isinstance(pre, dict) and pre.get("enabled") and not pre.get("done") and pre.get("total"):
-                    row.update(hint=codwaw_prebuild_text(st))     # cod8: playable now, the rest of the CoD packs build in the background
+                for g in plugins.games():                         # plug-in game: playable now, the rest of its packs build in the background
+                    if key == getattr(g, "WORLD", (None,))[0] and hasattr(g, "progress_hint"):
+                        hint = g.progress_hint(st)
+                        if hint:
+                            row.update(hint=hint)
         out.append(row)
     return out
 
@@ -457,31 +459,13 @@ def _num(v, kind=int):
         return kind(0)
 
 
-def codwaw_prebuild_text(st):
-    """Status tab / simple view "Call of Duty" line of the CoD background pre-build (status.json "codwaw_prebuild", companion/codprebuild.py):
-    "CoD: 12 of 35 ready (1.4 GB) - building mp_castle"; "" = no CoD install / companion without the pre-build."""
-    p = (st or {}).get("codwaw_prebuild")
-    own = st.get("ownership") if isinstance(p, dict) else None
-    if not isinstance(p, dict) or not isinstance(own, dict) or not own.get("codwaw"):
-        return ""
-    if not p.get("enabled"):
-        return tr("cod.pre_off")
-    total = _num(p.get("total"))
-    if total <= 0:
-        return ""
-    gb = "%.1f" % (_num(p.get("bytes"), float) / (1 << 30))
-    if p.get("done"):
-        return tr("cod.pre_done", b=total, gb=gb)
-    txt = tr("cod.pre_progress", a=_num(p.get("ready")), b=total, gb=gb)
-    if p.get("current"):
-        txt += tr("cod.pre_building", n=p["current"])
-    elif p.get("paused") == "world":
-        txt += tr("cod.pre_paused_world")
-    elif p.get("paused") == "live":
-        txt += tr("cod.pre_paused_live")
-    if _num(p.get("failed")):
-        txt += tr("cod.pre_failed", n=_num(p.get("failed")))
-    return txt
+def plugin_progress_lines(st):
+    """-> [(label, text)] background-build lines of the plug-in games for the Status tab / simple view (empty in a public build)"""
+    out = []
+    for g, r in plugins.each_game("progress_line", st):
+        if r:
+            out.append((tr(getattr(g, "ROW_KEY", "row.note")), r))
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- simple view: one checklist screen
@@ -490,8 +474,11 @@ def codwaw_prebuild_text(st):
 # No folder path, world id or other private detail is ever put into these texts (paths only on click / in the Advanced view).
 VRC_RUNNING_S = 180      # the newest VRChat output_log was written this recently -> VRChat counts as running
 ROW_KEYS = ("games", "vrchat", "version")
-SECOND_LABEL = {"rose": "cl.short.rose", "hl": "cl.short.hl", "cs": "cl.short.cs", "ro": "cl.short.ro", "war3": "cl.short.war3", "codwaw": "cl.short.codwaw"}
-WORLD_LABEL = {"rose": "cl.wname.rose", "hl": "cl.wname.hl", "cs": "cl.wname.cs", "ro": "cl.wname.ro", "war3": "cl.wname.war3", "codwaw": "cl.wname.codwaw"}
+SECOND_LABEL = {"rose": "cl.short.rose", "hl": "cl.short.hl", "cs": "cl.short.cs", "ro": "cl.short.ro", "war3": "cl.short.war3"}
+WORLD_LABEL = {"rose": "cl.wname.rose", "hl": "cl.wname.hl", "cs": "cl.wname.cs", "ro": "cl.wname.ro", "war3": "cl.wname.war3"}
+for _g in plugins.games():                      # plug-in worlds: their label keys (plugins.py: SECOND_LABEL / WORLD_LABEL)
+    if getattr(_g, "WORLD", None) and getattr(_g, "SECOND_LABEL", None):
+        SECOND_LABEL[_g.WORLD[0]], WORLD_LABEL[_g.WORLD[0]] = _g.SECOND_LABEL, _g.WORLD_LABEL
 
 
 def vrchat_state(log_dir, connected=False, now=None, newest_mtime=None):

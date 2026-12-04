@@ -22,6 +22,8 @@ for _st in (sys.stdout, sys.stderr):       # -I ignores PYTHONIOENCODING; Window
     except (AttributeError, ValueError):
         pass
 import runtime, updater                         # noqa: E402
+import plugins                                   # noqa: E402
+plugins.load_all(dirs=[], force=True)            # these tests describe the PUBLIC update behaviour: no plug-in hook (a private build refuses public installs)
 from version import REPO_NAME, REPO_OWNER, VERSION    # noqa: E402
 
 OWNER, NAME = REPO_OWNER, REPO_NAME
@@ -347,7 +349,7 @@ def test_channel(tmp):
     fake = FakeGitea()
     try:
         key = "source"
-        for tag, pre in (("v0.9.65", False), ("cod-waw-test-11", True), ("beta/0.9.67-beta.2", True), ("beta/0.9.67-beta.10", False)):
+        for tag, pre in (("v0.9.65", False), ("other-test-11", True), ("beta/0.9.67-beta.2", True), ("beta/0.9.67-beta.10", False)):
             data, sha = build_archive(tmp, key, updater.tag_version(tag) if tag[0] in "vb" else "0.0.0", {"companion/a.py": tag})
             publish(fake, tag, key, data, sha, prerelease=pre)
         cl = updater.Client(fake.base)

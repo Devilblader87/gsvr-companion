@@ -26,7 +26,7 @@ if _miss:
 # the W5+ engine tables and JASS compiler of w3pack_jvm.py: package tools/jvm (synced without its tests)
 JVM_FILES = sorted(f for f in os.listdir(os.path.join(TOOLS, "jvm")) if f.endswith(".py") and not f.startswith("test_"))
 COMPANION_MODULES = ["companion", "gui", "updater", "runtime", "version", "builder", "models", "prebuilt", "games", "steam",
-                     "vdf", "logwatch", "selftest_update", "war3", "mapshare", "csshare", "codwaw", "cachedir", "rose", "rosefind", "rosebuild", "ro", "rofind",
+                     "vdf", "logwatch", "selftest_update", "war3", "mapshare", "csshare", "plugins", "cachedir", "buildsched", "gamekeys", "rose", "rosefind", "rosebuild", "ro", "rofind",
                      "rose_conv_stub", "ro_conv_stub", "modules", "ed25519", "hostinfo", "i18n", "i18n_catalog", "i18n_catalog_worlds", "firstrun", "firstrun_ui", "ui_theme", "gui_sim", "tray", "updsched", "worlds", "saveio", "hl_sav"]    # --selftest runs one stub ROSE build in a child (gsvr-cli --run-rose-build)
 # w3pack.py decodes BLP (JPEG inside) with Pillow; the tools run via runpy, so PyInstaller must be told
 PILLOW_MODULES = ["PIL", "PIL.Image", "PIL.ImageChops", "PIL.JpegImagePlugin", "PIL.BlpImagePlugin",
@@ -51,20 +51,61 @@ RO_MODULES = ["ro_conv", "ro_conv.api", "ro_conv.grf", "ro_conv.rofmt", "ro_conv
 _ro_missing = [m for m in RO_MODULES if not os.path.isfile(os.path.join(COMP, *m.split(".")) + ".py") and not os.path.isfile(os.path.join(COMP, m, "__init__.py"))]
 if _ro_missing:
     raise SystemExit("gsvr.spec: ro_conv modules missing: " + ", ".join(_ro_missing))
+# Unity games (companion/unitygame.py imports UnityPy lazily inside functions, so PyInstaller cannot see it): UnityPy + native decoders + resource files.
+# Refuse to build without them - beta.9 shipped without and the CloverPit pack failed ('UnityPy is required').
+UNITY_PKGS = ["UnityPy", "texture2ddecoder", "etcpak", "astc_encoder", "brotli", "lz4", "archspec", "attrs", "fmod_toolkit", "pyfmodex", "fsspec", "tpk_ar", "TypeTreeGeneratorAPI"]
+from PyInstaller.utils.hooks import collect_all
+UNITY_DATAS, UNITY_BINARIES, UNITY_HIDDEN = [], [], []
+for _pkg in UNITY_PKGS:
+    try:
+        _d, _b, _h = collect_all(_pkg)
+    except Exception as _e:                                # noqa: BLE001
+        raise SystemExit("gsvr.spec: cannot collect %s (pip install -r companion/packaging/requirements-build.txt): %s" % (_pkg, _e))
+    UNITY_DATAS += _d; UNITY_BINARIES += _b; UNITY_HIDDEN += _h
+UNITY_HIDDEN += ["numpy"]   # lazy import in unitygame (icon renders, Alpha8 atlases); PyInstaller's own numpy hook, NOT collect_all (pulls numpy.distutils -> alias error)
+if not any(h == "UnityPy" or h.startswith("UnityPy.") for h in UNITY_HIDDEN):
+    raise SystemExit("gsvr.spec: UnityPy was not collected")
+# Per-game profiles (unitygame.PROFILE_DIR = <module dir>/unitygame_profiles = _internal/unitygame_profiles when frozen). beta.9 staging shipped without
+# them: the CloverPit pack had no PROF (lever, grid, HUD, screen layers, extra textures) and no DATA/TEXT/FONT (TypeTreeGeneratorAPI missing) -> unplayable.
+UNITY_PROFILES = [(os.path.join(COMP, "unitygame_profiles", f), "unitygame_profiles")
+                  for f in sorted(os.listdir(os.path.join(COMP, "unitygame_profiles"))) if f.endswith(".json")]
+if not any(os.path.basename(src) == "cloverpit.json" for src, _ in UNITY_PROFILES):
+    raise SystemExit("gsvr.spec: companion/unitygame_profiles/cloverpit.json missing")
+# Optional plug-in modules (companion/plugins.py): the folders of GSVR_PRIVATE_MODULES (first entry) or <repo>/private_modules are bundled as DATA
+# under _internal/private_modules/<name>/ and loaded from there at start (never as PYZ modules: a module finds its own tools/ next to its file).
+# A public build has none of them. The built tree is inspected by tools/scrub_gate.py before anything is published.
+PLUGIN_DATAS, PLUGIN_HIDDEN = [], []
+_pm = (os.environ.get("GSVR_PRIVATE_MODULES") or "").split(os.pathsep)[0] or os.path.join(ROOT, "private_modules")
+if os.path.isdir(_pm):
+    import json as _json
+    for _name in sorted(os.listdir(_pm)):
+        _mf = os.path.join(_pm, _name, "module.json")
+        if _name.startswith((".", "_")) or not os.path.isfile(_mf):
+            continue
+        with open(_mf, encoding="utf-8") as _fh:
+            PLUGIN_HIDDEN += list(_json.load(_fh).get("hidden_imports") or [])
+        for _dp, _dn, _fn in os.walk(os.path.join(_pm, _name)):
+            _dn[:] = [d for d in _dn if d not in ("__pycache__", "tests", ".git")]
+            for _f in _fn:
+                if _f.endswith((".pyc", ".pyo")) or _f == ".DS_Store" or _f.startswith("test_"):
+                    continue
+                _src = os.path.join(_dp, _f)
+                PLUGIN_DATAS.append((_src, os.path.join("private_modules", os.path.relpath(_dp, _pm))))
 ICON = os.path.join(SPEC_DIR, "gsvr.ico")                # optional: drop a gsvr.ico here
 icon = ICON if os.path.isfile(ICON) else None
 
 a = Analysis(
     [os.path.join(COMP, "gsvr_main.py")],
     pathex=[COMP, TOOLS, os.path.join(COMP, "rose_conv")],
-    binaries=[],
+    binaries=UNITY_BINARIES,
     datas=[(os.path.join(TOOLS, f), "tools") for f in TOOL_FILES] + [(os.path.join(TOOLS, "jvm", f), "tools/jvm")
                                                                     for f in JVM_FILES]
-          + [(os.path.join(TOOLS, f), "tools") for f in ("codwaw_SOURCE.txt", "nfsu2_SOURCE.txt") if os.path.isfile(os.path.join(TOOLS, f))]   # cache key of the codwaw / nfsu2 packs (codwaw.source_version)
-          + [(os.path.join(COMP, "README.md"), ".")] + ROSE_DATA + ([(ICON, ".")] if icon else []),   # gsvr.ico: tray + window icon at runtime (ui_theme.icon_path)
+          + [(os.path.join(TOOLS, f), "tools") for f in ("nfsu2_SOURCE.txt",) if os.path.isfile(os.path.join(TOOLS, f))]   # cache key of the nfsu2 packs (nfsu2.source_version)
+          + PLUGIN_DATAS
+          + [(os.path.join(COMP, "README.md"), ".")] + ROSE_DATA + UNITY_DATAS + UNITY_PROFILES + ([(ICON, ".")] if icon else []),   # gsvr.ico: tray + window icon at runtime (ui_theme.icon_path)
     hiddenimports=COMPANION_MODULES + [os.path.splitext(f)[0] for f in TOOL_FILES]
                   + ["jvm"] + ["jvm." + os.path.splitext(f)[0] for f in JVM_FILES if f != "__init__.py"] + ["tkinter", "tkinter.ttk",
-                                                                                    "tkinter.messagebox"] + PILLOW_MODULES + MUSIC_MODULES + ROSE_MODULES + RO_MODULES,
+                                                                                    "tkinter.messagebox"] + PILLOW_MODULES + MUSIC_MODULES + ROSE_MODULES + RO_MODULES + UNITY_HIDDEN + PLUGIN_HIDDEN,
     hookspath=[],
     runtime_hooks=[],
     excludes=["unittest", "pydoc_data", "test", "lib2to3", "idlelib", "ensurepip", "distutils", "setuptools", "pip"],

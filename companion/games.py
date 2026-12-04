@@ -9,7 +9,7 @@ import os
 
 import i18n
 import steam
-import codwaw
+import plugins
 import war3
 
 SETTING_HL, SETTING_W3 = "hl_root", "war3_root"
@@ -65,7 +65,7 @@ def games_section(own, war3_manual=None, war3_maps=None, nonsteam=None):
     return out
 
 
-def local_view(game_root=None, war3_root=None, war3_maps=None, scan=True, codwaw_root=None):
+def local_view(game_root=None, war3_root=None, war3_maps=None, scan=True, plugin_settings=None):
     """Same detection as the companion's rescan(), for the GUI while the companion is not running."""
     if game_root:
         own = steam.ownership_manual(game_root)
@@ -75,10 +75,8 @@ def local_view(game_root=None, war3_root=None, war3_maps=None, scan=True, codwaw
         own.update(war3.ownership(war3_root or None))
     except Exception:                                         # noqa: BLE001 - a broken install must not break the GUI
         pass
-    try:                                                      # Call of Duty: World at War (own install check, codwaw.py)
-        own.update(codwaw.ownership([codwaw_root] if codwaw_root else None))
-    except Exception:                                         # noqa: BLE001
-        pass
+    for _g, o in plugins.each_game("local_ownership", plugin_settings or {}):      # plug-in games: own install check
+        own.update(o or {})
     ns = []
     if scan and not own.get("cstrike", {}).get("allowed"):
         try:
@@ -86,7 +84,7 @@ def local_view(game_root=None, war3_root=None, war3_maps=None, scan=True, codwaw
         except Exception:                                     # noqa: BLE001
             ns = []
     games = games_section(own, war3_root or None, [war3_maps] if war3_maps else None, ns)
-    cg = codwaw.game_entry(own)
-    if cg is not None:
-        games.append(cg)
+    for _g, cg in plugins.each_game("game_entry", own):
+        if cg is not None:
+            games.append(cg)
     return games

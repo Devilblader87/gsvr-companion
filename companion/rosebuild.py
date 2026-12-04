@@ -39,7 +39,7 @@ Converter selection: `import rose_conv`; GSVR_ROSE_CONV=stub selects companion/r
 """
 import collections, datetime, glob, hashlib, importlib, json, os, re, subprocess, sys, threading, time
 
-import rose, ro
+import buildsched, rose, ro
 import runtime
 
 NO_INSTALL = "ROSE install not found: set the ROSE folder in the companion"
@@ -660,6 +660,7 @@ class Manager:
                 cur = self._run_of(name)
                 if cur:
                     cur["kind"] = "demand"                       # join the running build (background -> on-demand)
+                    buildsched.SCHED.boost("%s.%s" % (self.fl.tag, name))      # comp-scheduler: it is live priority now
                     if self.demand is not None and self.demand != name:
                         self._requeue_front(self.demand)
                     self.demand = None
@@ -1041,12 +1042,29 @@ class Manager:
         """one pack build in a child process (module doc). -> the converter's result dict. Raises ChildCancelled
         (cur["cancel"] was set: the child was terminated) or RuntimeError (the build failed)."""
         name = cur["name"]
+        S = buildsched.SCHED
+        work = None
+        if S.enabled:                       # comp-scheduler: the child waits for its turn (on-demand = live P1, queue = background of this game)
+            work = S.begin("%s.%s" % (self.fl.tag, name), game=self.fl.tag, kind=buildsched.LIVE if cur["kind"] == "demand" else buildsched.BG,
+                           pct_fn=lambda: cur["progress"] * 100.0, cancel_check=cur["cancel"].is_set)
+            if work is None:
+                raise ChildCancelled(name)
+        try:
+            return self._build_child_run(cur, install, out, work)
+        finally:
+            if work is not None:
+                S.finish(work)
+
+    def _build_child_run(self, cur, install, out, work):
+        name = cur["name"]
         try:
             proc = subprocess.Popen(child_argv(name, install, out, **self._fk), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env=self._child_env(), cwd=self.rose_dir, **child_popen_kwargs())
         except OSError as e:
             raise RuntimeError(f"could not start the {self.fl.label} build process: {e}")
         cur["pid"] = proc.pid
+        if work is not None:
+            buildsched.SCHED.attach(work, proc)
         got = {"result": None, "error": None}
         tail = collections.deque(maxlen=20)
 
@@ -1073,6 +1091,8 @@ class Manager:
                     killed = True
                     self._kill(proc)
                     break
+                if work is not None and work.state == buildsched.PAUSED:
+                    cur["last_change"] = time.monotonic()      # paused by the scheduler (a live job runs): not a stall
         finally:
             if proc.poll() is None:                     # an exception in this thread: never leave the child running
                 killed = True

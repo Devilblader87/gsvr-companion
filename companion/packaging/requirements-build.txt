@@ -8,3 +8,23 @@ pillow==13.0.0
 # an ffmpeg binary, and without that the maps simply get no music (gsvr.spec refuses to build without it so a release cannot lose the music by accident).
 miniaudio==1.73
 cffi==2.1.1
+# Unity games (companion/unitygame.py, CloverPit): UnityPy reads the player's own serialized data in-process; it is imported lazily, so PyInstaller cannot see it
+# (beta.9 shipped without it: "UnityPy is required"). texture2ddecoder / etcpak / astc_encoder_py are its native texture decoders, brotli / lz4 the bundle
+# decompressors. Same pins as the maintainer's Mac venv. gsvr.spec refuses to build without them; --selftest imports them (selftest.py).
+UnityPy==1.25.4
+texture2ddecoder==1.0.6
+etcpak==0.9.15
+astc_encoder_py==0.1.12
+brotli==1.2.0
+lz4==4.4.5
+archspec==0.2.6
+# UnityPy's own dependencies (resolved by pip on the maintainer PC 2026-12-02, pinned for reproducibility)
+attrs==26.1.0
+fmod_toolkit==0.1.3
+pyfmodex==0.7.2
+fsspec==2026.9.0
+tpk_ar==0.2.4
+# MonoBehaviour type trees from the game's Managed/*.dll (DATA / TEXT / FONT sections; without it the CloverPit pack has no game data)
+TypeTreeGeneratorAPI==0.0.10
+# numpy: unitygame prefab icon renders (reel symbols) + Alpha8 atlas fix, fmod_toolkit (lazy imports; "No module named numpy" in the frozen build)
+numpy==2.2.6

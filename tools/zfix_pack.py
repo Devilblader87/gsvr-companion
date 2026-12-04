@@ -7,16 +7,16 @@
   zfix_pack.py --version
 
 Formats (auto-detected by the magic):
-  GSV3  GoldSrc maps (tools/pack.py) and CoD WaW maps (tools/waw_mappack.py, with SMIN static model instancing)
+  GSV3  GoldSrc maps (tools/pack.py) and plug-in game maps with SMIN static model instancing
   GSN1  NFSU2 tracks / rooms (tools/nfsu2_pack.py)
-Base vs overlay per format: GSV3 world model = base, brush-entity models and CoD static model instances (posters, signs, rugs: the
+Base vs overlay per format: GSV3 world model = base, brush-entity models and static model instances (posters, signs, rugs: the
 things placed onto the world) = overlays. GSN1: world opaque (role 3) is the base layer; NFS has no texture names in the pack, so the
 material-level overlay score of tools/zfix.py decides which of two coplanar materials is the paint (road markings: nearly all of
 their area lies on asphalt; the asphalt is mostly uncovered). Additive / sky / collision meshes are never part of a pair.
 
 ZFIX tag (both formats have a tagged section directory and every loader skips unknown tags):
   "ZFIX" count = flagged vertices: int32 x 8 header {version (1), zfix.VERSION, pairs found, pairs left, dropped triangles,
-  pushed triangles, flagged vertices F, profile id (0 goldsrc 1 cod 2 nfs 3 ro 4 hub)}, then F x int32 vertex index (pack vertex
+  pushed triangles, flagged vertices F, profile id (0 goldsrc 1 statics 2 nfs 3 ro 4 hub)}, then F x int32 vertex index (pack vertex
   order, ascending) = vertices that belong only to pushed overlay triangles (a loader that knows ZFIX gives them the shader pull of
   GsvrZFix.cginc; GSN1 also sets VFLG byte 1 bit 0 on them). A pack that already has ZFIX is left alone (apply is idempotent).
 Dropped duplicates become degenerate triangles (all three indices = the first one): index counts / ranges stay valid for old loaders.
@@ -33,7 +33,7 @@ import zfix  # noqa: E402
 
 TAG = b"ZFIX"
 ZFIX_REV = 1
-PROFILE_IDS = {"goldsrc": 0, "cod": 1, "nfs": 2, "ro": 3, "hub": 4}
+PROFILE_IDS = {"goldsrc": 0, "statics": 1, "nfs": 2, "ro": 3, "hub": 4}
 INCH = 0.0254
 
 
@@ -70,7 +70,7 @@ def load_gsv3(b):
     idx.frombytes(b[idx_off:idx_off + 4 * I])
     if sys.byteorder != "little":
         pos.byteswap(); rect.byteswap(); idx.byteswap()
-    cod = TAG_CODI in secs or b"SMIN" in secs
+    statics = TAG_CODI in secs or b"SMIN" in secs
     P, T, mat, cls, src = [], [], [], [], []   # src[k] = (kind, stored vertex, record / prototype) for write-back
     slot = []                                  # per triangle: absolute index-buffer position of its first index
 
@@ -78,7 +78,7 @@ def load_gsv3(b):
 
     def matof(v):
         k = (round(rect[4 * v], 5), round(rect[4 * v + 1], 5), round(abs(rect[4 * v + 2]), 5), round(abs(rect[4 * v + 3]), 5))
-        return mats.setdefault(k, k)              # one shared tuple per material (memory: ~1M triangles on a CoD map)
+        return mats.setdefault(k, k)              # one shared tuple per material (memory: ~1M triangles on a map with many static models)
 
     # MODL records
     recs = []
@@ -149,10 +149,10 @@ def load_gsv3(b):
             for _k in range(ic // 3):
                 nodrop[t] = n_ + 1
                 t += 1
-    return dict(fmt="GSV3", P=P, T=T, mat=mat, cls=cls, src=src, nworld=nworld, nodrop=nodrop, slot=slot, cod=cod, V=V, I=I, idx_off=idx_off, secs=secs)
+    return dict(fmt="GSV3", P=P, T=T, mat=mat, cls=cls, src=src, nworld=nworld, nodrop=nodrop, slot=slot, statics=statics, V=V, I=I, idx_off=idx_off, secs=secs)
 
 
-TAG_CODI = b"CODI"
+TAG_CODI = b"CODI"      # section tag of maps with static model instances (written by a converter, read by the Unity world: the value is fixed)
 
 
 # ───────────────────────── GSN1 ─────────────────────────
@@ -224,7 +224,7 @@ def load(path):
         b = fh.read()
     if b[:4] == b"GSV3":
         m = load_gsv3(b)
-        m["profile"] = "cod" if m["cod"] else "goldsrc"
+        m["profile"] = "statics" if m["statics"] else "goldsrc"
     elif b[:4] == b"GSN1":
         m = load_gsn(b)
         m["profile"] = "nfs"
@@ -355,7 +355,7 @@ def _kinds_of(P, T, m, prof, pairs, geoms):
 
 
 def smin_dedupe(b):
-    """CoD maps place some static models twice at the same transform (same prototype, matrix equal to 1 mm). Each copy has its own
+    """Maps with static model instances place some of them twice at the same transform (same prototype, matrix equal to 1 mm). Each copy has its own
     lightmap coordinate, so the two coincide with DIFFERENT colours = flicker. -> (bytes with the later copies removed from SMIN, removed).
     The section shrinks in place (header placement count + expanded V / I + the directory size / count are rewritten; the freed
     tail stays as padding: sections are addressed by offset)."""
@@ -526,8 +526,16 @@ def main(argv=None):
             print("ZFIX-APPLY %s: already treated" % os.path.basename(a.packs[0]))
             res = {"already": True}
         else:
-            st0 = None if a.fast else lint_model(m, a.profile, 0)
-            out, st = apply_model(m, a.profile, not a.fast)
+            zfix.budget_start()
+            try:
+                ntri = len(m["T"])
+                if ntri > zfix._limit("ZFIX_MAX_TRIS", 600000):
+                    raise zfix.Budget("zfix budget: %d triangles (limit %d)" % (ntri, zfix._limit("ZFIX_MAX_TRIS", 600000)))
+                st0 = None if a.fast else lint_model(m, a.profile, 0)
+                out, st = apply_model(m, a.profile, not a.fast)
+            except (zfix.Budget, MemoryError) as ex:        # over the time / pair / memory budget: the pack stays untreated (the companion keeps the original)
+                print("ZFIX-APPLY %s: BUDGET %s - left untreated" % (os.path.basename(a.packs[0]), str(ex) or "out of memory"))
+                return 3
             st["before"] = st0["unresolved"] if st0 else None
             dst = a.out or a.packs[0]
             tmp = dst + ".zfixtmp"

@@ -35,14 +35,18 @@ def _utf8_streams():
 
 def run_converter(script, args):
     """Run tools/pack.py or tools/modelpack.py from the bundle in-process, as `python -I script args` would."""
-    tools = os.path.realpath(runtime.tools_dir())
+    import plugins
+    plugins.load_all()
+    dirs = [os.path.realpath(d) for d in runtime.converter_dirs()]
+    tools = dirs[0]
     path = os.path.realpath(script)
-    if os.path.dirname(path) != tools or os.path.basename(path) not in runtime.CONVERTERS:
-        print(f"--run-converter: only {', '.join(runtime.CONVERTERS)} from {tools} can be run (got {script})",
+    if os.path.dirname(path) not in dirs or os.path.basename(path) not in runtime.converter_names():
+        print(f"--run-converter: only {', '.join(runtime.converter_names())} from {tools} can be run (got {script})",
               file=sys.stderr)
         return 2
     sys.argv = [path] + list(args)
-    sys.path.insert(0, tools)
+    for d in reversed(dirs):
+        sys.path.insert(0, d)
     try:
         runpy.run_path(path, run_name="__main__")
     except SystemExit as e:
@@ -117,6 +121,34 @@ def rose_child_smoke(timeout=90):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def unity_smoke():
+    """frozen smoke (beta.9: the build shipped without UnityPy and the CloverPit pack failed with 'UnityPy is required'): UnityPy and its native
+    texture decoders are bundled and decode one BC1 texture block. In a source run (not frozen) a missing package only warns. Returns True when ok."""
+    ok = True
+    try:
+        import UnityPy                                    # noqa: F401
+        import texture2ddecoder, etcpak, astc_encoder, brotli, lz4.block, archspec   # noqa: F401
+        px = texture2ddecoder.decode_bc1(bytes.fromhex("ffffffff00000000"), 4, 4)      # one 4x4 BC1 block (white / black, index 0) -> 64 bytes BGRA
+        good = len(px) == 64 and px[:3] == b"\xff\xff\xff"
+        print("  %s UnityPy %s imports, texture2ddecoder decodes a BC1 block" % ("ok  " if good else "FAIL", getattr(UnityPy, "__version__", "?")))
+        ok &= good
+        from UnityPy.enums import ClassIDType             # noqa: F401  (enums + resources bundled)
+        import fmod_toolkit, PIL.Image, numpy             # noqa: F401  (audio clips / texture export / icon renders)
+        from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
+        TypeTreeGenerator("6000.2.6f2")                   # native TypeTreeGeneratorAPI loads (DATA / TEXT / FONT of the CloverPit pack)
+        import unitygame
+        prof = unitygame.load_profile("cloverpit")
+        good = bool(prof.get("lever")) and bool(prof.get("extra_textures"))
+        print("  %s TypeTreeGeneratorAPI loads, unitygame_profiles/cloverpit.json bundled (%d keys)" % ("ok  " if good else "FAIL", len(prof)))
+        ok &= good
+    except Exception as e:                                # noqa: BLE001
+        if getattr(sys, "frozen", False):
+            print("  FAIL UnityPy bundle: %r" % (e,))
+            return False
+        print("  skip UnityPy (source run, not installed: %r)" % (e,))
+    return ok
+
+
 def modules_smoke():
     """frozen smoke: the module system is bundled and its ed25519 verifier works (RFC 8032 test 1)"""
     try:
@@ -157,6 +189,36 @@ def main(argv=None):
     if argv[:1] == ["--run-ro-build"]:                   # one Ragnarok Online pack build in this child process (rosebuild.RO)
         import rosebuild
         return rosebuild.child_main(argv[1:], rosebuild.RO)
+    if argv[:1] == ["--memcap-child"]:                    # test child of --memcap-test: allocates (and touches) N MB in 64 MB steps
+        want, held = int(argv[1]), []
+        while sum(len(b) for b in held) < want << 20:
+            held.append(bytearray(b"\x01") * (64 << 20))
+        print("memcap-child: allocated %d MB without a limit" % want)
+        return 0
+    if argv[:1] == ["--memcap-test"]:                     # frozen check of the Windows Job Object cap (runtime.limit_child_memory) through the build path
+        import buildprog
+        cap, alloc = (int(argv[1]) if len(argv) > 1 else 256), (int(argv[2]) if len(argv) > 2 else 1024)
+        os.environ["GSVR_CONV_MEM_MB"] = str(cap)
+        r = buildprog.run(([runtime.cli_exe()] if runtime.FROZEN else [sys.executable, "-I", os.path.abspath(__file__)]) + ["--memcap-child", str(alloc)], 120)
+        tail = (r.stderr.strip().splitlines() or [""])[-1]
+        capped = r.returncode != 0 and "allocated" not in r.stdout
+        print("[memcap] child allocating %d MB with a %d MB cap: exit %s, %s | %s" % (alloc, cap, r.returncode,
+              "STOPPED by the cap" if capped else "NOT STOPPED", tail[:200]))
+        return 0 if capped else 1
+    if argv[:1] == ["--unity-smoke"]:                    # frozen check: UnityPy + its native decoders are inside the build
+        return 0 if unity_smoke() else 1
+    if argv[:1] == ["--build-id"]:                       # per-build id of a plug-in build ("" = plain build)
+        import plugins
+        plugins.load_all()
+        print(plugins.first("cli.build_id") or "")
+        return 0
+    if argv[:1] == ["--plugins"]:                        # which plug-in modules were loaded / skipped (diagnostics)
+        import plugins
+        plugins.load_all()
+        print("loaded:", ", ".join(plugins.LOADED) or "-")
+        for n, why in plugins.SKIPPED:
+            print("skipped: %s (%s)" % (n, why))
+        return 0
     if argv[:1] == ["--version"]:
         print(VERSION)
         return 0
@@ -172,18 +234,18 @@ def main(argv=None):
     if argv[:1] == ["--update-check"]:
         import gui, updater
         c = gui.Controller()
-        try:
-            r = updater.check_for_update(c.settings.get("update_base"), c.settings.get("update_token"),
-                                         gui.channel_prereleases(c.settings))
-        except updater.UpdateError as e:
-            print("update check failed:", e)
+        r = c.check_update()                              # the real path of the GUI: a plug-in's update source first, then the public one
+        if r is None:
+            print("update check failed:", c.update_error)
             return 1
         print(r["message"])
+        if r.get("private"):
+            print("private manifest: status=%s version=%s sha256=%s" % (r["status"], r.get("version"), (r.get("sha256") or "")[:16]))
         return 0
     import gui
     if "--selftest" in argv:
         print("[rose_conv] frozen smoke")
-        smoke = rose_smoke() and modules_smoke()
+        smoke = rose_smoke() and modules_smoke() and unity_smoke()
         rc = gui.selftest()
         return rc if smoke else (rc or 1)
     gui.run_gui()

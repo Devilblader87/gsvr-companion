@@ -78,10 +78,26 @@ class Fog(unittest.TestCase):
 
     def test_metres(self):
         a, b = atmo.fog_metres(230, 900, 1.0)
-        self.assertAlmostEqual(a, 0.23 * 48.0)
-        self.assertAlmostEqual(b, 0.9 * 48.0, msg='240 units / 5 units per cell = 48 cells, 1 m per cell')
+        self.assertAlmostEqual(a, 0.23 * 298.0)
+        self.assertAlmostEqual(b, 0.9 * 298.0, msg='(1500 - 10) units / 5 units per cell = 298 cells, 1 m per cell')
         a2, _b2 = atmo.fog_metres(230, 900, 2.0)
         self.assertAlmostEqual(a2, 2 * a)
+
+    def test_field_fog_ranges(self):
+        """docs/ro_lighting_check.md: the field fog starts far away, not 12 m in front of the camera (the neon green field)."""
+        self.assertAlmostEqual(atmo.fog_metres(250, 600, 1.0)[0], 74.5)
+        self.assertAlmostEqual(atmo.fog_metres(250, 600, 1.0)[1], 178.8)
+        self.assertAlmostEqual(atmo.fog_metres(200, 900, 1.0)[0], 59.6)
+        self.assertAlmostEqual(atmo.fog_metres(200, 900, 1.0)[1], 268.2)
+
+    def test_field_neon_at_40m(self):
+        """before / after the fix for a prt_fild08 texel: tex (110,140,70) x lm.a 128/255 at 40 m (docs/ro_lighting_check.md)."""
+        def fogf(near, far, d):
+            return max(0.0, min(1.0, (far - d) / (far - near)))
+        self.assertEqual(fogf(12.0, 28.8, 40.0), 0.0, 'the old range: only the fog colour BAFF77')
+        near, far = atmo.fog_metres(250, 600, 1.0)
+        self.assertAlmostEqual(fogf(near, far, 40.0), 1.0, msg='the client range: the albedo, no fog')
+        self.assertEqual(tuple(round(c * 128 / 255.0, 1) for c in (110, 140, 70)), (55.2, 70.3, 35.1))
 
     def test_section_from_client(self):
         with tempfile.TemporaryDirectory() as tmp:

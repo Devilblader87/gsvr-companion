@@ -312,28 +312,29 @@ class Companion(unittest.TestCase):
         import companion
         with open(os.path.join(HERE, "companion.py"), encoding="utf-8") as fh:
             src = fh.read()
-        self.assertIn("if not warm and self.nfspre is not None and codwaw.split_mod(job[0])[0] == nfsu2.MOD:\n                self.nfspre.preempt(job[0])", src)
+        self.assertIn("if not warm:\n                self.boost_same(job[0])", src)                  # comp-scheduler: boost to live priority, never cancel
+        self.assertNotIn("self.nfspre.preempt(", src)
         self.assertIn("self.nfspre.wait_same((mjob or wjob)[0], cancel=tok)", src)
         self.assertIn("st.nfspre = nfsprebuild.Prebuilder(a.cache_dir, st.nfsu2_ctx, st.nfsu2_pause_reason", src)
         self.assertIn('d["nfsu2_prebuild"] = self.nfspre.public()', src)
         self.assertIn('"--no-nfsu2-prebuild"', src)
         self.assertTrue(hasattr(companion.State, "nfsu2_pause_reason"))
 
-    def test_handle_routes_to_preempt(self):
+    def test_handle_routes_to_boost(self):
         import companion
         calls = []
         st = types.SimpleNamespace(lock=threading.Lock(), world_ok=True, models_warm_cancel=None, models_warm_mod=None, models_job=None,
-                                   models_warm_job=None, models={"state": "idle", "req": None}, seq=0, codpre=None, models_wake=threading.Event(),
-                                   nfspre=types.SimpleNamespace(preempt=lambda m: calls.append(m)), index={}, world=None, minrev_reject=lambda *a, **k: False)
+                                   models_warm_job=None, models={"state": "idle", "req": None}, seq=0, models_wake=threading.Event(),
+                                   nfspre=None, boost_same=lambda m: calls.append(m), index={}, world=None, minrev_reject=lambda *a, **k: False)
         orig = companion.log
         companion.log = lambda *_a: None
         try:
             companion.State.handle(st, "cmd", {"models": "nfsu2.car.rx7", "req": "1"})
             companion.State.handle(st, "cmd", {"models": "nfsu2.car.rx8", "req": "2", "warm": "1"})
-            companion.State.handle(st, "cmd", {"models": "codwaw.svt", "req": "3"})
+            companion.State.handle(st, "cmd", {"models": "other.svt", "req": "3"})
         finally:
             companion.log = orig
-        self.assertEqual(calls, ["nfsu2.car.rx7"])                               # live nfsu2 only (not warm, not another game)
+        self.assertEqual(calls, ["nfsu2.car.rx7", "other.svt"])                  # every live request (boost_same filters by game); never the warm one
 
 
 if __name__ == "__main__":

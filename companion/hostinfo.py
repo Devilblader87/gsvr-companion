@@ -9,9 +9,10 @@ Privacy: status.json is readable by any world, so only three ROUNDED numbers go 
 The shared HOST samples the CPU times on a small daemon thread every CPU_SAMPLE_S, so the load is that of the last few seconds even when
 the world asks only every 45 s (0.9.46 audit: a delta between two rare polls averaged the load over minutes). NaN / inf readings = unknown.
 No third-party module (psutil is not bundled): Windows GlobalMemoryStatusEx / GetSystemTimes via ctypes, Linux /proc,
-macOS sysctl hw.memsize (free / CPU unknown there: -1, the world then sizes by the total alone).
+macOS sysctl hw.memsize / hw.pagesize + vm_stat (free + inactive + speculative pages = the memory new work may use; the
+compressor's pages are not counted). A failing reader = unknown, never a broken status.json.
 """
-import math, os, sys, threading, time
+import math, os, subprocess, sys, threading, time
 
 CACHE_S = 5.0
 CPU_SAMPLE_S = 5.0
@@ -108,14 +109,41 @@ def _linux_cpu_times():
     return parse_proc_stat(_read("/proc/stat"))
 
 
+def parse_vm_stat(text, page_size=16384):
+    """macOS `vm_stat` -> available MB (free + inactive + speculative pages) or None when the free line is missing."""
+    pages = {}
+    for line in (text or "").splitlines():
+        key, sep, val = line.partition(":")
+        if not sep:
+            continue
+        val = val.strip().rstrip(".").replace(",", "")
+        if val.isdigit():
+            pages[key.strip().strip('"')] = int(val)
+    if "Pages free" not in pages:
+        return None
+    free = pages["Pages free"] + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)
+    return free * float(page_size) / 1048576.0
+
+
 def _mac_mem():
     import ctypes, ctypes.util
     lib = ctypes.CDLL(ctypes.util.find_library("c"))
-    v = ctypes.c_uint64(0)
-    n = ctypes.c_size_t(8)
-    if lib.sysctlbyname(b"hw.memsize", ctypes.byref(v), ctypes.byref(n), None, ctypes.c_size_t(0)) != 0:
+
+    def int64(name):
+        v = ctypes.c_uint64(0)
+        n = ctypes.c_size_t(8)
+        return v.value if lib.sysctlbyname(name, ctypes.byref(v), ctypes.byref(n), None, ctypes.c_size_t(0)) == 0 else None
+
+    total = int64(b"hw.memsize")
+    if total is None:
         return None
-    return v.value / 1048576.0, None
+    page = int64(b"hw.pagesize") or 4096
+    try:
+        r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        free = parse_vm_stat(r.stdout, page)
+    except (OSError, subprocess.SubprocessError):
+        free = None
+    return total / 1048576.0, free
 
 
 def cpu_pct(prev, cur):

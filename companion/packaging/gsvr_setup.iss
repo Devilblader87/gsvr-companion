@@ -5,6 +5,9 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+#ifndef BuildId
+  #define BuildId ""
+#endif
 #ifndef DistDir
   #define DistDir "..\build\dist\GSVR"
 #endif
@@ -18,6 +21,10 @@ AppName=GSVR Companion
 AppVersion={#AppVersion}
 AppVerName=GSVR Companion {#AppVersion}
 AppPublisher=GSVR (fan project)
+#if BuildId != ""
+VersionInfoDescription=GSVR Companion build #{#BuildId}
+AppComments=Build #{#BuildId}
+#endif
 AppPublisherURL=https://devilblader87.github.io/gsvr-companion/
 AppSupportURL=https://devilblader87.github.io/gsvr-companion/
 DefaultDirName={localappdata}\Programs\GSVR
@@ -53,6 +60,15 @@ Name: "{userprograms}\GSVR Companion"; Filename: "{app}\GSVR.exe"
 Name: "{userdesktop}\GSVR Companion"; Filename: "{app}\GSVR.exe"; Tasks: desktopicon
 Name: "{userstartup}\GSVR Companion"; Filename: "{app}\GSVR.exe"; Parameters: "--minimized"; Tasks: autostart
 
+[Registry]
+#if BuildId != ""
+; marker of a per-player build: a later generic installer warns / refuses before it overwrites this install
+Root: HKCU; Subkey: "Software\GSVR"; ValueType: string; ValueName: "Edition"; ValueData: "{#BuildId}"; Flags: uninsdeletevalue
+#else
+; a generic install (the user confirmed the warning below) removes the marker
+Root: HKCU; Subkey: "Software\GSVR"; ValueName: "Edition"; Flags: deletevalue
+#endif
+
 [Run]
 Filename: "{app}\GSVR.exe"; Description: "{cm:LaunchProgram,GSVR Companion}"; Flags: nowait postinstall skipifsilent
 
@@ -61,3 +77,22 @@ Filename: "{app}\GSVR.exe"; Description: "{cm:LaunchProgram,GSVR Companion}"; Fl
 Type: filesandordirs; Name: "{app}\.gsvr-update"
 Type: files; Name: "{app}\*.gsvr-old"
 Type: files; Name: "{app}\_internal\*.gsvr-old"
+
+#if BuildId == ""
+[Code]
+function InitializeSetup(): Boolean;
+var
+  Id: String;
+begin
+  Result := True;
+  if RegQueryStringValue(HKCU, 'Software\GSVR', 'Edition', Id) then
+  begin
+    if WizardSilent then
+      Result := False
+    else
+      Result := MsgBox('Auf diesem PC ist ein anderer GSVR-Build installiert (#' + Copy(Id, 1, 8) + '). ' +
+        'Diese Setup-Datei enthaelt nicht alles, was er kann, und ersetzt ihn.' + #13#10#13#10 +
+        'Trotzdem installieren?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+  end;
+end;
+#endif

@@ -31,7 +31,7 @@ What it derives (docs/city.md):
 """
 import array, math, os, struct, sys, glob, json, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import trackdata
+import trackdata, nfsu2_cache
 
 VERSION = "nfsu2city-1"
 SNAP = 8.0
@@ -325,8 +325,41 @@ def lane_polyline(g, zmap, loop, origin, lane=LANE):
 
 
 # ------------------------------------------------------------------ pack
-def build_plan(root, reg='A', tile=TILE, margin=MARGIN, routes=24, with_z=True, progress=None):
-    """-> dict with graph, tiles, routes, origin, z. root = the NFSU2 install."""
+def plan_inputs(root, reg):
+    """files the region plan reads -> [(label, path)] in a fixed order (cache key hashes their content).
+    Same lookup order as load_graph / the STREAML loop / trackdata.section_table."""
+    reg = reg.upper(); out = []
+    for base in ('TRACKS', 'tracks', 'Tracks'):
+        d = os.path.join(root, base, 'ROUTESL4R' + reg)
+        if os.path.isdir(d):
+            for f in sorted(glob.glob(os.path.join(d, 'Paths*.bin'))):
+                out.append((base + '/ROUTESL4R' + reg + '/' + os.path.basename(f), f))
+            break
+    for base in ('TRACKS', 'tracks', 'Tracks'):
+        p = os.path.join(root, base, 'STREAML4R%s.BUN' % reg)
+        if os.path.exists(p):
+            out.append((base + '/STREAML4R%s.BUN' % reg, p)); break
+    p = os.path.join(root, 'TRACKS', 'L4R%s.BUN' % reg)          # trackdata.section_table opens exactly this path
+    if os.path.exists(p):
+        out.append(('TRACKS/L4R%s.BUN' % reg, p))
+    return out
+
+
+def build_plan(root, reg='A', tile=TILE, margin=MARGIN, routes=24, with_z=True, progress=None, cache=True):
+    """-> dict with graph, tiles, routes, origin, z. root = the NFSU2 install.
+
+    The plan is identical for every streaming tile of a region, so it is cached on disk (T6): the first
+    converter process of an install computes it, every later tile process loads it (~2 s saved per tile).
+    cache=False (or $NFSU2_NO_CACHE=1) forces the full recompute."""
+    if cache and nfsu2_cache.enabled():
+        k = nfsu2_cache.key('plan', {'region': reg.upper(), 'tile': tile, 'margin': margin, 'routes': routes, 'with_z': bool(with_z)},
+                            plan_inputs(root, reg), version=nfsu2_cache.converter_version() + '/' + VERSION)
+        return nfsu2_cache.cached('plan', k, lambda: _build_plan_uncached(root, reg, tile, margin, routes, with_z, progress))
+    return _build_plan_uncached(root, reg, tile, margin, routes, with_z, progress)
+
+
+def _build_plan_uncached(root, reg='A', tile=TILE, margin=MARGIN, routes=24, with_z=True, progress=None):
+    """the full region analysis (road graph, ground z, scenery counter, traffic routes); the cache wraps this."""
     reg = reg.upper(); g, nfiles = load_graph(root, reg)
     if progress: progress('graph', 1, 1)
     xs = [p[0] for i, p in enumerate(g.nodes) if g.adj[i]]
@@ -539,6 +572,7 @@ def build_tile(root, plan, ti, out, max_px=128):
     tile is placed at Unity (0, 0, 0)). Returns the pack stats."""
     import nfsu2_pack as P
     t = plan['tiles'][ti]; route = tile_route(plan['graph'], t)
+    if P.REC is not None: P.REC.tile_plan(plan, ti)       # T2: tile edge indices + region plan hash
     pk = P.build_track(root, plan['region'].lower() + '0000', max_px, plan['margin'], far=TILE_FAR, route=route, origin=plan['origin'])
     spec = 'nfsu2.city.%s.%d' % (plan['region'].lower(), ti)
     data = P.encode(pk, spec); P.decode(data)

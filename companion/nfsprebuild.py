@@ -1,7 +1,7 @@
 """NFSU2 garage PRE-BUILD (companion nfsu2-preload): once the player's Need for Speed Underground 2 install is found, the car pack and the tune pack
 of EVERY garage car (nfsu2.GARAGE_CARS = the 29 cars of the world's car lot; ~8.7 MB (nfsu2pack-5 carlook) + ~8.5 MB each, ~500 MB in total) are built in the background, so the
 world's garage pool (GsvrNfsGaragePool: all cars in memory, car select / tuning / paint switch without a load) only ever gets cache hits.
-Stdlib only. Same rules as codprebuild.py (CoD) - and the same preemption (comp-preempt):
+Stdlib only. Same rules as the plug-in pre-builds (plugins.py) - and the same preemption (comp-preempt):
 
   * ONE build at a time, lowest priority (the converter runs with runtime.low_priority_kwargs, like every build);
   * PAUSE: no new item starts while the player is in the GSVR world of ANOTHER game or while a live request / warm request / the models slot is
@@ -24,7 +24,7 @@ status.json "nfsu2_prebuild" = public(): {enabled, ready, total, bytes, current,
 (the track pre-build below adds "tracks" to that object, and "nfsu2_track_prebuild" with its own {done, total, current})."""
 import os, threading, time
 
-import buildprog, nfsu2
+import buildprog, buildsched, nfsu2, prebuildmemo
 
 FAIL_RETRY_S = 1800.0
 IDLE_S = 2.0
@@ -120,7 +120,7 @@ class Prebuilder:
                     "stale": len([k for k in self.stale if k not in self.done])}
 
     def preempt(self, mod):
-        """a LIVE nfsu2 request for pack `mod` arrived -> "same" | "aborted" | "keep" | "idle" (see codprebuild.Prebuilder.preempt)"""
+        """a LIVE nfsu2 request for pack `mod` arrived -> "same" | "aborted" | "keep" | "idle" (see the plug-in pre-builds' preempt)"""
         mod = (mod or "").lower()
         with self.cond:
             cur, tok = self.current, self.token
@@ -183,7 +183,7 @@ class Prebuilder:
         with self.cond:
             self.current, self.token = it, tok
         try:
-            with buildprog.cancel_scope(tok):
+            with buildprog.cancel_scope(tok), buildsched.SCHED.scope(buildsched.BG, nfsu2.MOD):       # comp-scheduler: P3 in the NFSU2 world, else P4 (idle only)
                 r = pb.build(self.cache_dir, mod_of(it), entry["game_root"], log=self.log)
             with self.cond:
                 self.done[it] = int(r.get("size") or 0)
@@ -236,6 +236,35 @@ class TrackPrebuilder:
         self.stopped = 0
         self.epoch = 0                              # stop() count: a stop that lands between "no pause reason" and "build starts" still cancels
         self.pct_seen_key = self.pct_seen = self.pct_t = None
+        self.wanted = []                            # track ids the player is about to race (highlighted / selected in the garage, career stage): built first
+
+    def want(self, ident):
+        """a track id the world announced (event highlighted / selected in the garage): it goes to the front of the queue. Returns True when it was new / moved."""
+        ident = str(ident).lower()
+        if not nfsu2.TRACK_ID.match(ident):
+            return False
+        with self.cond:
+            if self.wanted[:1] == [ident]:
+                return False
+            if ident in self.wanted:
+                self.wanted.remove(ident)
+            self.wanted.insert(0, ident)
+            del self.wanted[8:]
+            self.cond.notify_all()
+        return True
+
+    def wait_same(self, mod, timeout=900.0, cancel=None):
+        """a live request for the track this pre-build converts RIGHT NOW: wait for it (then the request is a cache hit) instead of converting it a second time.
+        True = waited. A live request for any other pack does NOT touch the background build (both run)."""
+        with self.cond:
+            if self.current is None or mod_of(("track", self.current)) != mod:
+                return False
+            end = self.clock() + timeout
+            while self.current is not None and mod_of(("track", self.current)) == mod and self.clock() < end:
+                if cancel is not None and cancel.is_set():
+                    break
+                self.cond.wait(1.0)
+        return True
 
     def public(self):
         with self.cond:
@@ -278,6 +307,13 @@ class TrackPrebuilder:
         tok.cancel()
         self.log(f"nfsu2 track pre-build: {mod_of(('track', cur))} stopped ({why}), it stays first in the queue")
         return True
+
+    def _memo(self, entry, pb):
+        """FailureMemo of the converter version (prebuildmemo, shared file with the tile pre-build); None when the builder has no version"""
+        v = getattr(pb, "version", None)
+        if not v or not self.cache_dir:
+            return None
+        return prebuildmemo.memo_for(self.cache_dir, v, log=self.log)
 
     def _cached_size(self, pb, entry, ident):
         """size of the cached pack of this track (same input fingerprint + converter version), None when it must be built. A corrupt
@@ -322,7 +358,13 @@ class TrackPrebuilder:
                 del self.done[k]
             for k in [k for k in self.failed if k != "*" and k not in items]:
                 del self.failed[k]
-            todo = [it for it in items if it not in self.done and (it not in self.failed or now - self.failed[it][0] >= FAIL_RETRY_S)]
+            memo = self._memo(entry, pb)
+            for it in items:                          # failed with THIS converter version: never retried (a converter update retries once)
+                if memo is not None and memo.failed("nfsu2.track." + it) and it not in self.done:
+                    self.failed.setdefault(it, (now, memo.error("nfsu2.track." + it)))
+            todo = [it for it in items if it not in self.done and (memo is None or not memo.failed("nfsu2.track." + it))
+                    and (it not in self.failed or now - self.failed[it][0] >= FAIL_RETRY_S)]
+            todo.sort(key=lambda it: (self.wanted.index(it) if it in self.wanted else len(self.wanted)))       # stable: announced tracks first, then the catalogue order
         if not todo:
             with self.cond:
                 self.paused = None
@@ -346,11 +388,14 @@ class TrackPrebuilder:
         if stale:
             tok.cancel()
         try:
-            with buildprog.cancel_scope(tok):
+            with buildprog.cancel_scope(tok), buildsched.SCHED.scope(buildsched.BG, nfsu2.MOD):
                 r = pb.build(self.cache_dir, mod_of(("track", it)), entry["game_root"], log=self.log)
             with self.cond:
                 self.done[it] = int(r.get("size") or 0)
                 self.failed.pop(it, None)
+            memo = self._memo(entry, pb)
+            if memo is not None:
+                memo.clear("nfsu2.track." + it)
             if not r.get("cached"):
                 self.log(f"nfsu2 track pre-build: nfsu2.track.{it} ready ({r.get('size')} bytes in {r.get('seconds')} s), "
                          f"{len(self.done)} of {self.total}")
@@ -360,7 +405,9 @@ class TrackPrebuilder:
         except Exception as ex:                     # noqa: BLE001 - one broken track must not stop the others
             with self.cond:
                 self.failed[it] = (self.clock(), str(ex)[:200])
-            self.log(f"nfsu2 track pre-build: nfsu2.track.{it} failed: {ex}")
+            memo = self._memo(entry, pb)
+            if memo is None or memo.record("nfsu2.track." + it, ex):       # one log line per spec, not one per retry cycle
+                self.log(f"nfsu2 track pre-build: nfsu2.track.{it} failed: {ex} (not retried until the converter changes)")
             return "failed"
         finally:
             with self.cond:

@@ -11,7 +11,9 @@ status.json "build": [{"kind": "map"|"models"|"hologram"|"war3", "mod": "cstrike
 pct comes from the stage weights; a converter without progress lines gets a time based estimate from the previous build of the
 same key (kind|mod|name, kept in <cache-dir>/build_times.json); eta from the rate so far, or from that previous duration.
 """
-import contextlib, json, os, subprocess, threading, time
+import contextlib, json, os, signal, subprocess, threading, time
+
+import buildsched, runtime
 
 MAX_JOBS = 4
 DEFAULT_WEIGHT = 10
@@ -160,7 +162,7 @@ class Cancelled(Exception):
 
 
 class CancelToken:
-    """Abort handle of ONE background build (codprebuild item, warm models request). The thread that runs the build opens
+    """Abort handle of ONE background build (a background pre-build item, warm models request). The thread that runs the build opens
     cancel_scope(token); run() then watches the token and kills the converter when another thread calls cancel().
     pct() = progress of the running converter (0-100, None = unknown), so a nearly finished build is not thrown away."""
 
@@ -199,11 +201,28 @@ def cancel_scope(token):
 CANCEL_POLL_S = 0.25
 
 
+def _kill(p, group):
+    """kill the converter (and its bake pool when it leads its own process group)"""
+    try:
+        if group and os.name == "posix":
+            os.killpg(p.pid, signal.SIGKILL)
+        else:
+            p.kill()
+    except OSError:
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
 def run(argv, timeout, on_line=None, **popen_kw):
     """subprocess.run(capture_output, text) replacement that streams stdout lines into on_line while the child runs.
     Progress lines (@plan / @progress, when on_line returns True) are not part of the returned stdout.
     -> CompletedProcess; raises subprocess.TimeoutExpired / OSError like subprocess.run, and Cancelled when the thread's
-    cancel_scope token is cancelled (before or during the run)."""
+    cancel_scope token is cancelled (before or during the run).
+    comp-scheduler: with the central scheduler enabled (buildsched.SCHED) the run first waits for its admission (P2-P4), is registered with its
+    process once started (a better job may pause it: SIGSTOP / NtSuspendProcess, resumed later - nothing is lost) and reports its end.
+    The time spent paused does not count against `timeout`."""
     token = getattr(_tls, "token", None)
     if token is not None:
         if token.is_set():
@@ -211,8 +230,34 @@ def run(argv, timeout, on_line=None, **popen_kw):
         j = getattr(on_line, "__self__", None)
         if isinstance(j, Job):
             token.job = j
+    S = buildsched.SCHED
+    work = None
+    if S.enabled:
+        j = getattr(on_line, "__self__", None)
+        wid = buildsched.job_id(j) if isinstance(j, Job) else os.path.basename(str(argv[-1] if argv else "converter"))
+        work = S.begin(wid, game=buildsched.game_id(j.mod) if isinstance(j, Job) else None,
+                       pct_fn=(j._pct_stages if isinstance(j, Job) else None),
+                       cancel_check=token.is_set if token is not None else None)
+        if work is None:
+            raise Cancelled()
+    try:
+        return _run_child(argv, timeout, on_line, token, work, popen_kw)
+    finally:
+        if work is not None:
+            S.finish(work)
+
+
+def _run_child(argv, timeout, on_line, token, work, popen_kw):
+    S = buildsched.SCHED
+    group = False
+    if work is not None and os.name == "posix" and "start_new_session" not in popen_kw:
+        popen_kw = dict(popen_kw, start_new_session=True)       # its own process group: pausing / killing reaches the bake pool too
+        group = True
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                          errors="replace", **popen_kw)
+    runtime.limit_child_memory(p)                          # Windows: job memory cap (GSVR_CONV_MEM_MB, default 8 GB)
+    if work is not None:
+        S.attach(work, p)
     out, err = [], []
 
     def pump_out():
@@ -228,7 +273,7 @@ def run(argv, timeout, on_line=None, **popen_kw):
         t.start()
     cancelled = False
     try:
-        if token is None:
+        if token is None and work is None:
             p.wait(timeout=timeout)
         else:
             end = time.monotonic() + (timeout if timeout else 1e9)
@@ -237,15 +282,17 @@ def run(argv, timeout, on_line=None, **popen_kw):
                     p.wait(timeout=CANCEL_POLL_S)
                     break
                 except subprocess.TimeoutExpired:
-                    if token.is_set():
+                    if token is not None and token.is_set():
                         cancelled = True
-                        p.kill()
+                        _kill(p, group)
                         p.wait()
                         break
+                    if work is not None:
+                        end += S.take_paused_delta(work)
                     if time.monotonic() >= end:
                         raise
     except subprocess.TimeoutExpired:
-        p.kill()
+        _kill(p, group)
         p.wait()
         raise
     finally:

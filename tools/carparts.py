@@ -31,7 +31,8 @@ EXTRA = ['MIRROR', 'LICENSEPLATE', 'WHEELBLUR', 'PLASTICHUBCAP', 'CALLIPER', 'CA
 HASH.update({ug2geom.bhash(k): k for k in EXTRA})
 # names not found in any game string; roles inferred from the parts using them (skirts only / light housings only)
 HASH[0xa7366ae6] = 'CARSKIN'; HASH[0xf7fc7674] = 'HEADLIGHTREFLECTOR'
-EXTRA_MAT = {'MIRROR': (190, 195, 200), 'LICENSEPLATE': (225, 225, 215), 'WHEELBLUR': (30, 30, 30), 'PLASTICHUBCAP': (60, 60, 64), 'CALLIPER': (170, 30, 30), 'CALIPERDECAL': (170, 30, 30),
+EXTRA_MAT = {'MIRROR': (44, 50, 60),    # nfsu2-int10-vis: was (190, 195, 200) = a blown-out flat white block with the paint pipeline's env + ambient; the game's MIRROR is an env-mapped dark glass (night)
+              'LICENSEPLATE': (225, 225, 215), 'WHEELBLUR': (30, 30, 30), 'PLASTICHUBCAP': (60, 60, 64), 'CALLIPER': (170, 30, 30), 'CALIPERDECAL': (170, 30, 30),
              'USER_RIMS': (186, 190, 196), 'DEFAULT': (120, 120, 120), 'PEARL': (150, 150, 150), 'WHITE': (240, 240, 240)}
 
 def mat_style(name, paint):

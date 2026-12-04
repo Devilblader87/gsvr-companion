@@ -27,6 +27,9 @@ base); such overlay triangles are reported as 'pinned' and need the shader pull 
 Deterministic: every loop runs in index order, every tie breaks on indices / ids, floats are rounded before they are stored.
 """
 import math
+import os
+import sys
+import time
 
 VERSION = 1                 # bump when the classification or the push changes (pack caches key on it)
 BASE, OVERLAY, SKIP, LOD = 0, 1, 2, 3
@@ -53,8 +56,8 @@ PROFILES = {
     # tol 5 cm: the game's paint / decal layers float 1-3 cm over the road; with VRChat's near clip capped at 0.05 m a D24 depth
     # step is 3 mm at 50 m and 11 cm at 300 m, so every layer this close z-fights somewhere along a straight
     "nfs": Profile("nfs", tol=0.05, min_area=0.01, push_min=0.004, push_max=0.015, per_m=0.003),
-    # CoD: wall / floor decals, posters, layered surfaces; walking distance
-    "cod": Profile("cod", tol=0.004, min_area=0.002, push_min=0.003, push_max=0.010, per_m=0.002),
+    # maps with static model instances: wall / floor decals, posters, layered surfaces; walking distance
+    "statics": Profile("statics", tol=0.004, min_area=0.002, push_min=0.003, push_max=0.010, per_m=0.002),
     # GoldSrc: brush entities flush with the world (func_wall signs, func_illusionary overlays)
     "goldsrc": Profile("goldsrc", tol=0.003, min_area=0.002, push_min=0.002, push_max=0.008, per_m=0.002),
     # RO / ROSE ground overlays (terrain decals, plaza discs)
@@ -164,6 +167,44 @@ def overlap(P, ti, tj, gi):
     return ar, t
 
 
+class Budget(RuntimeError):
+    """the z-fighting pass ran over its time / pair / memory budget: the caller leaves the pack untreated (zfix_pack exits 3)"""
+
+
+def _limit(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+_T0 = [None]
+
+
+def budget_start():
+    _T0[0] = time.monotonic()
+
+
+def budget_check(npairs=0, where=""):
+    """raise Budget when the pass ran longer than ZFIX_MAX_SECONDS (240), found more than ZFIX_MAX_PAIRS (2 000 000) coplanar pairs, or this process's peak memory
+    went over ZFIX_MAX_MB (4096; where the resource module exists). 2026-12-02: a 277k-triangle track used 22 GB / minutes on a 32 GB PC."""
+    if _T0[0] is None:
+        _T0[0] = time.monotonic()
+    el = time.monotonic() - _T0[0]
+    if el > _limit("ZFIX_MAX_SECONDS", 240):
+        raise Budget("zfix budget: %.0f s (limit %d) %s" % (el, _limit("ZFIX_MAX_SECONDS", 240), where))
+    if npairs > _limit("ZFIX_MAX_PAIRS", 2000000):
+        raise Budget("zfix budget: %d pairs (limit %d) %s" % (npairs, _limit("ZFIX_MAX_PAIRS", 2000000), where))
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        mb = rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0
+        if mb > _limit("ZFIX_MAX_MB", 4096):
+            raise Budget("zfix budget: %d MB (limit %d) %s" % (mb, _limit("ZFIX_MAX_MB", 4096), where))
+    except ImportError:
+        pass
+
+
 def find_pairs(P, T, mat, cls, prof, geoms=None):
     """-> (pairs, geoms). pairs: sorted list of (i, j, area, separation) with i < j, same facing, coplanar within prof.tol,
     overlap >= prof.min_area and >= prof.min_frac of the smaller triangle."""
@@ -174,6 +215,8 @@ def find_pairs(P, T, mat, cls, prof, geoms=None):
         if g is None:
             continue
         n, d = g[0], g[1]
+        if not (n[0] == n[0] and n[1] == n[1] and n[2] == n[2] and d == d and abs(d) < 1.0e12):
+            continue                                     # NaN / inf geometry: left alone
         key = (int(round(n[0] * NQ)), int(round(n[1] * NQ)), int(round(n[2] * NQ)))
         buckets.setdefault(key, {}).setdefault(int(math.floor(d / D_BIN)), []).append(t)
     pairs = []
@@ -187,6 +230,7 @@ def find_pairs(P, T, mat, cls, prof, geoms=None):
             if len(group) < 2:
                 continue
             _pairs_in_group(P, T, geoms, group, set(dmap[db]), prof, pairs)
+            budget_check(len(pairs), "find_pairs")
     pairs = sorted(set(pairs))
     return pairs, geoms
 
@@ -204,16 +248,26 @@ def _pairs_in_group(P, T, geoms, group, home, prof, out):
         x0, x1 = min(a[o0], b[o0], c[o0]), max(a[o0], b[o0], c[o0])
         y0, y1 = min(a[o1], b[o1], c[o1]), max(a[o1], b[o1], c[o1])
         ext = max(x1 - x0, y1 - y0)
+        if not (ext == ext and ext < 1.0e6 and abs(x0) < 1.0e9 and abs(y0) < 1.0e9):
+            continue                                     # NaN / inf / garbage coordinates: no grid cell range (a 1e9 m box once asked for billions of cells = tens of GB)
         lvl = 0
         while base * (1 << lvl) < ext and lvl < 20:
             lvl += 1
-        boxes[t] = (x0, x1, y0, y1, lvl)
         cs = base * (1 << lvl)
-        for gx in range(int(math.floor(x0 / cs)), int(math.floor(x1 / cs)) + 1):
-            for gy in range(int(math.floor(y0 / cs)), int(math.floor(y1 / cs)) + 1):
+        gx0, gx1 = int(math.floor(x0 / cs)), int(math.floor(x1 / cs))
+        gy0, gy1 = int(math.floor(y0 / cs)), int(math.floor(y1 / cs))
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+            continue                                     # cannot happen below level 20 for a sane box (<= 2 x 2 cells); bounded anyway
+        boxes[t] = (x0, x1, y0, y1, lvl)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
                 grid.setdefault((lvl, gx, gy), []).append(t)
     levels = sorted({b[4] for b in boxes.values()})
-    for t in group:
+    for k, t in enumerate(group):
+        if (k & 1023) == 0:
+            budget_check(len(out), "group of %d" % len(group))
+        if t not in boxes:
+            continue
         x0, x1, y0, y1, lt = boxes[t]
         seen = set()
         for lvl in levels:

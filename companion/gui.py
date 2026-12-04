@@ -21,7 +21,7 @@ import collections, json, os, queue, shutil, socket, subprocess, sys, threading,
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                                            # -I drops the script dir from sys.path
-import cachedir, companion, firstrun, firstrun_ui, games, tray as tray_mod, i18n, ui_theme, logwatch, modules, rofind, rosefind, runtime, steam, updater, updsched, worlds                                 # noqa: E402  (PORT_CANDIDATES, APP, default cache)
+import cachedir, companion, firstrun, firstrun_ui, games, plugins, tray as tray_mod, i18n, ui_theme, logwatch, modules, rofind, rosefind, runtime, steam, updater, updsched, worlds                                 # noqa: E402  (PORT_CANDIDATES, APP, default cache)
 from i18n import tr                                                                   # noqa: E402
 import worlds as worlds_mod                                                          # noqa: E402  (argv: the local name worlds is the settings string)
 from version import DEFAULT_UPDATE_BASE, REPO_NAME, REPO_OWNER, VERSION                    # noqa: E402
@@ -32,13 +32,15 @@ NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0          # CREATE_NO_WI
 STATUS_TIMEOUT_S = 3.0      # status.json poll timeout (was 1 s: a busy companion flipped the headline to "Starting")
 GIL_SWITCH_S = 0.001        # GUI process: hand the GIL back to the Tk thread quickly (see run_gui)
 STATUS_MISSES_MAX = 3       # this many failed polls in a row before the last good status is dropped ("Starting")
-DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "", "codwaw_root": "",
+DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "",
                     "relay_url": "https://w3relay.heimserver.me", "map_autodownload": "on",
                     "update_base": DEFAULT_UPDATE_BASE, "update_token": "",
                     "auto_update_check": True, "tray_hint_shown": False, "channel": "stable", "auto_start": True,
                     "cache_dir": "", "rose_install": "", "ro_install": "", "vrchat_log_dir": "",
                     "lang": "auto", "first_run_done": False, "view": "simple",
-                    "codwaw_prebuild": True}                                                           # cod8: CoD background pre-build                             # "" = default cache folder
+                    }                                                                                                  # cache_dir "" = default cache folder
+plugins.load_all()
+DEFAULT_SETTINGS.update(plugins.settings_defaults())      # settings of plug-in games (none in a public build)
 CHANNELS = ("stable", "beta")      # 0.9.67: update channel; beta = also pre-releases (test builds v<core>-beta.N for new games)
 # "channel" replaced the "prereleases" checkbox (0.9.67). Without a saved "channel" the channel follows the installed build: a pre-release
 # build (0.9.67-beta.1, installed from GSVR-Setup-beta.exe) starts on beta, a regular build on stable; an old checkbox that was explicitly
@@ -49,6 +51,12 @@ CHANNELS = ("stable", "beta")      # 0.9.67: update channel; beta = also pre-rel
 def channel_prereleases(settings):
     """True = the beta channel (pre-releases included in the update check)"""
     return settings.get("channel") == "beta"
+
+
+def about_suffix():
+    """" · <label>" from a plug-in (about.label hook), "" in a public build"""
+    lbl = plugins.first("about.label")
+    return (" · " + lbl) if lbl else ""
 
 
 def migrate_channel(saved, settings, version=VERSION):
@@ -240,11 +248,8 @@ class Controller:
             v = self.settings.get(key, "").strip()
             if v:
                 a += [flag, v]
-        cw = self.settings.get("codwaw_root", "").strip()           # Call of Duty: World at War: own install folder (empty = auto-detect)
-        if cw:
-            a += ["--codwaw-root", cw]
-        if not self.settings.get("codwaw_prebuild", True):            # cod8: CoD pre-build off (Settings tab)
-            a += ["--no-codwaw-prebuild"]
+        for _g, extra in plugins.each_game("gui_args", self.settings):      # plug-in games: their command line options (plugins.py)
+            a += list(extra or [])
         vlog = self.settings.get("vrchat_log_dir", "").strip()      # VRChat log folder override (Linux/Proton); empty = auto-detect
         if vlog:
             a += ["--vrchat-log-dir", vlog]
@@ -340,18 +345,29 @@ class Controller:
         return True
 
     # ---- update (Gitea release feed, see updater.py) ----
-    def _client(self):
+    def _client(self, private=False):
+        if private:
+            c = plugins.first("update.client", self)         # a plug-in's own update source (None: not configured)
+            if c is not None:
+                return c
         return updater.Client(self.settings.get("update_base") or DEFAULT_UPDATE_BASE,
                               self.settings.get("update_token") or None)
 
     def check_update(self, quiet=False):
         """→ updater result dict (status available/current/no-asset/none) or None on error (logged)."""
+        r = None
         try:
-            r = updater.check_for_update(prereleases=channel_prereleases(self.settings), client=self._client())
+            r = plugins.first("update.check", self)          # a plug-in's own update source first (None: use the public one)
+        except updater.UpdateError as e:
+            self.log("[update] plug-in update source: %s - using the public channel" % e)
+        try:
+            if r is None:
+                r = updater.check_for_update(prereleases=channel_prereleases(self.settings), client=self._client())
         except updater.UpdateError as e:
             self.update_info, self.update_error = None, str(e)
             self.log("[update] check failed: %s" % e)
             return None
+        r = plugins.apply("update.result", r)
         self.update_info, self.update_error = r, None
         if not quiet or r["status"] != "current":
             self.log("[update] " + r["message"])
@@ -366,7 +382,7 @@ class Controller:
         was_running = self.running()
         self.stop()
         try:
-            argv = updater.install(info, root=root, kind=kind, client=self._client(),
+            argv = updater.install(info, root=root, kind=kind, client=self._client(bool(info.get("private"))),
                                    log=self.log, progress=progress)
         except updater.UpdateError as e:
             self.update_error = str(e)
@@ -381,7 +397,8 @@ class Controller:
     @staticmethod
     def game_setting(game_id):
         """Setting behind a game's folder: war3_root for Warcraft III, hl_root (one GoldSrc folder) for everything else."""
-        return "war3_root" if game_id == "war3" else "codwaw_root" if game_id == "codwaw" else "hl_root"
+        xg = plugins.game(game_id)
+        return "war3_root" if game_id == "war3" else getattr(xg, "ROOT_SETTING", "hl_root") if xg is not None else "hl_root"
 
     def set_game_folder(self, game_id, path):
         key = self.game_setting(game_id)
@@ -402,11 +419,12 @@ class Controller:
         if st and st.get("games"):
             return st["games"], True
         key = (self.settings.get("hl_root", ""), self.settings.get("war3_root", ""), self.settings.get("war3_maps", ""),
-               self.settings.get("codwaw_root", ""))
+               repr(sorted((k, str(v)) for k, v in self.settings.items() if k in plugins.settings_defaults())))
         cache = getattr(self, "_games_cache", None)
         if not cache or cache[0] != key or time.monotonic() - cache[1] > 20:
             try:
-                g = games.local_view(key[0].strip() or None, key[1].strip() or None, key[2].strip() or None, codwaw_root=key[3].strip() or None)
+                plugins.call("log_dir", (self.settings.get("vrchat_log_dir") or "").strip() or None)
+                g = games.local_view(key[0].strip() or None, key[1].strip() or None, key[2].strip() or None, plugin_settings=self.settings)
             except Exception as e:                                  # noqa: BLE001 - never break the GUI poll
                 self.log("[gui] local game detection failed: %s" % e)
                 g = []
@@ -704,11 +722,6 @@ def rose_status_text(st):
     return where + (" — " + prog if prog else "")
 
 
-def codwaw_prebuild_text(st):
-    """Status tab "Call of Duty" line of the CoD background pre-build (firstrun.codwaw_prebuild_text)."""
-    return firstrun.codwaw_prebuild_text(st)
-
-
 def status_rows(st, foreign=()):
     """status.json → [(label, value)] for the Status tab (foreign = candidate ports used by other programs)."""
     notes = [(tr("row.note"), tr("v.foreign_port", p=p)) for p in sorted(foreign)]
@@ -730,9 +743,7 @@ def status_rows(st, foreign=()):
     rose_txt = rose_status_text(st)
     if rose_txt:
         rows.insert(3, (tr("row.rose"), rose_txt))
-    cod_txt = codwaw_prebuild_text(st)
-    if cod_txt:
-        rows.append((tr("row.codwaw"), cod_txt))
+    rows.extend(firstrun.plugin_progress_lines(st))                 # plug-in games: their background-build lines
     if st.get("log") is False:
         rows.append((tr("row.note"), tr("v.no_log")))
     elif st.get("log_ok") is False:
@@ -985,7 +996,7 @@ def run_gui(sim=None):
               foreground=MUTED).grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
     st_upd = ttk.Frame(st_tab)                               # always visible (the Settings tab can be taller than the window)
     st_upd.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
-    ttk.Label(st_upd, text=tr("m.version", v=VERSION), foreground=MUTED).pack(side="left", padx=(0, 10))
+    ttk.Label(st_upd, text=tr("m.version", v=VERSION) + about_suffix(), foreground=MUTED).pack(side="left", padx=(0, 10))
     st_btn_check = ttk.Button(st_upd, text=tr("m.check_updates"), command=lambda: check_now())
     st_btn_check.pack(side="left")
     st_tab.columnconfigure(0, weight=1)
@@ -1298,7 +1309,7 @@ def run_gui(sim=None):
     token_var = tk.StringVar(value=c.settings.get("update_token", ""))
     auto_var = tk.BooleanVar(value=bool(c.settings.get("auto_update_check", True)))
     chan_var = tk.StringVar(value=c.settings.get("channel") if c.settings.get("channel") in CHANNELS else "stable")
-    codpre_var = tk.BooleanVar(value=bool(c.settings.get("codwaw_prebuild", True)))
+    xbool = [(k, lbl, tk.BooleanVar(value=bool(c.settings.get(k, dflt)))) for g in plugins.games() for k, lbl, dflt in getattr(g, "SETTINGS_BOOLS", ())]   # plug-in checkboxes
     war3_var = tk.StringVar(value=c.settings.get("war3_root", ""))
     w3maps_var = tk.StringVar(value=c.settings.get("war3_maps", ""))
     hl_var = tk.StringVar(value=c.settings.get("hl_root", ""))
@@ -1494,7 +1505,10 @@ def run_gui(sim=None):
     for val, label in (("stable", tr("s.channel_stable")), ("beta", tr("s.channel_beta"))):
         ttk.Radiobutton(chf, text=label, value=val, variable=chan_var).pack(side="left", padx=(6, 0))
     ttk.Label(chf, text=tr("s.channel_hint"), foreground=MUTED).pack(side="left", padx=(10, 0))
-    ttk.Checkbutton(se, text=tr("s.cod_prebuild"), variable=codpre_var).grid(row=r + 2, column=0, columnspan=3, sticky="w")
+    xf = ttk.Frame(se)
+    xf.grid(row=r + 2, column=0, columnspan=3, sticky="w")
+    for _k, _lbl, _var in xbool:
+        ttk.Checkbutton(xf, text=tr(_lbl), variable=_var).pack(anchor="w")
     r += 1
     ttk.Label(se, text=tr("s.cache")).grid(row=r + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
     cf = ttk.Frame(se)
@@ -1515,7 +1529,7 @@ def run_gui(sim=None):
     upd_lbl = ttk.Label(se, text="", foreground=MUTED, wraplength=640, justify="left")
     upd_lbl.grid(row=r + 5, column=0, columnspan=3, sticky="w", pady=(8, 0))
     ttk.Label(se, text="Version %s · %s install (%s) · %s" % (VERSION, runtime.install_kind(), updater.platform_key(),
-                                                              runtime.install_root()),
+                                                              runtime.install_root()) + about_suffix(),
               foreground=MUTED).grid(row=r + 6, column=0, columnspan=3, sticky="w", pady=(12, 0))
     se.columnconfigure(0, weight=1)
 
@@ -1541,7 +1555,7 @@ def run_gui(sim=None):
                           war3_maps=w3maps_var.get().strip(), relay_url=relay_var.get().strip(),
                           map_autodownload=dl_var.get() if dl_var.get() in ("on", "ask", "off") else "on", update_base=base_var.get().strip(),
                           update_token=token_var.get().strip(), auto_update_check=bool(auto_var.get()),
-                          channel=chan_var.get() if chan_var.get() in CHANNELS else "stable", codwaw_prebuild=bool(codpre_var.get()))
+                          channel=chan_var.get() if chan_var.get() in CHANNELS else "stable", **{k: bool(v.get()) for k, _l, v in xbool})
         try:
             c.save_settings()
         except OSError as e:

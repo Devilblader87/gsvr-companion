@@ -24,7 +24,7 @@ CHROME / HEADLIGHTREFLECTOR have 0 diffuse, PEARL1 shifts blue (grazing) -> red 
 REGPAINT* ~0.05, PEARL* ~0.07); f9 = specular power; f18 = envmap power, f19 = envmap min, f23 = envmap range (CHROME 1.14 / 1.08, RUBBER 0 / 0,
 MOLDINGS 0.33 / 0, metallic paint 0.37 / 0.11, gloss paint 0.39 / 0.62); f20-22 / f24-26 = envmap colour (min / max)."""
 import struct
-import tpk
+import tpk, vinyls
 from bchunk import walk
 from ug2geom import bhash
 
@@ -58,6 +58,7 @@ class CarTextures:
             for t in src:
                 if 'pix' in t and t.get('name') is not None and t['key'] not in self.by: self.by[t['key']] = t
         self.skin_slots = {bhash(self.car + '_SKIN1'), bhash(self.car + '_SKIN1B')}
+        self.vinyl = None                 # nfsu2pack-13: (vinyls.VinylPack, style parts, colours) set by build_car
 
     @classmethod
     def load(cls, root, car, find_dir, globalb=None):
@@ -76,7 +77,7 @@ class CarTextures:
 
     def key_for(self, slot, mat):
         """texture key of a submesh (slot hash, material name) -> TPK key, SKIN, or None (untextured)."""
-        if mat == 'CARSKIN' or slot in self.skin_slots: return SKIN if self.named(self.car + '_DOORLINE') else None
+        if mat == 'CARSKIN' or slot in self.skin_slots: return SKIN if (self.named(self.car + '_DOORLINE') or self.vinyl) else None
         if slot in UNUSED: return None
         if slot in LIGHT_HASH:
             fmt = LIGHT_HASH[slot]
@@ -99,13 +100,24 @@ class CarTextures:
         return t['w'], t['h'], px
 
     def skin(self):
-        """DOORLINE overlay: rgb = detail art, a = detail coverage; panel lines of DOORLINE_MASK as black with up to LINE_MAX coverage."""
+        """Composited skin overlay in the DOORLINE layout: DOORLINE detail art / panel lines over the selected vinyl (paint is the
+        vertex colour behind this overlay). Without DOORLINE the vinyl is baked into a transparent 512 x 512 layer."""
         d = self.named(self.car + '_DOORLINE')
-        w, h = d['w'], d['h']
-        px = bytearray(tpk.to_rgba(d))
-        m = self.named(self.car + '_DOORLINE_MASK')
-        mp = tpk.to_rgba(m) if m and m['w'] == w and m['h'] == h else None
-        return w, h, skin_overlay(px, mp)
+        if d is not None:
+            w, h = d['w'], d['h']
+            px = bytearray(tpk.to_rgba(d))
+            m = self.named(self.car + '_DOORLINE_MASK')
+            mp = tpk.to_rgba(m) if m and m['w'] == w and m['h'] == h else None
+            px = skin_overlay(px, mp)
+        else:
+            w = h = vinyls.SKIN_PX
+            px = bytearray(w * h * 4)
+            mp = None
+        if self.vinyl is not None:
+            pack, parts, colours = self.vinyl
+            v = vinyls.bake(pack, parts, colours, w, h, stop=mp[0::4] if mp else None)
+            px = vinyls.composite(v, px)          # vinyl, then DOORLINE details / panel lines on top (the game's order)
+        return w, h, px
 
 
 def skin_base(px):

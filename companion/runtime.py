@@ -18,7 +18,18 @@ WIN = sys.platform == "win32"
 EXE_SUFFIX = ".exe" if WIN else ""
 GUI_EXE = "GSVR" + EXE_SUFFIX
 CLI_EXE = "gsvr-cli" + EXE_SUFFIX
-CONVERTERS = ("pack.py", "modelpack.py", "w3pack.py", "previewpack.py", "codwaw_pack.py", "waw_mappack.py", "nfsu2_pack.py", "nfsu2_sound.py", "nfsu2_art.py", "nfsu2_music.py", "nfsu2_career.py")          # the only scripts --run-converter will execute
+CONVERTERS = ("pack.py", "modelpack.py", "w3pack.py", "previewpack.py", "zfix_pack.py", "nfsu2_pack.py", "nfsu2_sound.py", "nfsu2_art.py", "nfsu2_music.py", "nfsu2_career.py")          # the only scripts --run-converter will execute
+
+
+def converter_dirs():
+    """folders --run-converter may run scripts from: the core tools/ + the tools/ of loaded plug-in modules (plugins.py)"""
+    import plugins
+    return (tools_dir(),) + plugins.converter_dirs()
+
+
+def converter_names():
+    import plugins
+    return CONVERTERS + plugins.converters()
 
 
 def install_root():
@@ -105,6 +116,63 @@ def build_env(base=None):
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         env[k] = str(BUILD_THREADS)
     return env
+
+
+CONV_MEM_MB_DEFAULT = 8192      # a converter child (pack build / zfix pass) may use this much memory in total (2026-12-02: a zfix pass on a 277k-triangle track took 22 GB working set on a 32 GB PC)
+
+
+def conv_mem_limit_mb():
+    """memory cap of one converter child in MB (env GSVR_CONV_MEM_MB, 0 = no cap)"""
+    try:
+        return max(0, int(os.environ.get("GSVR_CONV_MEM_MB", CONV_MEM_MB_DEFAULT)))
+    except ValueError:
+        return CONV_MEM_MB_DEFAULT
+
+
+def limit_child_memory(proc, mb=None):
+    """Windows: put the started child into a Job Object with a job memory limit (+ kill on close): allocations past the cap fail inside the child
+    (MemoryError) instead of the PC running out of memory. Other platforms / any error: no cap, False. The job handle lives as long as proc.
+    Call right after Popen (the child has not allocated anything yet)."""
+    mb = conv_mem_limit_mb() if mb is None else mb
+    if sys.platform != "win32" or not mb or proc is None:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IOC(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("a", "b", "c", "d", "e", "f")]
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong), ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t), ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("Basic", BASIC), ("Io", IOC), ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return False
+        info = EXT()
+        info.Basic.LimitFlags = 0x200 | 0x2000          # JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.JobMemoryLimit = int(mb) * 1024 * 1024
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            return False
+        if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+            k32.CloseHandle(job)
+            return False
+        proc._gsvr_job = job                            # keep the handle open: closing it kills the child
+        return True
+    except Exception:                                   # noqa: BLE001 - never break a build because the cap could not be set
+        return False
 
 
 def low_priority_kwargs():

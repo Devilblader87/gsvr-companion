@@ -3,13 +3,14 @@
 Run: python3 -I companion/test_nfsu2.py
   unit: vendored converter == tools/nfsu2_SOURCE.txt (+ bundled by the frozen build, --run-converter whitelist), install detection (manual root,
         registry key, default folder, case-insensitive files), ownership / index / GAME-FOLDERS row, pack specs (untrusted request text),
-        converter command lines, GSN1 validation, cache (hit without a converter run, prune)
+        converter command lines, GSN1 validation, cache (hit without a converter run, prune), city tile prebuild plan/steps
+        (GSC1 nearest-origin order, one tile per step, failure streak, own TILE_KEEP prune group)
   real converter on a SYNTHETIC install: tools/nfsu2_pack.py builds a car pack from a generated GLOBALB physics record + GEOMETRY.BIN
   live: a companion on 127.0.0.1 with a fake install + fake converter: ownership nfsu2 true, models=nfsu2.car.350z -> /pack/models.bin
-        byte-identical, a bad spec is refused before any converter run, cache hit on the second request.
+        byte-identical, a bad spec is refused before any converter run, cache hit on the second request, status.json tile prebuild key.
 No game files (synthetic data only), no network beyond 127.0.0.1.
 """
-import array, hashlib, json, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time, unittest, urllib.request
+import array, hashlib, json, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time, types, unittest, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -41,6 +42,22 @@ def tiny_pack(kind=1):
 
 def ch(cid, payload):
     return struct.pack("<II", cid, len(payload)) + payload
+
+
+def gsc1(tiles):
+    """minimal valid GSC1 index for tile_prebuild_order: tiles = [(id, minx, minz, maxx, maxz)] (TILE record layout of nfsu2_city.encode)."""
+    name = b"A\ngsc1-test"
+    city = struct.pack("<16f", 0.0, 0.0, 0.0, 500.0, 80.0, 8.0, 2.4, 450.0, float(len(tiles)), 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0)
+    rec = b"".join(struct.pack("<ii4f2f2i", tid, 0, x0, z0, x1, z1, 0.0, 0.0, 0, 0) for tid, x0, z0, x1, z1 in tiles)
+    secs = [(b"NAME", name, len(name)), (b"CITY", city, 16), (b"TILE", rec, len(tiles))]
+    n = len(secs)
+    off = 32 + 16 * n
+    head = struct.pack("<4s7i", b"GSC1", 1, 10, n, 32, 0, 0, 0)
+    body, dr = bytearray(), bytearray()
+    for tag, data, cnt in secs:
+        dr += struct.pack("<4s3i", tag, off + len(body), len(data), cnt)
+        body += data + b"\0" * ((-len(data)) % 4)
+    return head + bytes(dr) + bytes(body)
 
 
 def bhash(s):
@@ -116,6 +133,85 @@ class Vendored(unittest.TestCase):
                            capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stdout.strip(), r"^nfsu2pack-\d+-r\d+$")
+
+    def test_vb_filler_keeps_first_0x11_vertex_byte(self):
+        """a4023 / a4083: the 0x134B01 body starts with 4 + 16 k bytes of 0x11 filler; the first vertex byte may also
+        be 0x11 (TRN_*_CHOP_*). The old strip11 ate 53 bytes (whole vertices) and the stride fallback decoded garbage
+        coordinates for the rest, which later exploded the 8 m grid in synthetic_ground / zfix. Synthetic leaf here."""
+        sys.path.insert(0, TOOLS)
+        import ug2geom
+        x0 = struct.unpack("<f", b"\x11\x17\x98\xc4")[0]                  # first x byte = 0x11 (would be stripped)
+        v = [struct.pack("<3f3fI2f", x0 + i, 309.0 + i, 10.5 + i, 0.0, 1.0, 0.0, 0xFFFFFFFF, 0.0, 0.0) for i in range(3)]
+        p = {"vb": b"\x11" * 52 + b"".join(v), "idx": (0, 1, 2)}
+        ug2geom._decode_verts(p)
+        self.assertEqual((p["skip"], p["stride"], len(p["verts"])), (52, 36, 3))
+        self.assertAlmostEqual(p["verts"][0][0], x0, places=4)
+        self.assertTrue(all(abs(c) < 1e6 for vert in p["verts"] for c in vert[:3]))
+        # the normal case: 4 filler bytes, first data byte not 0x11
+        w = [struct.pack("<3fI2f", 1.0 + i, 2.0, 3.0, 0, 0.0, 0.0) for i in range(3)]
+        q = {"vb": b"\x11" * 4 + b"".join(w), "idx": (0, 1, 2)}
+        ug2geom._decode_verts(q)
+        self.assertEqual((q["skip"], q["stride"], len(q["verts"])), (4, 24, 3))
+        self.assertAlmostEqual(q["verts"][0][0], 1.0, places=6)
+
+
+class GridBounds(unittest.TestCase):
+    def test_corrupt_triangle_is_not_rasterised(self):
+        """synthetic_ground / GroundGrid: a 1e31 m vertex box goes to the small `big` list instead of filling the 8 m
+        grid (a4023 / a4083: >600 s in that loop). Synthetic data only."""
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+        self.assertEqual(N._box_cells((0, 1), (0, 1), 8), (0, 0, 0, 0))
+        self.assertIsNone(N._box_cells((0, 1e31), (0, 1), 8))
+        self.assertIsNone(N._box_cells((float("nan"), 1), (0, 1), 8))
+        part = {"name": "TRN_ROAD_TEST", "verts": [(0.0, 0.0, 0.0), (1e31, 0.0, 0.0), (0.0, 0.0, 1e31)],
+                "idx": (0, 1, 2), "subs": [(3, 0, 0, 0)], "subflags": [0x40]}
+        t0 = time.monotonic()
+        out, missing = N.synthetic_ground([part], [(0.0, 0.0, 0.0), (20.0, 0.0, 0.0)], False, [])
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertGreater(missing, 0)
+        g = N.GroundGrid([(0, [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)]),
+                          (0, [(0.0, 0.0, 0.0), (1e31, 0.0, 0.0), (0.0, 0.0, 1e31)])])
+        self.assertEqual(len(g.big), 1)
+        self.assertTrue(any(q[1][0] == 1e31 for _f, q in g.near(0.5, 0.5)))
+
+
+class FrozenPostSteps(unittest.TestCase):
+    def test_zfix_pass_is_runnable_frozen(self):
+        """the z-fighting post-pass of every pack build goes through `gsvr-cli --run-converter tools/zfix_pack.py` in the frozen build: it must be on the allow list
+        (beta.8 refused it after every nfsu2 build: 'only pack.py, ... can be run')"""
+        import builder
+        self.assertIn(builder.ZFIX_SCRIPT, runtime.CONVERTERS)
+        for sc in (nfsu2.CONVERTER, nfsu2.CAREER_CONVERTER):
+            self.assertIn(sc, runtime.CONVERTERS)
+
+    def test_zfix_postpass_validates_gsn1_with_the_gsn1_checker(self):
+        """beta.9: a treated NFS pack was checked with the GSV3 validator ('treated pack rejected (bad magic b'GSN1')'); the NFSU2 builder passes
+        its own validator, and a pack the check rejects is rolled back to the untreated bytes"""
+        import builder
+        d = tempfile.mkdtemp(prefix="zfixpp")
+        try:
+            tools = os.path.join(d, "tools"); os.makedirs(tools)
+            for fn, body in (("zfix.py", "#\n"), ("zfix_pack.py", "import sys\nopen(sys.argv[2],'ab').write(b'T')\nprint('treated')\n")):
+                with open(os.path.join(tools, fn), "w") as fh:
+                    fh.write(body)
+            pk = os.path.join(d, "x.gsn")
+            with open(pk, "wb") as fh:
+                fh.write(b"GSN1" + b"\0" * 40)
+            logs = []
+            ok = builder.zfix_postpass(pk, tools, sys.executable, False, logs.append, 60, validate=lambda p: 1)
+            self.assertTrue(ok, logs)
+            self.assertEqual(open(pk, "rb").read()[-1:], b"T")
+            self.assertFalse(os.path.exists(pk + ".prezfix"))
+            with open(pk, "wb") as fh:
+                fh.write(b"GSN1" + b"\0" * 40)
+            def bad(p):
+                raise RuntimeError("nope")
+            self.assertFalse(builder.zfix_postpass(pk, tools, sys.executable, False, logs.append, 60, validate=bad))
+            self.assertEqual(open(pk, "rb").read(), b"GSN1" + b"\0" * 40)      # rolled back
+            self.assertFalse(os.path.exists(pk + ".prezfix"))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class Installs(unittest.TestCase):
@@ -202,7 +298,7 @@ class Packs(unittest.TestCase):
             with self.assertRaises(RuntimeError, msg=bad):
                 nfsu2.parse_spec(bad)
         for bad in ("nfsu2", "nfsu2.car", "nfsu2.car.../x", "nfsu2.car.a b", "nfsu2.room.evil", "nfsu2.track.z4301", "nfsu2.track.c43011",
-                    "nfsu2.boat.x", "codwaw.car.x", "nfsu2.car." + "a" * 17):
+                    "nfsu2.boat.x", "other.car.x", "nfsu2.car." + "a" * 17):
             with self.assertRaises(RuntimeError, msg=bad):
                 nfsu2.parse_spec(bad)
 
@@ -406,6 +502,163 @@ class Packs(unittest.TestCase):
         left = [f for f in os.listdir(cache) if f.endswith(".gsn")]
         self.assertEqual(len(left), nfsu2.KEEP)
 
+    def test_tile_prebuild_order(self):
+        """nfsu2.TilePrebuild plan: GSC1 TILE records -> nfsu2.tile.<region><id>, nearest the city origin first (lower id on a tie),
+        capped by max_tiles; a non-GSC1 / TILE-less / truncated index is refused."""
+        data = gsc1([(7, -10, -10, 0, 0), (3, 0, 0, 10, 10), (5, 100, 100, 110, 110)])
+        self.assertEqual(nfsu2.tile_prebuild_order(data, "a"), ["nfsu2.tile.a3", "nfsu2.tile.a7", "nfsu2.tile.a5"])
+        self.assertEqual(nfsu2.tile_prebuild_order(data, "r", 2), ["nfsu2.tile.r3", "nfsu2.tile.r7"])
+        self.assertEqual(nfsu2.tile_prebuild_order(data, "a", 0), ["nfsu2.tile.a3", "nfsu2.tile.a7", "nfsu2.tile.a5"])
+        for bad in (b"", b"NOPE" + data[4:], data[:4] + b"\x02\0\0\0" + data[8:],
+                    struct.pack("<4s7i", b"GSC1", 1, 10, 1, 32, 0, 0, 0) + struct.pack("<4s3i", b"NAME", 48, 4, 4) + b"x\0\0\0",
+                    data[:-3]):
+            with self.assertRaises(RuntimeError, msg=bad[:24]):
+                nfsu2.tile_prebuild_order(bad, "a")
+
+    def test_tile_prebuild_steps(self):
+        """TilePrebuild: off until start, one city-index plan (nfsu2.city.a) then one tile per step, cache hits count as done,
+        a 4th different failure drops the queue, no NFSU2 index = idle; status is the public status.json object."""
+        d = tempfile.mkdtemp(prefix="nfstilepre")
+        try:
+            city = os.path.join(d, "city.gsc")
+            with open(city, "wb") as fh:
+                fh.write(gsc1([(0, -10, -10, 0, 0), (1, 0, 0, 10, 10), (2, 100, 100, 110, 110),
+                               (3, 200, 200, 210, 210), (4, 300, 300, 310, 310), (5, 400, 400, 410, 410)]))
+            state = types.SimpleNamespace(lock=threading.Lock(), index={"nfsu2": {"game_root": d}}, args=types.SimpleNamespace(cache_dir=d))
+
+            class FakeBuilder:
+                def __init__(self, city_path=None, fail=False):
+                    self.calls, self.city_path, self.fail = [], city_path, fail
+
+                def build(self, cache_dir, spec, root, log=print):
+                    self.calls.append(spec)
+                    if spec.startswith("nfsu2.city."):
+                        return {"path": self.city_path, "size": 1, "seconds": 0.0, "cached": False}
+                    if self.fail:
+                        raise RuntimeError("synthetic tile failure")
+                    return {"path": self.city_path, "size": 7, "seconds": 0.0, "cached": True}
+
+            p = nfsu2.TilePrebuild(max_tiles=2)
+            self.assertFalse(p.active())
+            self.assertFalse(p.step(state, FakeBuilder(city), log=NOLOG))          # not started
+            p.start()
+            self.assertTrue(p.active())
+            b = FakeBuilder(city)
+            self.assertTrue(p.step(state, b, log=NOLOG))                          # builds the index + plans
+            self.assertEqual(b.calls, ["nfsu2.city.a"])
+            self.assertEqual((p.total, p.done, len(p.queue)), (2, 0, 2))
+            self.assertEqual(p.status()["planned"], True)
+            self.assertTrue(p.step(state, b, log=NOLOG))
+            self.assertTrue(p.step(state, b, log=NOLOG))
+            self.assertEqual((p.done, len(p.queue), p.active()), (2, 0, False))
+            self.assertEqual(b.calls[1:], ["nfsu2.tile.a0", "nfsu2.tile.a1"])
+            self.assertEqual(p.status()["current"], "")
+
+            pf = nfsu2.TilePrebuild(max_tiles=6)
+            pf.start()
+            bf = FakeBuilder(city, fail=True)
+            pf.step(state, bf, log=NOLOG)                                          # plan
+            for _ in range(pf.total + 2):
+                pf.step(state, bf, log=NOLOG)
+            # 2026-12-02: a failed tile is skipped cleanly (asked ONCE per plan, never retried) and the queue goes on; only 2 x TILE_MAX_STREAK DIFFERENT failures in a row drop it
+            self.assertEqual((pf.failed, pf.queue, len(set(pf.bad))), (pf.total, [], pf.total))
+            self.assertEqual(len(bf.calls), 1 + pf.total)                           # the city index + every tile once
+            self.assertFalse(pf.active())
+
+            pn = nfsu2.TilePrebuild()
+            pn.start()
+            self.assertFalse(pn.step(types.SimpleNamespace(lock=threading.Lock(), index={}, args=state.args), FakeBuilder(city), log=NOLOG))
+            self.assertFalse(pn.active())
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_tile_prebuild_failed_memo(self):
+        """a failed tile is remembered per converter version in the cache dir: no retry in this or a later session,
+        one log line, the queue continues with the next tile, and a converter update retries it once."""
+        d = tempfile.mkdtemp(prefix="nfstilememo")
+        try:
+            city = os.path.join(d, "city.gsc")
+            with open(city, "wb") as fh:
+                fh.write(gsc1([(0, -10, -10, 0, 0), (1, 0, 0, 10, 10)]))
+            state = types.SimpleNamespace(lock=threading.Lock(), index={"nfsu2": {"game_root": d}}, args=types.SimpleNamespace(cache_dir=d))
+            lines = []
+
+            def log(*a):
+                lines.append(" ".join(str(x) for x in a))
+
+            class FakeBuilder:
+                version = "v-one"
+
+                def __init__(self):
+                    self.calls = []
+
+                def build(self, cache_dir, spec, root, log=print):
+                    self.calls.append(spec)
+                    if spec.startswith("nfsu2.city."):
+                        return {"path": city, "size": 1, "seconds": 0.0, "cached": False}
+                    if spec == "nfsu2.tile.a0":
+                        raise RuntimeError("nfsu2 converter timeout after 600s")
+                    return {"path": city, "size": 7, "seconds": 0.0, "cached": True}
+
+            b = FakeBuilder()
+            p = nfsu2.TilePrebuild(max_tiles=2)
+            p.start()
+            p.step(state, b, log=log)                               # plan
+            p.step(state, b, log=log)                               # a0 fails -> memo + one line
+            self.assertEqual((p.failed, p.done, p.queue), (1, 0, ["nfsu2.tile.a1"]))
+            self.assertTrue(p.step(state, b, log=log))              # a1 still runs: the queue is never blocked
+            self.assertEqual((p.done, len(p.queue), p.active()), (1, 0, False))
+            self.assertEqual(sum("not retried" in x for x in lines), 1)
+            memo = os.path.join(d, "nfsu2-prebuild-failed.json")
+            self.assertTrue(os.path.isfile(memo))
+            self.assertIn("nfsu2.tile.a0", open(memo).read())
+
+            p2 = nfsu2.TilePrebuild(max_tiles=2)                    # same converter version, new session: a0 skipped
+            p2.start()
+            b2 = FakeBuilder()
+            p2.step(state, b2, log=log)
+            self.assertEqual(p2.queue, ["nfsu2.tile.a1"])
+            self.assertEqual((p2.skipped, p2.total), (1, 2))
+            self.assertNotIn("nfsu2.tile.a0", b2.calls)
+            self.assertEqual(sum("not retried" in x for x in lines), 1)   # still one line (skipped at plan time)
+
+            b3 = FakeBuilder()
+            b3.version = "v-two"                                    # converter update: retried exactly once
+            p3 = nfsu2.TilePrebuild(max_tiles=2)
+            p3.start()
+            p3.step(state, b3, log=log)
+            self.assertEqual(p3.queue, ["nfsu2.tile.a0", "nfsu2.tile.a1"])
+            self.assertEqual(p3.skipped, 0)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_prune_tile_budget(self):
+        """the tile prebuild never competes with the garage cache: KEEP pack / TILE_KEEP tile / MUSIC_KEEP music, three separate groups."""
+        d = tempfile.mkdtemp(prefix="nfsprune")
+        try:
+            def touch(name, t):
+                p = os.path.join(d, name)
+                open(p, "wb").close()
+                os.utime(p, (t, t))
+            for i in range(3):
+                touch("nfsu2-tile-a%d-x.gsn" % i, 100 + i)
+                touch("nfsu2-car-c%d-x.gsn" % i, 200 + i)
+                touch("nfsu2-music-t%d-x.gsm" % i, 300 + i)
+            old = (nfsu2.KEEP, nfsu2.TILE_KEEP, nfsu2.MUSIC_KEEP)
+            try:
+                nfsu2.KEEP = nfsu2.TILE_KEEP = nfsu2.MUSIC_KEEP = 2
+                nfsu2.PackBuilder.prune(types.SimpleNamespace(pinned=frozenset()), d, os.path.join(d, "nfsu2-car-c2-x.gsn"), log=NOLOG)
+            finally:
+                nfsu2.KEEP, nfsu2.TILE_KEEP, nfsu2.MUSIC_KEEP = old
+            left = set(os.listdir(d))
+            self.assertNotIn("nfsu2-tile-a0-x.gsn", left)
+            self.assertNotIn("nfsu2-car-c0-x.gsn", left)
+            self.assertNotIn("nfsu2-music-t0-x.gsm", left)
+            for keep in ("nfsu2-tile-a2-x.gsn", "nfsu2-car-c2-x.gsn", "nfsu2-music-t2-x.gsm"):
+                self.assertIn(keep, left)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_batch_spec_and_box(self):
         self.assertEqual(nfsu2.parse_batch("nfsu2.car.supra,tune.supra,nfsu2.room.crib01,"), ["nfsu2.car.supra", "nfsu2.tune.supra", "nfsu2.room.crib01"])
         self.assertEqual(nfsu2.parse_batch("nfsu2.car.supra,"), ["nfsu2.car.supra"])                 # a trailing comma = a one-item box
@@ -567,6 +820,45 @@ class TrackPrebuild(unittest.TestCase):
         self.assertEqual(t.step(), "built")                # resume: the same track again
         self.assertEqual(pb.calls, ["nfsu2.track.c4301", "nfsu2.track.c4301"])
 
+    def test_failed_track_is_remembered_per_converter_version(self):
+        """a track whose converter fails is never retried with the same converter version (field log: a4023 / a4083 hung the queue every cycle);
+        a converter update retries it exactly once; a success clears the entry"""
+        import prebuildmemo
+        d = tempfile.mkdtemp(prefix="trkmemo")
+        try:
+            logs = []
+            entry = {"game_root": "/g", "tracks": list(self.IDS)}
+            pb = FakeTrackPB()
+            real = pb.build
+
+            def build(cache_dir, mod, game_root, log=print):
+                if mod.endswith("a4011") and not getattr(pb, "heal", False):
+                    pb.calls.append(mod)
+                    raise RuntimeError("converter timeout 600 s")
+                return real(cache_dir, mod, game_root, log=log)
+            pb.build = build
+            t = nfsprebuild.TrackPrebuilder(d, lambda: (entry, pb), lambda: None, log=logs.append, cached=lambda _p, _e, i: None)
+            self.assertEqual([t.step() for _ in range(2)], ["built", "failed"])      # c4301 ok, a4011 fails
+            self.assertEqual(t.step(), "built")                                       # a4101: the queue goes on past the failed track
+            self.assertEqual(t.step(), "all-ready")                                   # a4011 is NOT retried (memo), nothing is left to do
+            self.assertEqual(pb.calls.count("nfsu2.track.a4011"), 1)
+            self.assertEqual(sum("a4011 failed" in str(m) for m in logs), 1)          # one log line per spec
+            self.assertEqual(t.public()["failed"], 1)
+            # a new companion session with the SAME converter version: still skipped
+            prebuildmemo._MEMOS.clear()
+            t2 = nfsprebuild.TrackPrebuilder(d, lambda: (entry, pb), lambda: None, log=logs.append, cached=lambda _p, _e, i: None)
+            self.assertEqual([t2.step() for _ in range(3)], ["built", "built", "all-ready"])
+            self.assertEqual(pb.calls.count("nfsu2.track.a4011"), 1)
+            # converter update (new version): retried once, then a success clears the memo entry
+            pb.version = "v-track2"; pb.heal = True
+            t3 = nfsprebuild.TrackPrebuilder(d, lambda: (entry, pb), lambda: None, log=logs.append, cached=lambda _p, _e, i: None)
+            self.assertIn("built", [t3.step() for _ in range(4)])
+            self.assertEqual(pb.calls.count("nfsu2.track.a4011"), 2)
+            self.assertFalse(prebuildmemo.memo_for(d, "v-track2").failed("nfsu2.track.a4011"))
+        finally:
+            prebuildmemo._MEMOS.clear()
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_off_and_no_install(self):
         t, pb = self.mk(enabled=False)
         self.assertEqual(t.step(), "off")
@@ -582,8 +874,9 @@ class TrackPrebuild(unittest.TestCase):
                      'threading.Thread(target=st.nfstracks.run, args=(stop,)',
                      'tpub = self.nfstracks.public()', 'd["nfsu2_prebuild"]["tracks"] = tpub',
                      'd["nfsu2_track_prebuild"] = tpub', '"--no-nfsu2-tracks"',
-                     'tp.stop("play=1")', 'tp.stop("models request")', 'tp.stop("world request")', 'tp.stop("world changed")'):
+                     'buildsched.SCHED.poke()'):                         # comp-scheduler: no tp.stop(...) any more - play=1 / requests / world changes pause the converter
             self.assertIn(want, src)
+        self.assertNotIn("tp.stop(", src)
         with open(os.path.join(HERE, "companion.py"), encoding="utf-8") as fh:
             self.assertIn("def nfsu2_track_pause_reason(self):", fh.read())
 
@@ -647,7 +940,7 @@ class Live(unittest.TestCase):
             with open(lg, "w") as fh:
                 fh.write("start\n")
             port = free_port()
-            cmd = [sys.executable, "-I", os.path.join(HERE, "companion.py"), "--steam-root", steam, "--no-war3", "--no-rose-find", "--no-codwaw",
+            cmd = [sys.executable, "-I", os.path.join(HERE, "companion.py"), "--steam-root", steam, "--no-war3", "--no-rose-find",
                    "--nfsu2-root", root, "--nfsu2-converter", fc, "--no-prewarm", "--vrchat-log-dir", logdir,
                    "--cache-dir", os.path.join(work, "cache"), "--world-allow", "wrld_ok", "--port", str(port)]
             proc = subprocess.Popen(cmd, stdout=open(os.path.join(work, "companion.out"), "w"), stderr=subprocess.STDOUT)
@@ -658,6 +951,8 @@ class Live(unittest.TestCase):
             s = wait(port, lambda s: True, 30)
             self.assertIsNotNone(s, open(os.path.join(work, "companion.out")).read()[-2000:])
             self.assertTrue(s["ownership"].get("nfsu2"))
+            self.assertIn("nfsu2_tile_prebuild", s)                  # status.json advertises the city tile prebuild (off with --no-prewarm here)
+            self.assertFalse(s["nfsu2_tile_prebuild"]["enabled"])
             self.assertTrue(any(g["id"] == "nfsu2" and g["found"] for g in s["games"]))
             log("Joining wrld_ok")
             self.assertIsNotNone(wait(port, lambda s: s["world_ok"], 15))
@@ -701,7 +996,7 @@ class Live(unittest.TestCase):
             with open(lg, "w") as fh:
                 fh.write("start\n")
             port = free_port()
-            cmd = [sys.executable, "-I", os.path.join(HERE, "companion.py"), "--steam-root", steam, "--no-war3", "--no-rose-find", "--no-codwaw",
+            cmd = [sys.executable, "-I", os.path.join(HERE, "companion.py"), "--steam-root", steam, "--no-war3", "--no-rose-find",
                    "--nfsu2-root", root, "--nfsu2-converter", fc, "--no-prewarm", "--vrchat-log-dir", logdir,
                    "--cache-dir", os.path.join(work, "cache"), "--world-allow", "wrld_ok", "--port", str(port)]
             proc = subprocess.Popen(cmd, stdout=open(os.path.join(work, "companion.out"), "w"), stderr=subprocess.STDOUT)

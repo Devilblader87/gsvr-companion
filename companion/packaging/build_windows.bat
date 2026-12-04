@@ -4,6 +4,8 @@ rem and the release archives in companion\build\release\ (gsvr-companion-windows
 rem gsvr-companion-source.zip + .sha256).  Uploading is a separate, manual step (see companion\README.md "Releases").
 rem Needs: 64-bit Python 3.10+ from python.org (with Tcl/Tk, i.e. the default installer options) and internet for pip.
 setlocal
+rem GSVR_PRIVATE_MODULES (folder with module folders) and GSVR_BUILD_ID (per-player build id for the installer metadata) are optional, set by tools/ct171_build.sh; unset = generic build.
+rem GSVR_SELFTEST_NONFATAL=1: continue after a failing frozen --selftest (Wine: the memcap check cannot stop a child).
 rem self-tests print arrows etc.; a redirected console would be cp1252
 set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0..\.."
@@ -36,7 +38,9 @@ rem 2. PyInstaller one-folder build
 rem 3. smoke tests of the frozen build: version, converter dispatch, headless GUI-controller selftest
 "%BUILD%\dist\GSVR\gsvr-cli.exe" --version || goto :fail
 "%BUILD%\dist\GSVR\gsvr-cli.exe" --run-converter "%BUILD%\dist\GSVR\_internal\tools\modelpack.py" --version || goto :fail
-"%BUILD%\dist\GSVR\gsvr-cli.exe" --selftest || goto :fail
+"%BUILD%\dist\GSVR\gsvr-cli.exe" --unity-smoke || goto :fail
+"%BUILD%\dist\GSVR\gsvr-cli.exe" --memcap-test 256 1024 || goto :fail
+"%BUILD%\dist\GSVR\gsvr-cli.exe" --selftest || if not "%GSVR_SELFTEST_NONFATAL%"=="1" goto :fail
 
 rem 4. archives + checksums (no upload)
 "%VENV%\Scripts\python.exe" -I companion\packaging\release.py package --platform windows-x64 || goto :fail
@@ -46,7 +50,9 @@ set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" ( echo Inno Setup 6 not found - skipping the installer & goto :done )
 for /f "delims=" %%v in ('"%BUILD%\dist\GSVR\gsvr-cli.exe" --version') do set "GSVRVER=%%v"
-"%ISCC%" /Q /DAppVersion=%GSVRVER% /DDistDir="%CD%\%BUILD%\dist\GSVR" /DOutDir="%CD%\%BUILD%\release" companion\packaging\gsvr_setup.iss || goto :fail
+set "ISCCX="
+if defined GSVR_BUILD_ID set "ISCCX=/DBuildId=%GSVR_BUILD_ID%"
+"%ISCC%" /Q %ISCCX% /DAppVersion=%GSVRVER% /DDistDir="%CD%\%BUILD%\dist\GSVR" /DOutDir="%CD%\%BUILD%\release" companion\packaging\gsvr_setup.iss || goto :fail
 "%VENV%\Scripts\python.exe" -I -c "import hashlib,sys;p=sys.argv[1];open(p+'.sha256','w',newline='\n').write(hashlib.sha256(open(p,'rb').read()).hexdigest()+'  GSVR-Setup.exe\n')" "%BUILD%\release\GSVR-Setup.exe" || goto :fail
 :done
 echo.

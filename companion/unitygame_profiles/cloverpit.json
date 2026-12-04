@@ -3,22 +3,81 @@
  "game": "cloverpit",
  "eye_height_m": 1.6,
  "floor_y": 0.0,
+ "spawn_back_m": 0.8,
+ "spawn_node": "CameraController/Slot",
+ "_spawn_node_src": "CameraController.slotTransform (level2 MonoBehaviour field) = the seated play camera of PositionKind.Slot_Fixed: world (-1.25, 5.72, 2.45), looking +Z (pitch -2.6 deg), FOV 60 (Panik.CameraGame default). The original's machine view is taken from there; 'Camera Game' (0, 6, 0) is only the Free-look start in the room centre. With spawn_node the loader spawns there and spawn_back_m is dropped.",
+ "skip_lights": [
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/Mesh_Slotmachine/Mesh_SlotmachineLeva/Cube.004/Golden Knob Light"
+ ],
+ "_skip_lights_src": "SlotMachineScript.Start(): goldenKnobLight.enabled = hasGoldenKnob (true only after a won bigDebt run modifier) - the knob light is OFF in a normal run.",
+ "inactive_at_start": [
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/EFFECTS/JackpotGlowHolder",
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/Floppies/Holder/Effects Holder",
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/Screens/Special Patterns Images",
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/Screens/MainSreen/No More Spins Screen",
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/Screens/MainSreen/Spin Total Coins Screen"
+ ],
+ "_inactive_at_start_src": "objects the game's code switches off at start (renderers + lights left out): SlotMachineScript.EffectsInitialization() jackpotGlowHolder.SetActive(false) (on only during a jackpot); FloppySlotScript effectsHolder999 / effectsHolderSuper666 SetActive(false) (on only for a 999 / 666 floppy). Exported, the jackpot GlowMesh (ProBuilder/UnlitVertexColor, yellow) covered the machine front as a big yellow frame and its light lit the whole room yellow. Lights below secondary cameras (ScreenCamera, Camera Ui Global stats light) are dropped by the generic rule. FloppySlotScript.Start(): meshRenderer.enabled = false - the floppy only shows from the 666 debt index on (Update: is666Time), so a first run has no floppy (docs/cp_runtime_look.md in the cloverpit repo, section 3). Special Patterns Images (Eye / Above / Below sprites): only shown by ShowSpecialPatternImage during a special pattern; No More Spins Screen: SlotMachineScript.Start -> TurnOff -> Stop_NoMoreSpins sets it inactive (both drew over the reels once SpriteRenderers and RectTransform positions were exported, fidelity render 7). (2026-12-02 later: Mesh_FloppyDisk is exported again; CpMachine hides it at start and shows it from the 666 debt index, like FloppySlotScript.) Spin Total Coins Screen: SpinWinText_StopIfAny hides it; the game shows it only for a multi-pattern win in FontSlot yellow/orange - the loader's own TMP font drew a huge white 'Total +N' over the reels (render 8), so it stays out until the world draws it with FontSlot glyphs.",
+ "handled_by_world": [
+  "Room/SLOT TABLE/SlotMachine/MeshHolder/Screens/MainSreen/Game Ui Holder/Square"
+ ],
+ "_handled_by_world_src": "the orange reel frame is drawn by CpMachine from profile grid.frame",
+ "loc": {
+  "_doc": "I2 Localization terms the world needs (LOCT section): machine screen, ATM / deadline, shop, phone, game over stats, charm names",
+  "prefixes": [
+   "SCREEN_PROMPT_",
+   "SCREEN_MENU_",
+   "SLOT_",
+   "ATM_",
+   "DEADLINE_MONITOR",
+   "MEMO_TEXT_ROUND",
+   "STORE_TEXT",
+   "END_GAME_STATS_",
+   "PHONE_",
+   "POWERUP_NAME_",
+   "TICKET_MACHINE",
+   "DIALOGUE_DEBT",
+   "DIALOGUE_LAST_CHANCE",
+   "DIALOGUE_DEADLINE_BONUS"
+  ],
+  "terms": [
+   "MENU_OPTION_RESTART",
+   "VARIOUS_RENDERED_TEXT_LUCKY_CHARMS",
+   "DIALOGUE_SLOT_BET_WORD_SPINS_LEFT"
+  ]
+ },
  "_src_scale": "auto: enabled perspective Camera without target texture, highest depth = 'Camera Game' (Transform y 6.0, level2 path id 4043). scale = eye_height_m / (camera y - floor_y) = 1.6/6.0. The Player SphereCollider (r 1.0, center y 1.0, gravity off) is a physics proxy, not a body height.",
  "extra_textures": [
-  "SpriteAbility_ChancesLemon",
-  "SpriteAbility_ChancesCherry",
-  "SpriteAbility_ChancesClover",
-  "SpriteAbility_ChancesBell",
-  "SpriteAbility_ChancesDiamond",
-  "SpriteAbility_ChancesCoins",
-  "SpriteAbility_ChancesSeven"
+  "Texture_SlotMachine_Hot1",
+  "Texture_SlotMachine_Hot2",
+  "Texture_SlotMachine_Hot3",
+  "Texture_SlotMachine_Hot4",
+  "Texture_SlotMachine_Hot5",
+  "Texture_SlotMachine_Hot6",
+  "Texture_SlotMachine_Hot7",
+  "TextureSlotMachineCRTMask",
+  "Cloverpit Logo Orange - For Slot",
+  "Texture_SlotMachineActivationButtonLIGHT"
  ],
+ "_extra_textures_hot_src": "SlotMachineScript.materialBurningSlotMachine = SlotMachineMat 0..7 (sharedassets2 363-370): identical except _MainTex = Texture_SlotMachine / Texture_SlotMachine_Hot1..7; BurningLevelSet picks the level from spinCoins*10/debt. Not referenced by any scene renderer, so they ride along as extra textures (CpMachine.SetBurningLevel swaps them).",
  "texts": {
   "keep_prefixes": [
-   "Room/SLOT TABLE/SlotMachine"
+   "Room/SLOT TABLE/SlotMachine",
+   "Room/ATM/Screen Canvas",
+   "Room/Deadline Monitor",
+   "Room/Store"
   ],
   "auto_placeholder": true,
-  "_src": "the game overwrites nearly every other text at runtime (editor dummy strings 'Aaaa', 'asdasd', 'Name of charm ...'); only the slot machine screens (Spin Total Coins, Led Text, No More Spins) are kept"
+  "_src": "the game overwrites nearly every other text at runtime (editor dummy strings 'Aaaa', 'asdasd', 'Name of charm ...'); only the slot machine screens (Spin Total Coins, Led Text, No More Spins) are kept 2026-12-02 core loop: the ATM screen, the deadline monitor and the store price tags are kept too (the world fills them with the game's formats)."
+ },
+ "textures": {
+  "_src": "level2's own shaders (UnityPy, m_ParsedForm): PSXEffects/PS1Shader declares _MainTex (Inspector 'Texture', TexDim 2) as the albedo, _EmissionMap as the emission and _Emission (Color) as the emission colour. The converter's generic rule already finds _MainTex (known name); the entries pin the game's real properties so a shader update cannot silently switch the slot. Pinned texture names from the audit: Texture_Terminal 128x128, Texture_DeadlineMonitor 128x128, Texture_TerminalButtons 64x64 - all Point filtered, Repeat, full mip chain, sRGB.",
+  "albedo": {
+   "PSXEffects/PS1Shader": "_MainTex"
+  },
+  "emission": {
+   "PSXEffects/PS1Shader": "_EmissionMap"
+  }
  },
  "lever": {
   "_src": "node 'Cube.004' under Mesh_Slotmachine/Mesh_SlotmachineLeva (static mesh, not skinned). Driven by ButtonVisualizerScript (SlotMachineScript.leverButtonVisualizer): localEuler = Lerp(start, targetLocalEuler, t), t advances ANIM_SPEED 8/s up then back (0.125 s each way). Pivot = the node's own transform origin; local Y = world +X.",
@@ -82,7 +141,89 @@
   "cell_size": [
    0.227,
    0.227
-  ]
+  ],
+  "frame": {
+   "_src": "LineRenderer 'Screens/MainSreen/Game Ui Holder/Square' (level2): loop of 8 local points (chamfered rect around SlotMask, same centre, 0.01 in front), widthMultiplier 0.025, material 'Mat Slot Lines' (sharedassets2 path 8, Unlit/Color _Color 1, 0.502, 0, 1). It is drawn on the machine screen in world space, NOT inside the reel RenderTexture. Points are relative to the grid centre in the grid plane (x right, y up).",
+   "points": [
+    [
+     -0.635,
+     0.4
+    ],
+    [
+     -0.6,
+     0.425
+    ],
+    [
+     0.6,
+     0.425
+    ],
+    [
+     0.635,
+     0.4
+    ],
+    [
+     0.635,
+     -0.4
+    ],
+    [
+     0.6,
+     -0.425
+    ],
+    [
+     -0.6,
+     -0.425
+    ],
+    [
+     -0.635,
+     -0.4
+    ]
+   ],
+   "front": 0.01,
+   "width": 0.025,
+   "color": [
+    1.0,
+    0.502,
+    0.0,
+    1.0
+   ]
+  },
+  "screen": {
+   "_src": "world-space Canvas 'Screens/MainSreen' (1.4 x 1.1). Its 'Game Ui Holder' (stretch, sizeDelta y 0.025, anchoredPosition y 0.0125) centres SlotMask, so the canvas centre lies 0.0125 BELOW the grid centre. 'Black Back' = full-canvas black Image behind the reels; 'Crt Mask' = RawImage TextureSlotMachineCRTMask 1.445 x 1.11 at y +0.0075 (black rounded border, clear middle); 'Title Screen' = RawImage 'Cloverpit Logo Orange - For Slot' 0.75 x 0.75 at the canvas centre, shown while SlotMachineScript._state == off and bobbing y = sin(t*180 deg)*0.025 (Update, titleScreenTimer). Offsets are relative to the grid centre in the grid plane.",
+   "back_size": [
+    1.4,
+    1.1
+   ],
+   "back_offset": [
+    0.0,
+    -0.0125
+   ],
+   "back_color": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "crt_texture": "TextureSlotMachineCRTMask",
+   "crt_size": [
+    1.445,
+    1.11
+   ],
+   "crt_offset": [
+    0.0,
+    -0.005
+   ],
+   "title_texture": "Cloverpit Logo Orange - For Slot",
+   "title_size": [
+    0.75,
+    0.75
+   ],
+   "title_offset": [
+    0.0,
+    -0.0125
+   ],
+   "title_bob": 0.025,
+   "title_bob_deg_s": 180.0
+  }
  },
  "skip_boxes": [
   {
@@ -94,5 +235,298 @@
    "radius": 0.02
   }
  ],
- "_skip_boxes_src": "the lever's own BoxCollider (level2 Cube.004, static in the pack) would block the replacement handle"
+ "_skip_boxes_src": "the lever's own BoxCollider (level2 Cube.004, static in the pack) would block the replacement handle",
+ "start_cells": {
+  "_src": "SlotMachineScript.Start(): lines[r][c] = SymbolsAvailable_GetAll()[R.Rng_Garbage.Range(...)] - a cosmetic random grid (the garbage RNG, not the run RNG) shown until the first spin.",
+  "random": true
+ },
+ "icon_renders": {
+  "_src": "The reel symbols are 3D models (SymbolScript prefabs 'Symbol <kind>' in sharedassets2: SkinnedMeshRenderer, MatSymbols = Texture_SlotSymbols + emission map, plus a ShadowSprite 'TextureCircleShadowDarkRed' glow at y 0.1, alpha 0.376) rendered by the slot's orthographic ScreenCamera into SlotMachineRenderTexture. SymbolScript.prefabDict maps Kind -> prefab name (lemon, cherry=Ciliegia, clover=Clover Quadrifoglio, bell, diamond, coins=Coin Pile, seven=7, six=6, nine=9). One reel cell is 0.45 canvas units (Grid Holder/Square step), centred on the shadow glow (y 0.1). Rendered unlit (painted albedo + emission); the reel camera's ambient / specular are not reproduced.",
+  "file": "sharedassets2.assets",
+  "size": 256,
+  "center": [
+   0.0,
+   0.1
+  ],
+  "extent": 0.45,
+  "items": {
+   "SymIcon_lemon": "Symbol Lemon",
+   "SymIcon_cherry": "Symbol Ciliegia",
+   "SymIcon_clover": "Symbol Clover Quadrifoglio",
+   "SymIcon_bell": "Symbol Bell",
+   "SymIcon_diamond": "Symbol Diamond",
+   "SymIcon_coins": "Symbol Coin Pile",
+   "SymIcon_seven": "Symbol 7",
+   "SymIcon_six": "Symbol 6",
+   "SymIcon_nine": "Symbol 9",
+   "CharmIcon_HorseShoeGold": {
+    "prefab": "Powerup HorseShoe Gold",
+    "fit": true,
+    "pad": 0.1
+   }
+  },
+  "_item_fit_src": "CharmIcon_HorseShoeGold: prefab GameObject 'Powerup HorseShoe Gold' (sharedassets2 path id 2930) has no renderer on its root; the charm mesh is its child MeshHolder/Mesh_Charm_HorseShoe (path id 5947, MeshRenderer, mesh 'Ferro'), so the generic under-root traversal uses that mesh. fit derives the square from the prefab's own rendered mesh XY bounds (centre 0.01559, 0.15845; extent max(0.39235, 0.33317) x 1.1 = 0.43158) instead of the reel symbol centre / extent. This is the mesh CharmUiRenderer.MeshSteal moves under the charm UI's Mesh Rotator."
+ },
+ "glyph_fonts": {
+  "_src": "The game's HUD font: GeneralUiScript.textCoin / clover text are TextMeshProUGUI with TMP_FontAsset 'FontMain' (sharedassets0 path 902, SDF 2048 atlas, point 32, padding 16). Udon cannot build a TMP font, so the world lays glyph quads on this atlas (CpMachine HUD).",
+  "FontMain": {
+   "file": "sharedassets0.assets"
+  },
+  "FontSlot": {
+   "file": "resources.assets"
+  }
+ },
+ "tmp_sprites": {
+  "_src": "Inline sprites of the HUD texts: textCoin '... <sprite name=CoinSymbolOrange32>', clover text '<sprite name=CloverTicket>' from TMP_SpriteAsset 'prompts_sheet_game_new' (resources.assets path 1533). CoinSymbolOrange64 + Dice: inline sprites of the symbols poster (PosterScript._RefreshText_Symbols). CoinSymbolWhite64 / CoinSymbolOrange64: the top LED's € (Strings.Sanitize ui replaces it, see glyph_sprites).",
+  "file": "resources.assets",
+  "asset": "prompts_sheet_game_new",
+  "names": [
+   "CoinSymbolOrange32",
+   "CloverTicket",
+   "CoinSymbolOrange64",
+   "CoinSymbolWhite64",
+   "Dice",
+   "Horse Shoe",
+   "SkullSymbolOrange32",
+   "SkullSymbolOrange64"
+  ]
+ },
+ "glyph_sprites": {
+  "_src": "U+20AC in the top LED is never a font glyph: SlotMachineScript.TopTextUpdate (decomp line 3836) draws Strings.Sanitize(SantizationKind.ui, ...), and Strings.il Sanitize IL_0122-0143 (the kind all/ui/uiAndMenus branch) replaces '$' with <sprite name=CoinSymbolWhite64> and '€' (IL_0133 ldstr bytearray AC 20 = UTF-16 U+20AC) with <sprite name=CoinSymbolOrange64>. TopTextUpdate also swaps € to $ while flashWhite alternates (decomp lines 3821/3829), so a win ('+N €', flashWhite true) shows the WHITE coin; the LED's medium/orange phase shows the orange one. The sprite tags resolve through the LED's default sprite asset: 'Led Text' (level2 path 7365) has m_spriteAsset = null -> TMP Settings defaultSpriteAsset = EmojiOne (resources.assets 1543) -> fallbackSpriteAssets[0] = prompts_sheet_game_new (1533). So U+20AC maps to the orange coin and '$' to the white coin, exactly as Sanitize does; the world's flash swap picks the white one.",
+  "8364": "TMPSprite_CoinSymbolOrange64",
+  "36": "TMPSprite_CoinSymbolWhite64",
+  "_map_src": "Strings.Sanitize (ui): '€' -> <sprite name=\"CoinSymbolOrange64\">, '$' -> <sprite name=\"CoinSymbolWhite64\">; TopTextUpdate's white flash swaps € -> $ (so the white phase draws the white coin)."
+ },
+ "hud": {
+  "_src": "Camera Ui Global/Canvas/General UI/Holder: CoinsHolder (top-left, ap 10,-10) / CoinsBackImage (black, 200x50, grows with the text) / CoinsText (FontMain 29.25, white, left-top, ap 20,-7.5) = GeneralUiScript: coins.ToStringSmart() + ' <sprite CoinSymbolOrange32>' + newline + Translation DIALOGUE_SLOT_BET_WORD_SPINS_LEFT + ' ' + spinsLeft (gambling phase). Clover Tickets Holder (top-right, ap -10,-10) / Clover BackImage (black) / Clover Text (FontMain 32, white, right-top, ap -20,-7.5) = tickets + ' <sprite CloverTicket>'. Units are canvas pixels; the world scales them (placement = ADAPTATION).",
+  "font": "FontMain",
+  "canvas_ref": [
+   960,
+   540
+  ],
+  "_canvas_ref_src": "Camera Ui Global/Canvas CanvasScaler: ScaleWithScreenSize, reference 960 x 540, match 0.5 - the HUD's pixel sizes are in this reference.",
+  "coins": {
+   "size": 29.25,
+   "pad": [
+    20,
+    7.5
+   ],
+   "color": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "back": [
+    0,
+    0,
+    0,
+    1
+   ],
+   "sprite": "TMPSprite_CoinSymbolOrange32",
+   "spins_term": "DIALOGUE_SLOT_BET_WORD_SPINS_LEFT"
+  },
+  "tickets": {
+   "size": 32,
+   "pad": [
+    20,
+    7.5
+   ],
+   "color": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "back": [
+    0,
+    0,
+    0,
+    1
+   ],
+   "sprite": "TMPSprite_CloverTicket"
+  }
+ },
+ "score": {
+  "_src": "SlotMachineScript spin coroutine: per scored pattern ScoreSquareEnableSet(x, y, true) on its cells (scoreSquares = ScreenCamera/Canvas/Grid Holder/Square c r: looped LineRenderer, 8 points, chamfered square +-0.175 canvas units, widthMultiplier 0.128 WORLD units / canvas scale 6.667 (ortho size 5 over the 1.5 high canvas) = 0.0192 canvas units, material 'Mat Rainbow Pausable' = Panik.Colors rainbow: HSVToRGB(t mod 1, 1, 1), t += 1/s). A score text (ScoreTextTemplate: TMP FontSlot, size 0.25, material 'FontSlot - Yellow': face (1,1,0), underlay (1,0,0) offset y -0.15 dilate 0.27) shows '+coins' (jackpot: Translation SLOT_COMBO_TEXT_JACKPOT[_SUPER/_MEGA/_ULTRA/_ULTIMATE] + newline + '+coins') at the pattern's scoring position + 0.75 world up (= 0.1125 canvas units). Canvas units map to the profile grid like the cells (k = 0.56).",
+  "square_points": [
+   [
+    -0.175,
+    0.15
+   ],
+   [
+    -0.15,
+    0.175
+   ],
+   [
+    0.15,
+    0.175
+   ],
+   [
+    0.175,
+    0.15
+   ],
+   [
+    0.175,
+    -0.15
+   ],
+   [
+    0.15,
+    -0.175
+   ],
+   [
+    -0.15,
+    -0.175
+   ],
+   [
+    -0.175,
+    -0.15
+   ]
+  ],
+  "square_width": 0.0192,
+  "canvas_k": 0.56,
+  "rainbow_hz": 1.0,
+  "font": "FontSlot",
+  "text_size": 0.25,
+  "text_up": 0.1125,
+  "face": [
+   1.0,
+   1.0,
+   0.0,
+   1.0
+  ],
+  "underlay": [
+   1.0,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "underlay_offset_y": -0.15,
+  "underlay_dilate": 0.27,
+  "gradient_scale": 17.0,
+  "jackpot_terms": [
+   "SLOT_COMBO_TEXT_JACKPOT",
+   "SLOT_COMBO_TEXT_JACKPOT",
+   "SLOT_COMBO_TEXT_JACKPOT_SUPER",
+   "SLOT_COMBO_TEXT_JACKPOT_MEGA",
+   "SLOT_COMBO_TEXT_JACKPOT_ULTRA",
+   "SLOT_COMBO_TEXT_JACKPOT_ULTIMATE"
+  ],
+  "char_spacing": -6.0,
+  "scale_ratio": 0.941,
+  "_timing_src": "decompiled SlotMachineScript spin coroutine (lines ~2080-2330): see CpMachine.ScoreDuration; ScoreTextTemplate: centre / middle aligned, characterSpacing -6, auto size; underlay bias uses _ScaleRatioA 0.941 of 'FontSlot - Yellow' as the scale ratio."
+ },
+ "poster_symbols": {
+  "_src": "Room/Poster Symbols/Canvas/Text (TMP) (level2, unity_fidelity inventory): TMP filling its Canvas rect (anchors 0..1, world_pos = rect centre), FontMain, m_fontSizeMax 0.8 x UGUI x10, auto size, left + middle, white alpha 0.5; written at runtime by PosterScript._RefreshText_Symbols (CpMachine poster)",
+  "pos": [
+   -3.95,
+   6.25,
+   4.25
+  ],
+  "quat": [
+   0.0,
+   -0.707107,
+   0.0,
+   0.707107
+  ],
+  "scale": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "rect": [
+   2.4,
+   3.25
+  ],
+  "align_h": 0,
+  "align_v": 1,
+  "font_size": 8.0,
+  "color": [
+   1.0,
+   1.0,
+   1.0,
+   0.5
+  ],
+  "coin_sprite": "TMPSprite_CoinSymbolOrange64",
+  "dice_sprite": "TMPSprite_Dice"
+ },
+ "psx": {
+  "vertex_inaccuracy": 64,
+  "world_snapping": 1,
+  "_src": "runtime values, not the stored component: Panik.CameraGame.UpdatePSXEffectsToSettings sets vertexInaccuracy = wobblyPolygons ? 64 : 0, worldSpaceSnapping = camSnapping = wobblyPolygons, and Data.SettingsData.wobblyPolygons defaults to true. The 2026-12-02 fitted 'ambient_scale' is gone: the PS1Shader formula (disassembly) uses the full ShadeSH9 ambient (Flat 0.565) twice, as GsvrLambert does."
+ },
+ "_extra_textures_buttonlight_src": "Mat Button On (sharedassets2 path 356) _MainTex = Texture_SlotMachineActivationButtonLIGHT (path 667, 64x64). The red button starts with Mat Button Off (both level2 button renderers use it), so the lit atlas never reaches the pack through a scene renderer. RedButtonScript.VisualsRoutine (il/classes/RedButtonScript.il IL_0023-0044: AngleSin(PassedTime*720) > 0, 0x3d..0x44) swaps buttonRenderer / buttonBaseRenderer to Mat Button On while buttonHasTriggers (a charm trigger is available), and back to Off otherwise.",
+ "charm_ui": {
+  "_src": "Charm counter above the red button. Stack pose = level2 GameObject 'Room/SLOT TABLE/SlotMachine/MeshHolder/Red Button (Powerup Activation Button)/Charms Ui Holder/Canvas/Stack Point Tr' (RectTransform 7165) through the converter's world matrix (rect_local_pos, so the anchor-derived x/y count): local (ap 0.03 / -0.005, z 0.403) under the world Canvas gives world pos (-0.554003, 5.113001, 4.469), quat (0.038305, 0.132314, 0.009297, 0.990424), scale 1. CharmUiRenderer.PoolSpawn instantiates prefab 'Charms Ui Renderer' (sharedassets2 GameObject 3804) under RedButtonScript.stackTransform, then sets localScale 1 and localEulerAngles 0, so prefab-local offsets are stack-local. meshRotatorTr (MonoBehaviour field, prefab path 21279 'Mesh Rotator') is the mesh holder the charm mesh is stolen into; its prefab-local position under MeshShifter (-0.05 z) / Mesh Scaler is (0, 0, -0.05). icon_size = the fit icon's square extent (0.43158 prefab units, CharmIcon_HorseShoeGold) x MeshSteal scaleMult 0.4 (RedButtonScript.il IL_02df/02e4 ActiveOnes PoolSpawn call) x 'Mesh Scaler' scale 0.35 = 0.060421 game units (the mesh itself is the longest axis 0.4 x 0.35 = 0.14 before the pad). Text Counter (prefab GameObject 7680, RectTransform 21844) is a child of Mesh Scaler: local (0, 0, -0.5) -> stack-local (0, 0, -0.075) (z -0.5 x Mesh Scaler z 0.05 plus MeshShifter z -0.05). text_size: TextMeshProUGUI m_fontSize 0.2 x 10 (UGUI -> 3D convention, like the TEXT section) = 2.0. text_color m_fontColor = white. text_align: m_HorizontalAlignment 4 (right) -> h 2, m_VerticalAlignment 512 (middle) -> v 1, h + 4v = 6. text_font: m_fontAsset = sharedassets0 path 902 TMP_FontAsset 'FontMain'. Counter text: RedButtonScript.il IL_02f0-02f7 passes counter.ToString() when the charm has charges, else null, straight into textCounterString (CharmUiRenderer PoolSpawn IL_01eb-0200 sets it on textCounter), so the number has no prefix and no text_format is recorded. icon refers to the fit render icon in icon_renders.items; CharmUiRenderer.Update spins the mesh at 180 deg/s.",
+  "stack_pos": [
+   -0.554003,
+   5.113001,
+   4.469
+  ],
+  "stack_quat": [
+   0.038305,
+   0.132314,
+   0.009297,
+   0.990424
+  ],
+  "stack_scale": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "icon_offset": [
+   0.0,
+   0.0,
+   -0.05
+  ],
+  "icon_size": 0.060421,
+  "text_offset": [
+   0.0,
+   0.0,
+   -0.075
+  ],
+  "text_size": 2.0,
+  "text_color": [
+   1.0,
+   1.0,
+   1.0,
+   1.0
+  ],
+  "text_align": 6,
+  "text_font": "FontMain",
+  "icon": "CharmIcon_HorseShoeGold"
+ },
+ "alarm_text": {
+  "_src": "Room/Item Organizer/ALARM (Counter Items)/Canvas/Alarm Text (TextMeshProUGUI, FontMain 2.5, #FF8000, centre + middle, rect 0.9 x 0.35; world pose from the unity_fidelity inventory): the writer formats '<sprite name=\"Horse Shoe\">: N / max' (docs/cp_status.md in the cloverpit repo); CpMachine draws it with FontMain glyphs",
+  "pos": [
+   1.796591,
+   4.137,
+   5.634286
+  ],
+  "quat": [
+   0.0,
+   0.156756,
+   0.0,
+   0.987637
+  ],
+  "scale": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "rect": [
+   0.9,
+   0.35
+  ],
+  "align_h": 1,
+  "align_v": 1,
+  "font_size": 2.5,
+  "color": [
+   1.0,
+   0.501961,
+   0.0,
+   1.0
+  ],
+  "sprite": "TMPSprite_Horse Shoe"
+ }
 }
