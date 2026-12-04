@@ -11,7 +11,7 @@ LINKS = {
     'c_tower2': ('alde_dun03', 'c_tower1', 'c_tower3'),
     'c_tower3': ('alde_dun01', 'alde_dun02', 'alde_dun03', 'c_tower1', 'c_tower2'),
     'c_tower4': ('alde_dun01', 'alde_dun03', 'c_tower2', 'c_tower3'),
-    'mjolnir_11': ('mjolnir_12', 'prt_fild05'),
+    'mjolnir_11': ('mjolnir_12',),
     'mjolnir_12': ('aldebaran', 'mjolnir_11'),
     'prt_fild05': ('mjolnir_11',),
 }

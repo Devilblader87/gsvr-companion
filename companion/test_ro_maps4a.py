@@ -57,7 +57,7 @@ class Table(unittest.TestCase):
         self.assertEqual([maps4a.world_id(m) for m in maps4a.NAMES], list(range(75, 87)))
         self.assertEqual(maps4a.MAPS4B_BASE, maps4a.MAPS4A_BASE + len(maps4a.NAMES))                # w55 integration: maps4b follows contiguously at 87 (no gap)
         self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 98)
+        self.assertEqual(len(api.MAP_ORDER), 110)
         for n in maps4a.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps4a.AREA[n], maps4a.AREAS)
@@ -131,10 +131,11 @@ class Warps(unittest.TestCase):
                         seen.add(n)
                         todo.append(n)
             self.assertIn('aldebaran', seen, start)
-        # the plain town / field / floor links are two-way
-        for a, b in (('aldebaran', 'aldeba_in'), ('aldebaran', 'mjolnir_12'), ('aldebaran', 'c_tower1'), ('mjolnir_11', 'mjolnir_12'), ('prt_fild05', 'mjolnir_11'), ('c_tower1', 'c_tower2'), ('alde_dun01', 'alde_dun02')):
+        # the plain town / field / floor links are two-way; prt_fild05 -> mjolnir_11 stays the one-way shortcut (w57 maps5 owns the real mjol010 span on mjolnir_11)
+        for a, b in (('aldebaran', 'aldeba_in'), ('aldebaran', 'mjolnir_12'), ('aldebaran', 'c_tower1'), ('mjolnir_11', 'mjolnir_12'), ('c_tower1', 'c_tower2'), ('alde_dun01', 'alde_dun02')):
             self.assertIn(a, g.get(b, ()), '%s -> %s has no way back' % (a, b))
             self.assertIn(b, g.get(a, ()), '%s -> %s' % (b, a))
+        self.assertIn('mjolnir_11', g.get('prt_fild05', ()))
 
     def test_c_tower4_and_b4_are_the_gatekeeper_maps(self):
         # rAthena: no warp leads into c_tower4 / alde_dun04 - the Gatekeeper Boy NPCs (c_tower3 10,249 key 7026, alde_dun03 264,16 key 7027) warp a player holding the Clock Tower keys (cities/aldebaran.txt F_ClockTowerGate).
@@ -157,28 +158,30 @@ class Warps(unittest.TestCase):
                     todo.append(n)
         self.assertEqual(set(maps4a.NAMES) - seen, set(maps4a.KEY_MAPS))                 # town, interiors, both fields, six tower floors; the two key maps have no road in (rAthena)
         by = dict((w[8], w) for w in WARPS)
-        for nm in ('bridge#ald1', 'bridge#ald2', 'bridge#ald3', 'bridge#ald4'):
+        for nm in ('bridge#ald1', 'bridge#ald3', 'bridge#ald4'):
             self.assertIn(nm, by)
         self.assertEqual(sorted(w[8] for w in WARPS if w[8].startswith('bridge#')), sorted(b[8] for b in maps4a.BRIDGES))
 
     def test_bridge_arrivals_stand_outside_the_way_back(self):
         by = dict((b[8], b) for b in maps4a.BRIDGES)
-        for a, b in (('bridge#ald1', 'bridge#ald2'), ('bridge#ald3', 'bridge#ald4')):
+        for a, b in (('bridge#ald3', 'bridge#ald4'),):
             x, y = by[a], by[b]
             self.assertEqual((x[5], y[5]), (y[0], x[0]))
             self.assertFalse(abs(x[6] - y[1]) <= y[3] and abs(x[7] - y[2]) <= y[4], a)
             self.assertFalse(abs(y[6] - x[1]) <= x[3] and abs(y[7] - x[2]) <= x[4], b)
+        x = by['bridge#ald1']
+        self.assertFalse(x[6] == 105 and x[7] == 378, 'bridge#ald1 is one-way: the real maps5 mjol010 / prtf012 rows own the mjolnir_11 span now')
 
     def test_rathena_rows_are_the_expected_ones(self):
         rows = [w for w in WARPS if not w[8].startswith('bridge#')]
         names = set(w[8] for w in rows)
         for nm in ('ald001', 'mjol012', 'ald01', 'ald01-1', 'ald05', 'ald05-1', 'ald04', 'ald04-1', 'ald002', 'ald003', 'clt001', 'clt002', 'ald002a', 'ald003a', 'aldd01', 'aldd04', 'clt020', 'aldd021'):
             self.assertIn(nm, names)
-        self.assertNotIn('mjol010', names)                                               # prt_fild02 is not loaded: bridge#ald1 / 2 replace prtf012 / mjol010
+        self.assertNotIn('mjol010', names)                                               # the real mjolnir_11 -> prt_fild02 row moved to the w57 maps5 file (bridge#ald2 is gone)
         self.assertNotIn('mjol16-1', names)                                              # mjolnir_10 is not loaded: bridge#ald3 / 4 replace it
         self.assertFalse([n for n in names if re.search(r'r$', n) and n.startswith(('ald0', 'clt0')) and n not in ('ald05-1',)], 'random trap scripts are no warp rows')
         self.assertEqual(len(rows), 73)
-        self.assertEqual(len(WARPS), 77)
+        self.assertEqual(len(WARPS), 76)
 
     def test_rows_use_lane_or_town_end_maps_only(self):
         ok = set(maps4a.NAMES) | set(maps4a.TOWN_ENDS)
@@ -189,11 +192,11 @@ class Warps(unittest.TestCase):
 
     def test_total_fits_the_warp_table(self):
         n = 0
-        for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt', 'ro_maps4a_warps.txt', 'ro_maps4b_warps.txt'):
+        for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt', 'ro_maps4a_warps.txt', 'ro_maps4b_warps.txt', 'ro_maps5_warps.txt'):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
         self.assertLessEqual(n, 768)                                                     # GsvrRoMaps.MaxWarps (512 -> 768 in this lane)
         self.assertGreater(n, 512)
-        self.assertEqual(n, 611)
+        self.assertEqual(n, 658)
         self.assertIn('MaxWarps = 768;', rd(SC, 'GsvrRoMaps.cs'))
 
     def test_chains_are_real_hops(self):
@@ -262,12 +265,12 @@ class Data(unittest.TestCase):
         cls = len(self.kind('mob', self.all))
         self.assertEqual(cls, len(set(r[1] for r in self.kind('mob', self.all))))      # a class once
         self.assertEqual(len(self.kind('mobel', self.all)), cls)
-        self.assertLess(cls, 192)                                                        # GsvrRoMobs.MaxCls
+        self.assertLess(cls, 224)                                                        # GsvrRoMobs.MaxCls (w57 maps5)
         self.assertLess(len(self.kind('drop', self.all)), 1536)                          # MaxDropRows
-        self.assertLess(len(self.kind('item', self.all)), 768)                           # MaxItems
+        self.assertLess(len(self.kind('item', self.all)), 1024)                          # MaxItems (w57 maps5)
         src = rd(SC, 'GsvrRoMobs.cs')
-        self.assertIn('MaxCls = 192, MaxDropRows = 1536, MaxItems = 768, MaxSpawns = 1024', src)
-        self.assertLess(len(spawn_all), 1024)                                            # MaxSpawns
+        self.assertIn('MaxCls = 224, MaxDropRows = 1536, MaxItems = 1024, MaxSpawns = 1280', src)
+        self.assertLess(len(spawn_all), 1280)                                            # MaxSpawns (w57 maps5: 1024 -> 1280)
         self.assertGreater(len(spawn_all), 900)
 
     def test_merge_is_reproducible(self):
@@ -294,7 +297,7 @@ class Data(unittest.TestCase):
             else:
                 self.assertRegex(fl, r'(?m)^mapflag %s [a-z ]*nomemo' % n)
         self.assertRegex(fl, r'(?m)^mapflag aldeba_in noteleport nomemo$')               # noteleport.txt + nomemo.txt: aldeba_in
-        self.assertIn('# 80 of 98 maps flagged', fl)
+        self.assertIn('# 88 of 110 maps flagged', fl)
 
     def test_no_game_data_words(self):
         self.assertNotRegex(self.txt.lower(), r'\.(spr|act|gat|gnd|rsw|rsm|bmp)\b')
@@ -398,7 +401,7 @@ class Generator(unittest.TestCase):
             rows = T.lane_warps(d)
         self.assertEqual([(r[0], r[1], r[5]) for r in rows], [('aldebaran', 139, 'mjolnir_12'), ('mjolnir_12', 199, 'aldebaran'), ('c_tower4', 153, 'c_tower2'), ('c_tower4', 68, 'c_tower4')])   # prt_fild02 / mjolnir_09 / not-lane / commented rows are dropped
         lines = T.warp_lines(rows)
-        self.assertEqual(len([ln for ln in lines if ' bridge#' in ln]), 4)
+        self.assertEqual(len([ln for ln in lines if ' bridge#' in ln]), 3)
         self.assertEqual(T.links_of(rows)['aldebaran'], {'mjolnir_12'})
         self.assertEqual(T.links_of(rows)['prt_fild05'], {'mjolnir_11'})                 # a bridge links the loaded field
         self.assertNotIn('c_tower4', [k for k, v in T.links_of(rows).items() if v == {'c_tower4'}])      # a same-map warp is no link

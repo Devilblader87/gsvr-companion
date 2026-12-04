@@ -230,7 +230,7 @@ class World(unittest.TestCase):
         from ro_conv import mobsets
         self.assertEqual(ms, mobsets.MOB_SPRITES, 'companion/ro_conv/mobsets.py is stale: run python3 -I tools/ro_fields_gen.py merge')
         self.assertEqual(di, mobsets.DROP_ITEMS)
-        self.assertEqual(len(ms), 69, 'every field / culvert / dungeon map of the world has monsters (27 + the 9 monster maps of the w46 maps2 lane + the 11 of the w53 maps3 lane + the 10 of the w54 maps4a lane + the 11 of the w54 maps4b lane: ten dungeon maps + Pyramid 1F + moc_fild07, the w56 job map 49 field)')
+        self.assertEqual(len(ms), 78, 'every field / culvert / dungeon map of the world has monsters (27 + the 9 monster maps of the w46 maps2 lane + the 11 of the w53 maps3 lane + the 10 of the w54 maps4a lane + the 11 of the w54 maps4b lane + the 8 fields + the one combat training room of the w57 maps5 lane)')
         for m in ms:
             self.assertIn(m, api.PACKS, '%s is a world map' % m)
             from ro_conv import mobskill_sets          # w53 mobskills: + the slave / class-change sprites its summoners bring (generated)

@@ -8,9 +8,9 @@ is on one of them or one warp away, kept under the on-demand RAM budget. Music +
 
 Classic PRE-RENEWAL rAthena (GPL-3.0) numbers only; labels are our own English names.
 
-How the player gets there (rAthena: prt_fild02 -> mjolnir_11 -> mjolnir_10 -> mjolnir_05 -> mjolnir_12 -> aldebaran; none of mjolnir_10 / 05 / prt_fild02 is a world map):
-  bridge#ald1/2  prt_fild05 (loaded) <-> mjolnir_11: stands in for prt_fild02 <-> mjolnir_11 (rAthena prtf012 / mjol010). The span + arrival cells are rAthena's own cells of the prt_fild05 <-> mjolnir_09 road
-                 (prtf013, mjol005): the Prontera field of the world that borders the Mjolnir mountains.
+How the player gets there (rAthena: prt_fild02 -> mjolnir_11 -> mjolnir_10 -> mjolnir_05 -> mjolnir_12 -> aldebaran; mjolnir_10 / 05 are not world maps; prt_fild02 is loaded by the w57 maps5 lane):
+  bridge#ald1    prt_fild05 (loaded) -> mjolnir_11: one-way shortcut over the still-unloaded mjolnir_09 (rAthena prtf013 span, arrival prtf012's cell). Since w57 the real mjol010 row in
+                 ro_maps5_warps.txt owns mjolnir_11 174,20 -> prt_fild02; bridge#ald2 is gone.
   bridge#ald3/4  mjolnir_11 <-> mjolnir_12: stands in for the walk over mjolnir_10 + mjolnir_05 (rAthena mjol16-1 / mjol08-1 cells, arrivals of mjol16 / mjol08).
   mjol012 / ald001  mjolnir_12 <-> aldebaran are the REAL rAthena warps.
   c_tower4 + alde_dun04 (KEY_MAPS): entered only through the key-gated Gatekeeper NPCs in rAthena; no row leads in here (QA jump only), the ways out are the real rows.
@@ -50,9 +50,10 @@ MVPS = ()
 KEY_MAPS = ('c_tower4', 'alde_dun04')
 
 # synthetic joins (module doc): (map, x, y, sx, sy, target, tx, ty, name); cells are rAthena's own cells (walkable), arrivals lie outside every span (tools/ro_maps4a_gen.py check)
+# w57 maps5: bridge#ald2 is gone - prt_fild02 is loaded now, so the real rAthena row mjol010 (mjolnir_11 174,20 -> prt_fild02 173,379) owns that span; bridge#ald1
+# (prt_fild05 -> mjolnir_11) stays one-way as the shortcut over the still-unloaded mjolnir_09 (the way back is mjolnir_11 -> prt_fild02 -> prt_fild06 -> prontera -> prt_fild05).
 BRIDGES = (
     ('prt_fild05', 105, 381, 5, 2, 'mjolnir_11', 174, 23, 'bridge#ald1'),       # rAthena prtf013 (prt_fild05 -> mjolnir_09) span, arrival = prtf012's cell on mjolnir_11 (the road from prt_fild02)
-    ('mjolnir_11', 174, 20, 4, 2, 'prt_fild05', 105, 378, 'bridge#ald2'),       # rAthena mjol010 span; arrival = mjol005's cell on prt_fild05 (105,378)
     ('mjolnir_11', 20, 220, 2, 4, 'mjolnir_12', 220, 29, 'bridge#ald3'),        # rAthena mjol16-1 span (towards mjolnir_10); arrival = mjol08's cell on mjolnir_12 (the road over mjolnir_05)
     ('mjolnir_12', 220, 26, 3, 2, 'mjolnir_11', 23, 220, 'bridge#ald4'),        # rAthena mjol08-1 span; arrival = mjol16's cell on mjolnir_11
 )

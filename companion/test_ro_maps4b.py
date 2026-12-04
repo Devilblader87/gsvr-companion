@@ -56,7 +56,7 @@ class Table(unittest.TestCase):
         self.assertEqual([maps4b.world_id(m) for m in maps4b.NAMES], list(range(87, 87 + N)))
         self.assertEqual(maps4b.PLANNED_BASE, maps4b.MAPS4B_BASE)                        # w55: the gap plan is dropped, maps4b follows maps4a contiguously
         self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 98)
+        self.assertEqual(len(api.MAP_ORDER), 110)
         for n in maps4b.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps4b.AREA[n], maps4b.AREAS)
@@ -163,9 +163,9 @@ class Warps(unittest.TestCase):
 
     def test_total_fits_the_warp_table(self):
         n = 0
-        for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt', 'ro_maps4a_warps.txt', 'ro_maps4b_warps.txt'):
+        for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt', 'ro_maps4a_warps.txt', 'ro_maps4b_warps.txt', 'ro_maps5_warps.txt'):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
-        self.assertEqual(n, 611)
+        self.assertEqual(n, 658)
         self.assertIn('MaxWarps = 768', rd(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoMaps.cs'))
         self.assertLessEqual(n, 768)
 
@@ -183,10 +183,10 @@ class Builder(unittest.TestCase):
         self.assertEqual(names, list(api.MAP_ORDER))
         b = maps4b.MAPS4B_BASE
         self.assertIn('RoMaps4bBase = %d' % b, src)
-        self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:], [maps4b.LABEL[m] for m in maps4b.NAMES])
-        self.assertEqual(builder_list(src, 'RoMapCluster', False)[b:], [-2] * N)
-        self.assertEqual(builder_list(src, 'RoMapTerrNeed', False)[b:], [maps4b.MEASURED[m][0] for m in maps4b.NAMES])
-        self.assertEqual(builder_list(src, 'RoMapObjNeed', False)[b:], [maps4b.MEASURED[m][1] for m in maps4b.NAMES])
+        self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + N], [maps4b.LABEL[m] for m in maps4b.NAMES])
+        self.assertEqual(builder_list(src, 'RoMapCluster', False)[b:b + N], [-2] * N)
+        self.assertEqual(builder_list(src, 'RoMapTerrNeed', False)[b:b + N], [maps4b.MEASURED[m][0] for m in maps4b.NAMES])
+        self.assertEqual(builder_list(src, 'RoMapObjNeed', False)[b:b + N], [maps4b.MEASURED[m][1] for m in maps4b.NAMES])
         self.assertIn('const float RoOnDemandBudgetMB = %df;' % maps4b.ONDEMAND_BUDGET_MB, src)
         self.assertIn('RoMaps4bWarpsPath', src)
         self.assertIn('ro_maps4b_warps.txt', src)
@@ -244,12 +244,12 @@ class Data(unittest.TestCase):
         cls = len(self.kind('mob', self.all))
         self.assertEqual(cls, len(set(r[1] for r in self.kind('mob', self.all))))      # a class once
         self.assertEqual(len(self.kind('mobel', self.all)), cls)
-        self.assertLess(cls, 192)                                                        # GsvrRoMobs.MaxCls
+        self.assertLess(cls, 224)                                                        # GsvrRoMobs.MaxCls (w57 maps5)
         self.assertLess(len(self.kind('drop', self.all)), 1536)                          # MaxDropRows
-        self.assertLess(len(self.kind('item', self.all)), 768)                           # MaxItems
+        self.assertLess(len(self.kind('item', self.all)), 1024)                          # MaxItems (w57 maps5)
         src = rd(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoMobs.cs')
-        self.assertIn('MaxCls = 192, MaxDropRows = 1536, MaxItems = 768, MaxSpawns = 1024', src)
-        self.assertLess(len(spawn_all), 1024)                                            # MaxSpawns
+        self.assertIn('MaxCls = 224, MaxDropRows = 1536, MaxItems = 1024, MaxSpawns = 1280', src)
+        self.assertLess(len(spawn_all), 1280)                                            # MaxSpawns (w57 maps5: 1024 -> 1280)
 
     def test_merge_is_reproducible(self):
         sys.path.insert(0, os.path.join(ROOT, 'tools'))

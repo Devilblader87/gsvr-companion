@@ -13,8 +13,8 @@ Why each map (rAthena npc/pre-re/jobs/1-1/*.txt, GPL-3.0; numbers only):
   moc_prydb1  Pyramid basement: Thief Guide (39,129) + Comrade (42,133)
   job_thief1  the mushroom farm of the Thief test
   moc_fild07  Sograt Desert 07 (north of Morroc): Mother Marthilda, one of the three ascetics of the Acolyte pilgrimage (41,355)
-Not loaded (their test parts stay data only): prt_fild03 (Father Rubalkabara: needs prt_fild02 + prt_fild03, no road from the loaded fields), izlu2dun (the Byalan
-Island Kafra of the Merchant test).
+Not loaded as job maps: izlu2dun (the Byalan Island Kafra of the Merchant test). prt_fild03 (Father Rubalkabara) is a world map since w57 maps5, so the Acolyte
+pilgrimage can reach him (the job lane keeps izlu2dun data only).
 """
 
 JOBMAP_BASE = 43

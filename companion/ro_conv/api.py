@@ -12,7 +12,7 @@ map only (docs/design/ro_multimap.md: the world loads every map of PACKS at once
 import os
 import struct
 
-from . import equip, items, jobs, mappack, sprite, towns, culvert, dungeons, jobmaps, maps2, maps3, maps4a, maps4b, ui, roefx, npcs
+from . import equip, items, jobs, mappack, sprite, towns, culvert, dungeons, jobmaps, maps2, maps3, maps4a, maps4b, maps5, ui, roefx, npcs
 from .grf import Vfs, GrfError, MAGICS
 
 VERSION = 'ro-%d.%d' % (mappack.TOOL_VERSION, sprite.RSAN_VERSION)
@@ -52,8 +52,11 @@ for _m in maps4a.NAMES:
 # maps wave 4b (docs/design/ro_maps4b.md, w54): Sograt Desert 19, Sphinx 1-5, Pyramid 2F-4F + basement 2-3 = ids 87..97 (maps4b.MAPS4B_BASE, contiguous behind maps4a), on demand like the dungeons
 for _m in maps4b.NAMES:
     PACKS.setdefault(_m, {'kind': 'zone', 'label': maps4b.LABEL[_m]})
+# maps wave 5 (docs/design/ro_maps5.md, w57): the missing Prontera field ring prt_fild01-03 / 06 / 07 / 09-11 + the Novice Training Grounds new_zone01-04 = ids 98..109 (maps5.MAPS5_BASE, contiguous behind maps4b), on demand like the dungeons
+for _m in maps5.NAMES:
+    PACKS.setdefault(_m, {'kind': 'zone', 'label': maps5.LABEL[_m]})
 MAP_ORDER = tuple(PACKS)                                       # == GsvrRoMaps.mapNames in the scene (one index per map on both sides)
-PREBUILD_ORDER = tuple(m for m in MAP_ORDER if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES)
+PREBUILD_ORDER = tuple(m for m in MAP_ORDER if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES)
 # w42 ui-a (docs/design/ro_ui.md): the original interface atlas = its own small pack 'roui' (NOT in PACKS: the world loads every PACKS entry as a map). The build manager
 # serves it like the audio packs (rosebuild merges UI_PACKS); the world asks for it once, right after the start map (GsvrRoFetch ui). Prebuilt right after the start map.
 UI_PACKS = {ui.UI_PACK: {'kind': 'ui', 'label': 'Interface'}}
@@ -66,7 +69,7 @@ PREBUILD_ORDER = PREBUILD_ORDER[:1] + (ui.UI_PACK, roefx.FX_PACK) + PREBUILD_ORD
 NPC_PACKS = dict(npcs.NPC_PACKS)
 _NPC_FIRST = tuple(g for g in npcs.NPC_ORDER if npcs.group_of(MAP_ORDER[0]) == g)
 PREBUILD_ORDER = PREBUILD_ORDER[:3] + _NPC_FIRST + PREBUILD_ORDER[3:] + tuple(g for g in npcs.NPC_ORDER if g not in _NPC_FIRST)
-NO_PREBUILD = frozenset(dungeons.NAMES) | frozenset(jobmaps.NAMES) | frozenset(maps2.NAMES) | frozenset(maps3.NAMES) | frozenset(maps4a.NAMES) | frozenset(maps4b.NAMES)                                    # never built in the background: only when the world asks (docs/design/ro_dungeons.md)
+NO_PREBUILD = frozenset(dungeons.NAMES) | frozenset(jobmaps.NAMES) | frozenset(maps2.NAMES) | frozenset(maps3.NAMES) | frozenset(maps4a.NAMES) | frozenset(maps4b.NAMES) | frozenset(maps5.NAMES)                                    # never built in the background: only when the world asks (docs/design/ro_dungeons.md)
 SPRITE_PACK = 'prontera'                                       # the ONLY pack with RSAT / RSAN: the world builds the sprite set once
 
 # w36 sound lane (docs/design/ro_sound.md): audio / effect packs next to the map packs. NOT in PACKS (the world loads every PACKS entry as a map); the lead merges them
@@ -88,11 +91,11 @@ def warm_after(name):
     """rosebuild W10 warm-up hook: the world asked for `name` -> the maps it asks for next (they go to the front of the background queue).
     Towns: the world fetches only the maps resident around the player (GsvrRoMaps.LResident == towns.resident), in map id order; the culvert floors are built after each other once
     one is asked for; the dungeons lane never warms in the background (on demand only, docs/design/ro_dungeons.md)."""
-    if name not in MAP_ORDER or name in dungeons.NAMES or name in jobmaps.NAMES or name in maps2.NAMES or name in maps3.NAMES or name in maps4a.NAMES or name in maps4b.NAMES:          # w46 maps2 + w41: the job maps are on demand like the dungeons
+    if name not in MAP_ORDER or name in dungeons.NAMES or name in jobmaps.NAMES or name in maps2.NAMES or name in maps3.NAMES or name in maps4a.NAMES or name in maps4b.NAMES or name in maps5.NAMES:          # w46 maps2 + w41: the job maps are on demand like the dungeons
         return []
     if name in culvert.NAMES:
         return culvert.warm_after(name)
-    return [m for m in towns.warm_after(name, names=MAP_ORDER) if m not in dungeons.NAMES and m not in culvert.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES]
+    return [m for m in towns.warm_after(name, names=MAP_ORDER) if m not in dungeons.NAMES and m not in culvert.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES]
 
 
 def pack_version(name):

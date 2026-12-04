@@ -54,7 +54,7 @@ class Table(unittest.TestCase):
         self.assertEqual(tuple(api.MAP_ORDER[maps3.MAPS3_BASE:maps3.MAPS3_BASE + 13]), maps3.NAMES)
         self.assertEqual([maps3.world_id(m) for m in maps3.NAMES], list(range(62, 75)))
         self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 98)                                         # w54: + the 12 maps of the maps4a lane (ids 75..86) + the 11 maps4b maps (87..97)
+        self.assertEqual(len(api.MAP_ORDER), 110)                                         # w54: + the 12 maps of the maps4a lane (ids 75..86) + the 11 maps4b maps (87..97)
         for n in maps3.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps3.AREA[n], maps3.AREAS)
@@ -241,12 +241,12 @@ class Data(unittest.TestCase):
         cls = len(self.kind('mob', self.all))
         self.assertEqual(cls, len(set(r[1] for r in self.kind('mob', self.all))))      # a class once
         self.assertEqual(len(self.kind('mobel', self.all)), cls)
-        self.assertLess(cls, 192)                                                        # GsvrRoMobs.MaxCls
+        self.assertLess(cls, 224)                                                        # GsvrRoMobs.MaxCls (w57 maps5)
         self.assertLess(len(self.kind('drop', self.all)), 1536)                          # MaxDropRows
-        self.assertLess(len(self.kind('item', self.all)), 768)                           # MaxItems
+        self.assertLess(len(self.kind('item', self.all)), 1024)                          # MaxItems (w57 maps5)
         src = rd(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoMobs.cs')
-        self.assertIn('MaxCls = 192, MaxDropRows = 1536, MaxItems = 768, MaxSpawns = 1024', src)
-        self.assertLess(len(spawn_all), 1024)                                            # MaxSpawns (w53: 768 -> 1024, the merged table holds 800+)
+        self.assertIn('MaxCls = 224, MaxDropRows = 1536, MaxItems = 1024, MaxSpawns = 1280', src)
+        self.assertLess(len(spawn_all), 1280)                                            # MaxSpawns (w57 maps5: 1024 -> 1280) (w53: 768 -> 1024, the merged table holds 800+)
         self.assertGreater(len(spawn_all), 768)
 
     def test_merge_is_reproducible(self):
@@ -270,7 +270,7 @@ class Data(unittest.TestCase):
         for n in maps3.NAMES:
             self.assertRegex(fl, r'(?m)^mapflag %s [a-z ]*nomemo' % n)                   # npc/mapflag/nomemo.txt lists every one of the 13
         self.assertRegex(fl, r'(?m)^mapflag gef_dun03 noteleport nomemo$')               # npc/mapflag/noteleport.txt: gef_dun03
-        self.assertIn('# 80 of 98 maps flagged', fl)                                      # w54 maps4a: 60 of 75 + 10 of the 12 maps4a maps + 10 of the 11 maps4b maps
+        self.assertIn('# 88 of 110 maps flagged', fl)                                      # w54 maps4a: 60 of 75 + 10 of the 12 maps4a maps + 10 of the 11 maps4b maps
 
     def test_no_game_data_words(self):
         self.assertNotRegex(self.txt.lower(), r'\.(spr|act|gat|gnd|rsw|rsm|bmp)\b')
