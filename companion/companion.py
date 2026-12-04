@@ -1205,10 +1205,13 @@ class State:
         xg = plugins.game_of(mod)
         return (plugins.call_game(xg, "models_conv", self) if xg is not None else None) or self.mconv
 
-    def models_worker(self, stop):
+    def models_worker(self, stop, with_bg=True):
         """Own thread for the model packs (a first build takes about a minute): map requests never wait behind it.
         After the first index scan it prewarms the pack of every installed mod that has a model profile, so the
-        first visit after an update finds it in the cache; a real request always goes first."""
+        first visit after an update finds it in the cache; a real request always goes first.
+        with_bg=False: the background prewarm / NFSU2 tile pre-build run on models_bg_worker's own thread (main() starts both). A background converter
+        that the scheduler PAUSED (play=1, another game's world, a live job) would otherwise block this thread, and the live request behind it
+        (a plug-in game's models= request) would wait until the paused tile build is resumed and finished (field log 2026-12-04, 4 minutes)."""
         while not stop.is_set():
             self.models_wake.wait(2.0)
             self.models_wake.clear()
@@ -1218,13 +1221,13 @@ class State:
                 if mjob is None and not self.playing():  # comp-preempt: a warm request only when no live one waits (lowest priority); comp-throttle: not while playing
                     wjob, self.models_warm_job = self.models_warm_job, None
                 warm = None
-                if mjob is None and wjob is None:        # background prewarm: skip the games of other worlds while a world is open
+                if with_bg and mjob is None and wjob is None:        # background prewarm: skip the games of other worlds while a world is open
                     for i, m in enumerate(self.prewarm):
                         if self.bg_allowed(m):
                             warm = self.prewarm.pop(i)
                             break
                 tile = None
-                if mjob is None and wjob is None and warm is None and self.tileprebuild.active() and self.nfsmodels is not None \
+                if with_bg and mjob is None and wjob is None and warm is None and self.tileprebuild.active() and self.nfsmodels is not None \
                         and self.bg_allowed(nfsu2.MOD):
                     tile = True                          # NFSU2 city prebuild: lowest priority (after a live request, warm request and prewarm)
                 tok = None
@@ -1257,9 +1260,37 @@ class State:
                 with buildsched.SCHED.scope(buildsched.BG, nfsu2.MOD):
                     self.tileprebuild.step(self, self.nfsmodels, log=log)
             with self.lock:
-                more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or any(self.bg_allowed(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))
+                more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
             if more:
                 self.models_wake.set()
+
+    def models_bg_worker(self, stop):
+        """Own thread for the BACKGROUND model work (prewarm of installed mods, NFSU2 city tile pre-build): see models_worker(with_bg=False).
+        It polls every 2 s (no wake event of its own needed: a background item may start a little later, never earlier than before)."""
+        while not stop.is_set():
+            stop.wait(2.0)
+            if stop.is_set():
+                break
+            while not stop.is_set():
+                warm = tile = None
+                with self.lock:
+                    if self.models_job is None:          # a live request pending: it goes first, background work waits for the next round
+                        for i, m in enumerate(self.prewarm):
+                            if self.bg_allowed(m):
+                                warm = self.prewarm.pop(i)
+                                break
+                        if warm is None and self.tileprebuild.active() and self.nfsmodels is not None and self.bg_allowed(nfsu2.MOD):
+                            tile = True
+                if warm and self.mconv is not None:
+                    with buildsched.SCHED.scope(buildsched.BG, buildsched.game_id(warm)):              # P3 / P4: the remaining packs
+                        models.prewarm(self, self.models_conv(warm), warm, log)
+                elif tile:
+                    with buildsched.SCHED.scope(buildsched.BG, nfsu2.MOD):
+                        did = self.tileprebuild.step(self, self.nfsmodels, log=log)
+                    if not did:
+                        break
+                else:
+                    break
 
     def holo_worker(self, stop):
         """Own thread for the hologram bundles (a first build of a big series takes some seconds to a minute): map requests
@@ -2056,7 +2087,8 @@ def main(argv=None):
             st.prewarm = [m for m in models.PREWARM_MODS + tuple(m for _g, ms in plugins.each_game("prewarm_mods", st) for m in (ms or ())) if m in st.index]
         if st.prewarm:
             log("models: prewarming " + ", ".join(st.prewarm) + " in the background")
-    threading.Thread(target=st.models_worker, args=(stop,), daemon=True).start()
+    threading.Thread(target=st.models_worker, args=(stop, False), daemon=True).start()
+    threading.Thread(target=st.models_bg_worker, args=(stop,), daemon=True).start()   # background prewarm / tile pre-build never block a live models= request
     threading.Thread(target=st.holo_worker, args=(stop,), daemon=True).start()
     plugins.each_game("start", st, stop)
     if st.nfspre is not None:
