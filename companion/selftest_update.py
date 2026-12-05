@@ -214,10 +214,10 @@ def test_versions():
     check(cv("v0.4.0-rc1", "v0.4.0") == -1 and cv("v0.4.0-rc2", "v0.4.0-rc1") == 1 and cv("v0.4.1-rc1", "v0.4.0") == 1,
           "pre-release sorts below its release")
     # 0.9.67 beta channel: natural order of the pre-release part (numbers as numbers, '.'/'-' separated)
-    order = ["v0.9.66-cod9", "v0.9.66-cod9b", "v0.9.66-cod10", "v0.9.66-cod10-nfs1", "v0.9.66-cod11", "v0.9.66",
+    order = ["v0.9.66-t9", "v0.9.66-t9b", "v0.9.66-t10", "v0.9.66-t10-nfs1", "v0.9.66-t11", "v0.9.66",
              "v0.9.67-beta.1", "v0.9.67-beta.2", "v0.9.67-beta.10", "v0.9.67", "v0.9.67.1", "v0.9.68-beta.1"]
     check(all(cv(a, b) == -1 for i, a in enumerate(order) for b in order[i + 1:]),
-          "natural pre-release order (beta.2 < beta.10 < release, cod9b < cod10, release above its pre-releases)")
+          "natural pre-release order (beta.2 < beta.10 < release, t9b < t10, release above its pre-releases)")
     check(cv("v0.9.67-beta.2", "0.9.67-beta.2") == 0 and cv("v0.9.67-Beta.3", "v0.9.67-beta.2") == 1, "same / case-insensitive beta tags")
     def old_pv(s):                                    # <= 0.9.66 parse_version verbatim (pre-release = plain string)
         s = str(s).strip()
@@ -236,8 +236,8 @@ def test_versions():
             pass
     check(True, "beta/<version> tags are invisible to <= 0.9.66 updaters (their parse_version rejects them)")
     check(pv("beta/0.9.67-beta.2") == pv("v0.9.67-beta.2") and cv("beta/0.9.67-beta.10", "beta/0.9.67-beta.2") == 1
-          and cv("beta/0.9.67-beta.1", "0.9.66-cod10-nfs1") == 1 and cv("v0.9.67", "beta/0.9.67-beta.10") == 1,
-          "beta/ tags parse and order like v tags (beta.10 > beta.2, > cod10-nfs1, below the 0.9.67 release)")
+          and cv("beta/0.9.67-beta.1", "0.9.66-t10-nfs1") == 1 and cv("v0.9.67", "beta/0.9.67-beta.10") == 1,
+          "beta/ tags parse and order like v tags (beta.10 > beta.2, > t10-nfs1, below the 0.9.67 release)")
     check(updater.tag_version("beta/0.9.67-beta.1") == "0.9.67-beta.1" and updater.tag_version("v0.9.65") == "0.9.65", "tag_version")
     bad = 0
     for s in ("", "latest", "v1.x", "1..2", "v1.2.3.4.5"):
@@ -354,12 +354,12 @@ def test_channel(tmp):
             publish(fake, tag, key, data, sha, prerelease=pre)
         cl = updater.Client(fake.base)
         st = updater.check_for_update(client=cl, key=key, prereleases=False, current="0.9.64")
-        be = updater.check_for_update(client=cl, key=key, prereleases=True, current="0.9.66-cod10-nfs1")
+        be = updater.check_for_update(client=cl, key=key, prereleases=True, current="0.9.66-t10-nfs1")
         check(st["latest"] == "v0.9.65" and st["status"] == "available", "stable channel: latest stable only (%s)" % st["latest"])
         check(be["latest"] == "beta/0.9.67-beta.10" and be["status"] == "available" and be["version"] == "0.9.67-beta.10",
               "beta channel: newest test build beta.10 (%s); stable skips beta/ tags even if not flagged pre-release" % be["latest"])
         inst = os.path.join(tmp, "chan_inst"); os.makedirs(inst)
-        updater.write_manifest(inst, "0.9.66-cod10-nfs1", key, [])
+        updater.write_manifest(inst, "0.9.66-t10-nfs1", key, [])
         updater.install(be, root=inst, kind="source", client=cl, log=lambda *_a: None)
         check(open(os.path.join(inst, "companion", "a.py")).read() == "beta/0.9.67-beta.10", "beta/ release installs (manifest version check passes)")
         cur = updater.check_for_update(client=cl, key=key, prereleases=False, current="0.9.67-beta.10")

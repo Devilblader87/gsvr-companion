@@ -12,6 +12,9 @@
                                      @progress / @result / @error lines on stdout)
     <exe> --run-ro-build NAME INSTALL OUT
                                      the same for a Ragnarok Online pack (converter ro_conv)
+    <exe> --run-unity-build SPEC GAME_ROOT CACHE_DIR
+                                     build one Unity game pack (unity.<game>.<scene>) in this process (tools/win_smoke.sh: frozen release gate);
+                                     writes <CACHE_DIR>/unity_result.json, exit 0 = pack built
     <exe> --selftest                 headless GUI-controller self-test (gui.py --selftest)
     <exe> --update-check             print the update check result (no install)
     <exe> --version                  print the version
@@ -205,6 +208,18 @@ def main(argv=None):
         print("[memcap] child allocating %d MB with a %d MB cap: exit %s, %s | %s" % (alloc, cap, r.returncode,
               "STOPPED by the cap" if capped else "NOT STOPPED", tail[:200]))
         return 0 if capped else 1
+    if argv[:1] == ["--run-unity-build"]:                # one Unity pack build in this process (the frozen release gate, tools/win_smoke.sh)
+        if len(argv) != 4:
+            print("usage: --run-unity-build SPEC GAME_ROOT CACHE_DIR", file=sys.stderr)
+            return 2
+        import json, unitygame
+        spec, root, cache = argv[1:]
+        os.makedirs(cache, exist_ok=True)
+        r = unitygame.CompanionBuilder().build(cache, spec, root, log=lambda m: print(m, flush=True))
+        with open(os.path.join(cache, "unity_result.json"), "w", encoding="utf-8") as fh:
+            json.dump({"spec": spec, "path": r.get("path"), "size": r.get("size"), "seconds": r.get("seconds"), "cached": r.get("cached")}, fh)
+        print("@result " + json.dumps({"size": r.get("size"), "seconds": r.get("seconds")}), flush=True)
+        return 0
     if argv[:1] == ["--unity-smoke"]:                    # frozen check: UnityPy + its native decoders are inside the build
         return 0 if unity_smoke() else 1
     if argv[:1] == ["--build-id"]:                       # per-build id of a plug-in build ("" = plain build)

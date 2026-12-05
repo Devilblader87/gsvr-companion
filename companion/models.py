@@ -278,16 +278,19 @@ PREWARM_MODS = ("cstrike", "valve", "svencoop", "gearbox", "bshift", "ricochet",
 
 
 def prewarm(state, mconv, mod, log):
-    """Background cache fill (no status change): the same build a request would do, so a later request is a hit."""
+    """Background cache fill (no status change): the same build a request would do, so a later request is a hit.
+    Returns {state: ready|error, seconds?, error?} for status.json "models_queue" (the log tail stays as before)."""
     with state.lock:
         entry = state.index.get(mod)
     if entry is None:
-        return
+        return {"state": "error", "error": f"mod '{mod}' not in the index"}
     try:
         r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
         log(f"models: prewarm {mod} {'already cached' if r['cached'] else 'built in ' + str(r['seconds']) + ' s'}")
+        return {"state": "ready", "seconds": r.get("seconds")}
     except Exception as ex:                     # noqa: BLE001
         log(f"models: prewarm {mod} failed: {ex}")
+        return {"state": "error", "error": str(ex)[:300]}
 
 
 def run_job(state, mconv, job, log, cancel=None):

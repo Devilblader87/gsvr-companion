@@ -26,8 +26,8 @@ Route (the existing model-pack route, nothing new for the world protocol):
   [GSVR-REQ] models=nfsu2.events.all req=<n>    -> the event catalogue (JSON, nfsu2-tracks: every race event of the install with kind, display name, laps,
                                                   route length, start grid / barrier groups, 64-point route outline; GsvrNfsTrackBoard)
 TILE PREBUILD: nfsu2.TilePrebuild (companion.py models_worker) converts the first TILE_PREBUILD tiles nearest the city origin in the background at the
-lowest priority, so the world's GSB1 tile boxes (several tiles per <= 100 MB download) are cache hits and it only instantiates them; TILE_KEEP is a
-separate prune budget, --no-nfsu2-tile-prebuild / --no-prewarm turns it off (docs/nfsu2_city.md).
+lowest priority, so the world's GSB1 tile boxes (several tiles per <= 100 MB download) are cache hits and it only instantiates them; the "tile"
+kind has its own size budget, --no-nfsu2-tile-prebuild / --no-prewarm turns it off (docs/nfsu2_city.md).
 status.json "ownership": {"nfsu2": true} once an install with SPEED2.EXE + GLOBAL/GLOBALB.BUN + CARS/ was found; /index.json "nfsu2" lists the
 cars (lower-case ids of CARS/<NAME>/GEOMETRY.BIN with a physics record), ROOMS and TRACKS the install has.
 
@@ -37,7 +37,7 @@ An install is found, in this order:
   3. the default folder <Program Files (x86)>\\EA GAMES\\Need for Speed Underground 2 (and Program Files), source "default"
 Nothing is copied or executed: the converter reads the files in place (never SPEED2.EXE), the packs go to the companion cache.
 """
-import hashlib, json, os, re, shlex, struct, subprocess, sys, time
+import hashlib, json, os, re, shlex, struct, subprocess, sys, threading, time
 
 import prebuildmemo, buildprog, builder, runtime
 
@@ -57,14 +57,61 @@ SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile|events|art|musi
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
 PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.gsn$")
+# prune sees the music .gsm packs too (PACK_FILE is the .gsn catalogue / converter check)
+CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.(?:gsn|gsm)$")
+CACHE_FILE_LOOSE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-.*\.(?:gsn|gsm)$")
 BATCH_MAX = 90 * 1024 * 1024               # one GSB1 box (models=a,b,c) stays under VRChat's ~100 MB string download
 BATCH_PARTS = 24
 BOX_MAGIC = b"GSB1"
 ART_CONVERTER = "nfsu2_art.py"             # garage art (the title key art): GSNA image pack
 CAREER_CONVERTER = "nfsu2_career.py"       # career pack (nfsu2.career.all): compact JSON of the career tables (docs/nfsu2_career.md)
 MUSIC_CONVERTER = "nfsu2_music.py"         # EA Trax soundtrack (EALayer3 streams of SDATA/sdat.viv): JSON index + GSNM track packs
-MUSIC_KEEP = 8                             # GSNM packs kept (a stereo float32 track is ~38 MB); the index + art packs count with the normal KEEP
-KEEP = 100                                 # GSN1 packs kept in the cache besides the pinned garage packs (car ~4.6 MB, room ~11 MB, track ~8 MB, tune ~8.5 MB, sound sets)
+# nfsu2-prune: one cache budget per pack kind (GB), LRU only within that kind. A pack of a converter version older than the
+# current one is dropped first (it can never become a cache hit again); only then are current-version packs evicted, oldest
+# first, until that kind fits its budget. The old single KEEP=100 group mixed 105 track packs + 58 car/tune + rooms + events
+# + sound sets (>180 packs), so the track pre-build churned packs forever and could even evict the event catalogue.
+KIND_BUDGET_GB = {
+    "car": 0.5,        # garage cars are pinned; fallback when the garage pre-build is off (car ~4.6 MB)
+    "tune": 0.8,       # garage tunes are pinned; fallback (tune ~8.5 MB)
+    "track": 3.0,      # every route of the event catalogue (105 tracks x ~8 MB = ~0.84 GB) fits, pre-build targets are pinned too
+    "tile": 3.0,       # TILE_PREBUILD (128) city tiles; the planned tiles are pinned, too
+    "music": 0.4,      # ~8 GSNM tracks at ~38 MB; the music index is always pinned
+}
+DEFAULT_BUDGET_GB = 0.1
+# Kinds/ids that are tiny metadata or the garage/world UI and must never disappear because of a size budget: rooms, the
+# event catalogue (the world reports missing career files without it), art + font/ui packs, sound sets, career tables,
+# the open-city index and the music index. Their old converter versions are kept as well (an update never leaves the
+# world without career data before the next build).
+ALWAYS_PINNED_KINDS = frozenset(("room", "events", "art", "sound", "career", "city"))
+ALWAYS_PINNED_IDS = frozenset((("music", "index"),))
+
+
+def kind_budget_bytes(kind):
+    """cache budget of one pack kind in bytes (KIND_BUDGET_GB; DEFAULT_BUDGET_GB for a kind without an entry)."""
+    return int(KIND_BUDGET_GB.get(kind, DEFAULT_BUDGET_GB) * 1024 ** 3)
+
+
+def cache_file_parts(filename):
+    """'nfsu2-<kind>-<ident>-<hash>-<version>.gsn|gsm' -> (kind, ident, version); None for anything else. The loose fallback keeps a
+    synthetic / hand-made cache file (tests, old tooling) in its kind's budget as a current-version pack (version "")."""
+    m = CACHE_FILE.match(filename)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    m = CACHE_FILE_LOOSE.match(filename)
+    if m:
+        return m.group(1), m.group(2), ""
+    return None
+
+
+def _drop_pack(cache_dir, filename, log=print):
+    try:
+        os.remove(os.path.join(cache_dir, filename))
+    except OSError:
+        return False
+    log(f"nfsu2: dropped old pack {filename}")
+    return True
+
+
 # nfsu2-preload: the cars of the world's car lot (GsvrNfsCarLot.Rows; test_nfsu2_prebuild checks the list against the world source). The background pre-build
 # (nfsprebuild.py) builds car + tune pack of each of them (29 x 4.6 + 29 x 8.5 MB = ~380 MB) and PackBuilder.pinned keeps them out of the prune.
 GARAGE_CARS = ("3000gt", "eclipse", "lancerevo8", "240sx", "350z", "sentra", "skyline", "g35", "celica", "corolla", "supra", "is300", "civic", "rsx", "miata",
@@ -357,8 +404,7 @@ def box_head(req, sizes):
 
 # ─────────────────────────────── open-city tile prebuild (docs/nfsu2_city.md) ───────────────────────────────
 TILE_REGION = "a"          # the world's GsvrNfsCityStream.region default
-TILE_PREBUILD = 128        # tiles the companion keeps prebuilt around the city origin (stops there; TILE_KEEP holds them)
-TILE_KEEP = 160            # cached tile packs (own prune budget, so the 58 car / tune packs of the garage never compete)
+TILE_PREBUILD = 128        # tiles the companion keeps prebuilt around the city origin (stops there; KIND_BUDGET_GB["tile"] holds them)
 TILE_MAX_STREAK = 4        # failed builds in a row stop the prebuild queue
 
 
@@ -503,6 +549,9 @@ class TilePrebuild:
                 with open(r["path"], "rb") as fh:
                     data = fh.read()
                 self.plan(data, log=log, memo=memo)
+                pin = getattr(builder, "pin", None)
+                if callable(pin):
+                    pin([parse_spec(s) for s in self.queue])    # nfsu2-prune: the planned tiles are never evicted by a later build of this pass
             except Exception as ex:                          # noqa: BLE001 - missing files / converter error: no prebuild
                 self.need_plan = False
                 if memo.record(spec, ex):
@@ -760,7 +809,8 @@ class PackBuilder:
         self.timeout = timeout
         self.template = runtime.script_prefix(self.frozen) + " build {kind} {ident} --game-root {game_root} --out {out}"
         self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template).encode()).hexdigest()[:12]
-        self.pinned = frozenset()          # nfsu2-preload: {(kind, ident)} the background pre-build keeps (nfsprebuild.pinned_specs): never pruned, not counted in KEEP
+        self.pinned = frozenset()          # nfsu2-preload: {(kind, ident)} the background pre-builds keep (nfsprebuild.pinned_specs): never pruned, not counted in a budget
+        self._pin_lock = threading.Lock()
         self.zfix = builder.zfix_version(os.path.dirname(self.converter))       # z-fighting pass (docs/zfix.md): part of the cache key
         if self.zfix:
             self.version += "-" + self.zfix
@@ -774,38 +824,61 @@ class PackBuilder:
             out[1:1] = ["-X", "utf8"]
         return out
 
+    def pin(self, specs):
+        """Add specs {(kind, ident)} the background pre-builds are targeting: they are exempt from prune for the CURRENT converter
+        version. Union (never replace): the garage, track and tile pre-builds run on different threads against this one builder."""
+        with self._pin_lock:
+            self.pinned = frozenset(self.pinned) | frozenset(specs)
+
     def prune(self, cache_dir, keep_path, log=print):
-        """Keep KEEP non-tile GSN1 packs (cars / tunes / rooms / tracks), TILE_KEEP city tile packs (own budget, so the
-        tile prebuild of the open city never pushes a garage pack out) and MUSIC_KEEP music packs. Newest mtime wins. Pinned garage packs of the CURRENT converter version (self.pinned) are exempt and not counted;
-        a pinned spec of an older converter version is an ordinary (old) pack."""
-        groups = {"pack": [], "tile": [], "music": []}
+        """Drop cache packs by KIND, never across kinds. Per kind:
+          1. packs of a converter version other than this builder's are dead weight (the version is part of the cache key): drop
+             them first - except ALWAYS_PINNED_KINDS / ALWAYS_PINNED_IDS, which never go;
+          2. current-version packs of a pinned spec (self.pinned: garage / track / tile pre-build targets) are exempt;
+          3. current-version packs then fall to an LRU size budget (KIND_BUDGET_GB): oldest mtime first until the kind fits.
+        keep_path (the pack just built) is never removed. A single group mixing tracks, cars, rooms and events - the old KEEP=100 -
+        let the track pre-build evict its own packs and even the event catalogue."""
         try:
             names = os.listdir(cache_dir)
         except OSError:
             return
+        keep = os.path.abspath(keep_path) if keep_path else ""
+        with self._pin_lock:
+            pinned = frozenset(self.pinned)
+        groups = {}
         for f in names:
-            if not f.startswith(MOD + "-"):
+            parsed = cache_file_parts(f)
+            if parsed is None:
                 continue
-            if f.endswith(".gsm"):
-                groups["music"].append(f)
-            elif f.endswith(".gsn") and f.startswith(MOD + "-tile-"):
-                groups["tile"].append(f)
-            elif f.endswith(".gsn"):
-                groups["pack"].append(f)
-        for key, keep in (("pack", KEEP), ("tile", TILE_KEEP), ("music", MUSIC_KEEP)):
+            kind, ident, version = parsed
+            p = os.path.join(cache_dir, f)
             try:
-                packs = sorted((os.path.getmtime(os.path.join(cache_dir, f)), f) for f in groups[key])
+                st = os.stat(p)
             except OSError:
                 continue
-            if self.pinned:
-                packs = [(m, f) for m, f in packs if not self.is_pinned(f)]
-            for _m, f in packs[:-keep]:
-                if os.path.join(cache_dir, f) != keep_path:
-                    try:
-                        os.remove(os.path.join(cache_dir, f))
-                        log(f"nfsu2: dropped old pack {f}")
-                    except OSError:
-                        pass
+            groups.setdefault(kind, []).append((st.st_mtime, st.st_size, f, ident, version, p))
+        for kind, entries in groups.items():
+            if kind in ALWAYS_PINNED_KINDS:
+                continue                                   # rooms / events / art / sound / career / city index: never pruned
+            current = []
+            for ent in entries:
+                _mtime, _size, f, ident, version, p = ent
+                if (kind, ident) in ALWAYS_PINNED_IDS or os.path.abspath(p) == keep:
+                    continue
+                if version and version != self.version:     # superseded by the current converter key: drop before any LRU
+                    _drop_pack(cache_dir, f, log)
+                else:
+                    current.append(ent)
+            budget = kind_budget_bytes(kind)
+            live = [ent for ent in current if (kind, ent[3]) not in pinned]
+            used = sum(ent[1] for ent in live)
+            if used <= budget:
+                continue
+            for _mtime, size, f, _ident, _version, _p in sorted(live, key=lambda e: (e[0], e[2])):
+                if used <= budget:
+                    break
+                if _drop_pack(cache_dir, f, log):
+                    used -= size
 
     def is_pinned(self, filename):
         """nfsu2-<kind>-<ident>-<inputhash16>-<version>[-zfix].gsn of a pinned spec and of this converter version"""

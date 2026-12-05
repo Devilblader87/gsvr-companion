@@ -84,13 +84,24 @@ _PRE_TOKEN = re.compile(r"\d+|[A-Za-z]+")
 
 def _pre_key(pre):
     """natural order of the pre-release part: split at '.' / '-' and at digit/letter changes, numbers compare as numbers
-    (beta.2 < beta.10, cod9b < cod10) and below words at the same place (semver rule); a shorter prefix sorts first."""
+    (beta.2 < beta.10, t9b < t10) and below words at the same place (semver rule); a shorter prefix sorts first."""
     return tuple((0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in _PRE_TOKEN.findall(pre))
 
 
 def compare_versions(a, b):
-    """-1 if a < b, 0 if equal, 1 if a > b."""
-    va, vb = parse_version(a), parse_version(b)
+    """-1 if a < b, 0 if equal, 1 if a > b. An unparseable version sorts below every valid one (and equal to
+    another unparseable one) instead of raising: junk from a release feed / manifest must not crash an update check.
+    parse_version() itself stays strict (ValueError)."""
+    try:
+        va = parse_version(a)
+    except (TypeError, ValueError):
+        va = None
+    try:
+        vb = parse_version(b)
+    except (TypeError, ValueError):
+        vb = None
+    if va is None or vb is None:
+        return (va is not None) - (vb is not None)
     return (va > vb) - (va < vb)
 
 

@@ -4,7 +4,7 @@ Run: python3 -I companion/test_nfsu2.py
   unit: vendored converter == tools/nfsu2_SOURCE.txt (+ bundled by the frozen build, --run-converter whitelist), install detection (manual root,
         registry key, default folder, case-insensitive files), ownership / index / GAME-FOLDERS row, pack specs (untrusted request text),
         converter command lines, GSN1 validation, cache (hit without a converter run, prune), city tile prebuild plan/steps
-        (GSC1 nearest-origin order, one tile per step, failure streak, own TILE_KEEP prune group)
+        (GSC1 nearest-origin order, one tile per step, failure streak, own tile-size prune budget, no churn over two prebuild passes)
   real converter on a SYNTHETIC install: tools/nfsu2_pack.py builds a car pack from a generated GLOBALB physics record + GEOMETRY.BIN
   live: a companion on 127.0.0.1 with a fake install + fake converter: ownership nfsu2 true, models=nfsu2.car.350z -> /pack/models.bin
         byte-identical, a bad spec is refused before any converter run, cache hit on the second request, status.json tile prebuild key.
@@ -494,13 +494,19 @@ class Packs(unittest.TestCase):
         self.assertEqual(b.cache_path(cache, "nfsu2.car.test", root), r0["path"])     # nfsu2-tracks: the skip-cached stat check uses build()'s key
         self.assertTrue(b.build(cache, "nfsu2.car.test", root, log=NOLOG)["cached"])
         self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 1)
-        for i in range(nfsu2.KEEP + 2):                  # more packs than KEEP: the oldest go
-            os.makedirs(os.path.join(root, "CARS", "C%d" % i))
-            open(os.path.join(root, "CARS", "C%d" % i, "GEOMETRY.BIN"), "wb").close()
-            r = b.build(cache, "nfsu2.car.c%d" % i, root, log=NOLOG)
-            os.utime(r["path"], (1000 + i, 1000 + i))
+        old_budget = nfsu2.KIND_BUDGET_GB
+        try:
+            nfsu2.KIND_BUDGET_GB = dict(old_budget, car=2.5 * r0["size"] / 1024 ** 3)      # room for two car packs, not five
+            for i in range(4):
+                os.makedirs(os.path.join(root, "CARS", "C%d" % i))
+                open(os.path.join(root, "CARS", "C%d" % i, "GEOMETRY.BIN"), "wb").close()
+                r = b.build(cache, "nfsu2.car.c%d" % i, root, log=NOLOG)
+                os.utime(r["path"], (1000 + i, 1000 + i))
+            b.prune(cache, "")
+        finally:
+            nfsu2.KIND_BUDGET_GB = old_budget
         left = [f for f in os.listdir(cache) if f.endswith(".gsn")]
-        self.assertEqual(len(left), nfsu2.KEEP)
+        self.assertEqual(len(left), 2)                  # the size budget, not a pack count: the oldest go
 
     def test_tile_prebuild_order(self):
         """nfsu2.TilePrebuild plan: GSC1 TILE records -> nfsu2.tile.<region><id>, nearest the city origin first (lower id on a tie),
@@ -632,30 +638,38 @@ class Packs(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
-    def test_prune_tile_budget(self):
-        """the tile prebuild never competes with the garage cache: KEEP pack / TILE_KEEP tile / MUSIC_KEEP music, three separate groups."""
+    def test_prune_per_kind_size_budgets(self):
+        """own size budget per kind: the tile prebuild never competes with cars or music, and the always-pinned event catalogue
+        survives even an old converter version and a one-byte budget."""
         d = tempfile.mkdtemp(prefix="nfsprune")
+        mb = 1024 * 1024
         try:
-            def touch(name, t):
+            b = nfsu2.PackBuilder(converter=os.path.join(HERE, "nothing.py"), frozen=False)
+            v = b.version
+
+            def touch(name, t, size=mb):
                 p = os.path.join(d, name)
-                open(p, "wb").close()
+                with open(p, "wb") as fh:
+                    fh.write(b"x" * size)
                 os.utime(p, (t, t))
-            for i in range(3):
-                touch("nfsu2-tile-a%d-x.gsn" % i, 100 + i)
-                touch("nfsu2-car-c%d-x.gsn" % i, 200 + i)
-                touch("nfsu2-music-t%d-x.gsm" % i, 300 + i)
-            old = (nfsu2.KEEP, nfsu2.TILE_KEEP, nfsu2.MUSIC_KEEP)
+                return p
+            names = {}
+            for kind, ident, ext in (("tile", "a%d", ".gsn"), ("car", "c%d", ".gsn"), ("music", "t%d", ".gsm")):
+                names[kind] = [touch("nfsu2-%s-%s-0123456789abcdef-%s%s" % (kind, ident % i, v, ext), 100 + i) for i in range(3)]
+            events = touch("nfsu2-events-all-0123456789abcdef-v-ffffffffffff.gsn", 9000, 2 * mb)
+            old = nfsu2.KIND_BUDGET_GB
             try:
-                nfsu2.KEEP = nfsu2.TILE_KEEP = nfsu2.MUSIC_KEEP = 2
-                nfsu2.PackBuilder.prune(types.SimpleNamespace(pinned=frozenset()), d, os.path.join(d, "nfsu2-car-c2-x.gsn"), log=NOLOG)
+                nfsu2.KIND_BUDGET_GB = dict(old, tile=1.5 * mb / 1024 ** 3, car=1.5 * mb / 1024 ** 3, music=1.5 * mb / 1024 ** 3, events=1e-9)
+                b.prune(d, names["car"][2], log=NOLOG)       # the pack just built is protected even when the budget is full
             finally:
-                nfsu2.KEEP, nfsu2.TILE_KEEP, nfsu2.MUSIC_KEEP = old
+                nfsu2.KIND_BUDGET_GB = old
             left = set(os.listdir(d))
-            self.assertNotIn("nfsu2-tile-a0-x.gsn", left)
-            self.assertNotIn("nfsu2-car-c0-x.gsn", left)
-            self.assertNotIn("nfsu2-music-t0-x.gsm", left)
-            for keep in ("nfsu2-tile-a2-x.gsn", "nfsu2-car-c2-x.gsn", "nfsu2-music-t2-x.gsm"):
-                self.assertIn(keep, left)
+            self.assertNotIn(os.path.basename(names["tile"][0]), left)
+            self.assertNotIn(os.path.basename(names["car"][0]), left)
+            self.assertNotIn(os.path.basename(names["music"][0]), left)
+            for kind in ("tile", "car", "music"):
+                self.assertIn(os.path.basename(names[kind][2]), left)
+            self.assertIn(os.path.basename(events), left)     # never dropped (career data of the world)
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -780,6 +794,59 @@ class TrackPrebuild(unittest.TestCase):
         p = t.public()
         self.assertEqual((p["done"], p["total"], p["state"]), (3, 3, "ready"))
         self.assertEqual(p["bytes"], 3 * (4 << 20))
+
+    def test_two_prebuild_passes_no_churn(self):
+        """nfsprebuild pins every track it targets: with a deliberately tiny track budget a pass keeps all its own packs and a
+        second pass finds every one cached (no 'dropped old pack', no rebuild)."""
+        d = tempfile.mkdtemp(prefix="nfstrackchurn")
+        try:
+            ids = ["c%04d" % (4300 + i) for i in range(6)]
+            entry = {"game_root": "/g", "tracks": ids}
+            drops = []
+
+            class PinPB:
+                version = "v-churn"
+
+                def __init__(self):
+                    self.pinned, self.calls = frozenset(), []
+                    self.real = nfsu2.PackBuilder(converter=os.path.join(HERE, "nothing.py"), frozen=False)
+                    self.real.version = self.version
+
+                def pin(self, specs):
+                    self.pinned = frozenset(self.pinned) | frozenset(specs)
+
+                def build(self, cache_dir, mod, game_root, log=print):
+                    kind, ident = nfsu2.parse_spec(mod)
+                    self.calls.append(mod)
+                    p = os.path.join(cache_dir, "nfsu2-%s-%s-0123456789abcdef-%s.gsn" % (kind, ident, self.version))
+                    with open(p, "wb") as fh:
+                        fh.write(b"x" * 1024)
+                    self.real.pinned = self.pinned
+                    self.real.prune(cache_dir, p, log=drops.append)
+                    return {"size": 1024, "cached": False, "seconds": 0.1, "path": p, "key": mod}
+
+            def cached(_pb, _entry, ident):
+                p = os.path.join(d, "nfsu2-track-%s-0123456789abcdef-v-churn.gsn" % ident)
+                return os.path.getsize(p) if os.path.isfile(p) else None
+
+            old = nfsu2.KIND_BUDGET_GB
+            try:
+                nfsu2.KIND_BUDGET_GB = dict(old, track=1e-9)          # without the pins every build would evict the previous tracks
+                pb = PinPB()
+                t = nfsprebuild.TrackPrebuilder(d, lambda: (entry, pb), lambda: None, log=NOLOG, cached=cached)
+                self.assertEqual([t.step() for _ in range(len(ids))], ["built"] * len(ids))
+                left = set(os.listdir(d))
+                self.assertEqual(len(left), len(ids))
+                self.assertEqual(sum("dropped old pack" in x for x in drops), 0)
+                pb2 = PinPB()
+                t2 = nfsprebuild.TrackPrebuilder(d, lambda: (entry, pb2), lambda: None, log=NOLOG, cached=cached)
+                self.assertEqual([t2.step() for _ in range(len(ids))], ["cached"] * len(ids))
+                self.assertEqual(pb2.calls, [])                      # second pass: no converter run at all
+                self.assertEqual(set(os.listdir(d)), left)
+            finally:
+                nfsu2.KIND_BUDGET_GB = old
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
     def test_skip_cached_with_the_real_cache_key(self):
         """the production skip: PackBuilder.cache_path (input fingerprint + converter version) hits a valid cached track pack, no converter run"""

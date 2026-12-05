@@ -172,25 +172,32 @@ class Routes(unittest.TestCase):
             self.assertIn(need, files)
 
     def test_builder_argv_and_budgets(self):
-        self.assertEqual(nfsu2.MUSIC_KEEP, 8)
-        self.assertLess(nfsu2.MUSIC_KEEP, nfsu2.KEEP)
+        self.assertLess(nfsu2.KIND_BUDGET_GB["music"], nfsu2.KIND_BUDGET_GB["track"])
+        mb = 1024 * 1024
         with tempfile.TemporaryDirectory() as td:
             b = nfsu2.PackBuilder(frozen=False, python=sys.executable)
-            # prune: 12 music packs + 3 normal ones -> the music budget (8) applies to the .gsm files only
+            v = b.version
+            # prune: 12 music packs (1 MB each) + 3 art packs -> a 8 MB music budget applies to the .gsm files only
             for i in range(12):
-                p = os.path.join(td, "nfsu2-music-t%02d-x.gsm" % i)
-                open(p, "wb").write(b"x")
+                p = os.path.join(td, "nfsu2-music-t%02d-0123456789abcdef-%s.gsm" % (i, v))
+                with open(p, "wb") as fh:
+                    fh.write(b"x" * mb)
                 os.utime(p, (1000 + i, 1000 + i))
             for i in range(3):
                 p = os.path.join(td, "nfsu2-art-title-%d.gsn" % i)
                 open(p, "wb").write(b"x")
-            keep = os.path.join(td, "nfsu2-music-t11-x.gsm")
-            b.prune(td, keep, log=lambda *_: None)
+            keep = os.path.join(td, "nfsu2-music-t11-0123456789abcdef-%s.gsm" % v)
+            old = nfsu2.KIND_BUDGET_GB
+            try:
+                nfsu2.KIND_BUDGET_GB = dict(old, music=8 * mb / 1024 ** 3)
+                b.prune(td, keep, log=lambda *_: None)
+            finally:
+                nfsu2.KIND_BUDGET_GB = old
             left = sorted(f for f in os.listdir(td) if f.endswith(".gsm"))
-            self.assertEqual(len(left), 8)
-            self.assertIn("nfsu2-music-t11-x.gsm", left)
-            self.assertNotIn("nfsu2-music-t00-x.gsm", left)
-            self.assertEqual(len([f for f in os.listdir(td) if f.endswith(".gsn")]), 3)
+            self.assertEqual(len(left), 9)                       # 8 MB budget + the just-built keep_path (never evicted, not counted)
+            self.assertIn(os.path.basename(keep), left)
+            self.assertNotIn("nfsu2-music-t00-0123456789abcdef-%s.gsm" % v, left)
+            self.assertEqual(len([f for f in os.listdir(td) if f.endswith(".gsn")]), 3)   # art is always pinned
 
 
 class UiAtlasPure(unittest.TestCase):

@@ -9,8 +9,8 @@ Stdlib only. Same rules as the plug-in pre-builds (plugins.py) - and the same pr
   * PREEMPT: a live models= request for an nfsu2 pack aborts the item running now (converter killed, .tmp removed, item stays in the plan) unless it is
     past PREEMPT_KEEP_PCT; a live request for exactly that item waits for it (wait_same) and is then a cache hit;
   * ORDER: 350z (car, tune) first, then the lot order, car pack then tune pack per car - the order of the world's pool;
-  * PINNED: the garage packs are exempt from PackBuilder.prune (PackBuilder.pinned) and are not counted in KEEP, so the 58 packs stay while the
-    cache keeps its other 100 (room, tracks, sound sets);
+  * PINNED: the garage packs are exempt from PackBuilder.prune (PackBuilder.pinned) and are not counted in a kind budget, so the 58 packs stay
+    while rooms, tracks, sound sets and the event catalogue have their own prune rules (nfsu2.KIND_BUDGET_GB / ALWAYS_PINNED_KINDS);
   * OFF: companion --no-nfsu2-prebuild (or --no-prewarm); the world's own requests still build on demand.
 
 The TRACK pre-build (TrackPrebuilder, nfsu2-tracks) is the second, even lower priority queue: while the player is IN the NFSU2 world (the world
@@ -156,7 +156,11 @@ class Prebuilder:
             return "no-install"
         entry, pb = ctx
         items = plan(entry)
-        pb.pinned = pinned_specs(items)
+        pin = getattr(pb, "pin", None)
+        if callable(pin):
+            pin(items)                                  # nfsu2-prune: union, the track / tile pre-builds pin to the same builder
+        else:
+            pb.pinned = pinned_specs(items)
         ver = getattr(pb, "version", None)
         if self.stale_for != ver:
             self.stale_for = ver
@@ -350,6 +354,9 @@ class TrackPrebuilder:
             self.log(f"nfsu2 track pre-build: no track list: {ex}")
             return "failed"
         items = [i for i in dict.fromkeys(str(t).lower() for t in ids) if nfsu2.TRACK_ID.match(i)]
+        pin = getattr(pb, "pin", None)
+        if callable(pin):
+            pin([("track", it) for it in items])       # nfsu2-prune: the pre-build never evicts a track it targets (all 105 when it targets all)
         now = self.clock()
         with self.cond:
             self.total = len(items)

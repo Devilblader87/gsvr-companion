@@ -452,7 +452,7 @@ def world_rows(entries, st, running):
 
 
 def _num(v, kind=int):
-    """a number from status.json, 0 for anything else (a status line must never raise: cod9b)"""
+    """a number from status.json, 0 for anything else (a status line must never raise: t9b)"""
     try:
         return kind(v or 0)
     except (TypeError, ValueError):

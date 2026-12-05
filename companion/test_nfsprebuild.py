@@ -1,5 +1,5 @@
 """NFSU2 garage pre-build (companion/nfsprebuild.py, nfsu2-preload): plan / order, one at a time, pause rules, wait_same, preempt, failure retry,
-pinned garage packs vs PackBuilder.prune (+ KEEP), State.nfsu2_pause_reason, the request routing in companion.py, the car list vs the world's car lot.
+pinned garage packs vs PackBuilder.prune (per-kind size budgets, always-pinned kinds), State.nfsu2_pause_reason, the request routing in companion.py, the car list vs the world's car lot.
 
 Run: cd companion && python3 -m unittest test_nfsprebuild
 No game files, no network, fake builders only."""
@@ -215,52 +215,87 @@ class Preempt(unittest.TestCase):
 
 
 class Prune(unittest.TestCase):
+    MB = 1024 * 1024
+
     def setUp(self):
         self.cache = tempfile.mkdtemp(prefix="nfspre_")
         self.pb = nfsu2.PackBuilder(converter=os.path.join(HERE, "nothing.py"), frozen=False)
+        self.old_budget = nfsu2.KIND_BUDGET_GB
 
     def tearDown(self):
+        nfsu2.KIND_BUDGET_GB = self.old_budget
         shutil.rmtree(self.cache, ignore_errors=True)
 
-    def touch(self, kind, ident, age, version=None, h="0123456789abcdef"):
-        fn = "nfsu2-%s-%s-%s-%s.gsn" % (kind, ident, h, version or self.pb.version)
+    def budget(self, **gb):
+        nfsu2.KIND_BUDGET_GB = dict(self.old_budget, **gb)
+
+    def touch(self, kind, ident, age, version=None, h="0123456789abcdef", size=10):
+        ext = ".gsm" if kind == "music" and ident != "index" else ".gsn"
+        fn = "nfsu2-%s-%s-%s-%s%s" % (kind, ident, h, version or self.pb.version, ext)
         p = os.path.join(self.cache, fn)
         with open(p, "wb") as fh:
-            fh.write(b"x" * 10)
+            fh.write(b"x" * size)
         t = time.time() - age
         os.utime(p, (t, t))
         return p
 
-    def test_keep_covers_the_garage(self):
-        self.assertGreaterEqual(nfsu2.KEEP + 58, 58 + 8 + 2 + 41 + 8)           # pinned (58) + rooms + tracks + engine sets + fixed sound sets
-        self.assertGreaterEqual(nfsu2.KEEP, 60)
+    def test_budgets_are_per_kind_and_always_pinned(self):
+        self.assertEqual(nfsu2.ALWAYS_PINNED_KINDS, frozenset(("room", "events", "art", "sound", "career", "city")))
+        self.assertIn(("music", "index"), nfsu2.ALWAYS_PINNED_IDS)
+        self.assertGreaterEqual(nfsu2.kind_budget_bytes("track"), 105 * 20 * self.MB)      # all 105 catalogue routes fit even without pins
 
-    def test_pinned_packs_survive_and_are_not_counted(self):
+    def test_pinned_packs_and_always_pinned_kinds_survive_a_tiny_budget(self):
+        self.budget(car=1e-9, tune=1e-9, track=1e-9, music=1e-9)                            # absurdly small: only pins / always-pinned kinds keep files
         pinned = [self.touch(k, c, 5000 + i) for i, c in enumerate(nfsu2.GARAGE_CARS) for k in ("car", "tune")]    # OLDEST of all
-        others = [self.touch("sound", "engine%02d" % i, 100 + i) for i in range(nfsu2.KEEP + 5)]
         self.pb.pinned = NP.pinned_specs(NP.plan(entry()))
-        newest = self.touch("track", "a4011", 0)
-        self.pb.prune(self.cache, newest)
-        left = set(os.listdir(self.cache))
-        self.assertTrue(all(os.path.basename(p) in left for p in pinned))       # all 58 garage packs kept although they are the oldest
-        self.assertEqual(len([f for f in left if "-sound-" in f]), nfsu2.KEEP - 1)    # the others: KEEP (incl. the newest track), oldest sound sets dropped
-        self.assertEqual(len(left), 58 + nfsu2.KEEP)
-
-    def test_without_pinned_it_is_the_old_rule(self):
-        for i in range(nfsu2.KEEP + 3):
-            self.touch("sound", "engine%02d" % (i % 41), 1000 - i, h="%016x" % i)
+        sounds = [self.touch("sound", "engine%02d" % i, 4000 + i, size=20) for i in range(12)]
+        rooms = [self.touch("room", r, 3000, size=20) for r in ("crib01", "showroom")]
+        events = [self.touch("events", "all", 2000, h="%016x" % i, size=20) for i in range(2)]
+        career = [self.touch("career", "all", 1000, size=20)]
+        art = [self.touch("art", "ui2", 900, size=20)]
+        tracks = [self.touch("track", "a401%d" % i, 100 + i, size=self.MB) for i in range(3)]
         self.pb.prune(self.cache, "")
-        self.assertEqual(len(os.listdir(self.cache)), nfsu2.KEEP)
+        left = set(os.listdir(self.cache))
+        for group in (pinned, sounds, rooms, events, career, art):
+            self.assertTrue(all(os.path.basename(p) in left for p in group))
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual(len([f for f in left if "-track-" in f]), 0)                      # unpinned tracks over the tiny budget: LRU drops all
 
-    def test_pinned_spec_of_an_old_converter_version_is_not_exempt(self):
-        old = self.touch("car", "350z", 9000, version="v-bbbbbbbbbbbb")
-        cur = self.touch("car", "350z", 8000)
-        for i in range(nfsu2.KEEP):
-            self.touch("sound", "engine%02d" % (i % 41), 100, h="%016x" % i)
+    def test_size_budget_lru_per_kind(self):
+        self.budget(car=2 * self.MB / 1024 ** 3, track=1 * self.MB / 1024 ** 3)             # 2 MB cars, 1 MB tracks
+        cars = [self.touch("car", "c%d" % i, 400 - i * 100, size=self.MB, h="%016x" % i) for i in range(4)]   # ages 400, 300, 200, 100
+        tracks = [self.touch("track", "a40%d" % i, 50 + i, size=self.MB, h="%016x" % i) for i in range(2)]
+        rooms = [self.touch("room", "crib01", 9000, size=10)]
+        self.pb.prune(self.cache, cars[0])                                                 # one MB over budget, but it is the pack just built
+        left = set(os.listdir(self.cache))
+        self.assertEqual(len([f for f in left if "-car-" in f]), 3)                        # keep_path + the two newest (4 x 1 MB, 2 MB budget)
+        self.assertIn(os.path.basename(cars[0]), left)
+        self.assertIn(os.path.basename(cars[2]), left)
+        self.assertIn(os.path.basename(cars[3]), left)
+        self.assertNotIn(os.path.basename(cars[1]), left)                                  # oldest of the rest, although the kept one is older
+        self.assertEqual(len([f for f in left if "-track-" in f]), 1)                       # its own 1 MB budget: one of the two 1 MB tracks goes
+        self.assertIn(os.path.basename(tracks[0]), left)
+        self.assertNotIn(os.path.basename(tracks[1]), left)
+        self.assertIn(os.path.basename(rooms[0]), left)
+
+    def test_superseded_version_is_dropped_before_lru(self):
+        old = self.touch("car", "350z", 1, version="v-bbbbbbbbbbbb")                       # NEWEST mtime, but a dead cache key
+        cur = self.touch("car", "350z", 9000)
         self.pb.pinned = frozenset([("car", "350z")])
         self.pb.prune(self.cache, "")
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(cur))
+
+    def test_music_uses_its_own_budget_and_keeps_the_index(self):
+        self.budget(music=2 * self.MB / 1024 ** 3)
+        idx = self.touch("music", "index", 9000, size=10)
+        tracks = [self.touch("music", "t%02d" % i, 400 - i * 100, size=self.MB, h="%016x" % i) for i in range(4)]
+        self.pb.prune(self.cache, "")
+        left = set(os.listdir(self.cache))
+        self.assertIn(os.path.basename(idx), left)
+        self.assertEqual(len([f for f in left if "-music-t" in f]), 2)
+        self.assertNotIn(os.path.basename(tracks[0]), left)
+        self.assertNotIn(os.path.basename(tracks[1]), left)
 
     def test_is_pinned_parsing(self):
         self.pb.pinned = frozenset([("tune", "350z")])
@@ -324,8 +359,12 @@ class Companion(unittest.TestCase):
         import companion
         calls = []
         st = types.SimpleNamespace(lock=threading.Lock(), world_ok=True, models_warm_cancel=None, models_warm_mod=None, models_job=None,
-                                   models_warm_job=None, models={"state": "idle", "req": None}, seq=0, models_wake=threading.Event(),
+                                   models_warm_job=None, models={"state": "idle", "req": None}, models_queue=[], seq=0, models_wake=threading.Event(),
                                    nfspre=None, boost_same=lambda m: calls.append(m), index={}, world=None, minrev_reject=lambda *a, **k: False)
+        # handle() also records the request in status.json "models_queue" (models-queue): the fake needs that state/method set
+        for _name in ("_models_queue_add_locked", "_models_queue_find_locked", "_models_queue_fail_locked"):
+            setattr(st, _name, getattr(companion.State, _name).__get__(st))
+        st._models_queue_elapsed = companion.State._models_queue_elapsed
         orig = companion.log
         companion.log = lambda *_a: None
         try:

@@ -78,7 +78,7 @@ GUI_LOG_MAX = 512 * 1024
 
 def gui_log_path():
     """GUI error log next to gui.json (%APPDATA%\\GSVR\\gui.log): the windowed GSVR.exe has no console, so a Tk callback error
-    used to vanish without a trace (cod9b: 'Advanced view' showed an empty window and nothing was logged anywhere)"""
+    used to vanish without a trace (t9b: 'Advanced view' showed an empty window and nothing was logged anywhere)"""
     return os.path.join(os.path.dirname(settings_path()), "gui.log")
 
 
@@ -1772,7 +1772,7 @@ def run_gui(sim=None):
         if i18n.lang() != built_lang:                      # language picked in the simple view: rebuild, but come back to the Advanced view
             restart_app(advanced=True)
             return
-        # cod9b: the tabs go up FIRST. Before, the status redraw ran between first.hide() and show_main(): one exception in it
+        # t9b: the tabs go up FIRST. Before, the status redraw ran between first.hide() and show_main(): one exception in it
         # (raised into a Tk callback = invisible in the windowed exe) left the window empty - the owner saw only the dark background.
         # Every step below is guarded on its own and logged to the Log tab + gui.log; the window is never left empty.
         try:

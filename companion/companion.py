@@ -37,6 +37,8 @@ status.json "host": {ram_total_mb, ram_free_mb, cpu_pct} = rounded numbers of th
                           world sizes its hidden neighbour zones from them (docs/design/rose_preload_adaptive.md)
 status.json "build": [{kind: map|models|hologram|war3, mod, name, pct 0-100, eta_s (-1 unknown), state}] = the converter runs in progress
 (empty list when idle; companion/buildprog.py parses the converters' "@progress" stdout lines; old worlds ignore the field).
+status.json "models_queue": the last 10 models= builds (live, warm, prewarm) as
+[{req, spec, state: queued|building|ready|error, seconds, error?}], newest last; only inside an allowed world (never outside it).
 status.json "nfsu2_prebuild": the NFSU2 background pre-builds - {ready, total, current, ...} for the garage (nfsprebuild.Prebuilder) and
 .tracks {done, total, current, state} for the track packs, which is the same object as "nfsu2_track_prebuild" (nfsu2-tracks).
 Requests from the world arrive as VRChat log lines:
@@ -105,6 +107,7 @@ WAIT_MAX_S = 20
 WAIT_FRESH_S = 5.0      # a map request seen this recently (or during the hold) is what the waiting world asked for
 WAIT_GRACE_S = 3.0      # no fresh request: give the log tailer this long to read the world's new request line
 WAIT_MAGIC = b"GSVW"
+MODELS_QUEUE_MAX = 10           # status.json "models_queue": the last models= builds (live / warm / prewarm), newest last
 # PRIVACY: status.json (and the /pack/wait.bin status) is readable by ANY world (and only that). The full status with install paths
 # and host numbers is GUI only: GET /gui/status.json with header GUI_HEADER: 1 (custom header = no CSRF from a web page, like /rose/state).
 GUI_HEADER = "X-GSVR-Gui"
@@ -231,6 +234,7 @@ class State:
         self.port = None                                  # bound port (set by main before serving)
         self.ownership, self.index, self.games = {}, {}, []
         self.models, self.models_job, self.mconv = models.new_slot(), None, None   # /pack/models.bin (models.py)
+        self.models_queue = []                     # status.json "models_queue": last MODELS_QUEUE_MAX models= builds (see _models_queue_*)
         self.models_warm_job = None                # comp-preempt: a warm models= request (warm=1, "stop at ready"): lowest priority, runs only when no live job waits
         self.models_warm_cancel, self.models_warm_mod = None, None   # comp-preempt: CancelToken + mod of the warm build running now (a live request for ANOTHER mod aborts it)
         self.xg = {}                               # plug-in games (plugins.py): per game id a dict of builders / pre-builders the plug-in keeps
@@ -537,6 +541,7 @@ class State:
                 "save_inbox": self.save_inbox.public(), "save_last": self.save_asm.last,
                 "index_rev": self.index_rev, "log": self.args.vrchat_log_dir is not None, "log_ok": self.log_ok(),
                 "models": models.public(self.models),
+                "models_queue": [{k: v for k, v in e.items() if not k.startswith("_")} for e in self.models_queue],
                 "nfsu2_tile_prebuild": self.tileprebuild.status(),
                 "holo": holo.public(self.holo),
                 "rose": rose.public(self.rose),
@@ -698,6 +703,12 @@ class State:
             job = (mspec, cmd.get("req", "")[:32] or None)
             with self.lock:
                 self.models_seen = time.monotonic()
+                kind = "warm" if warm else "live"
+                prev = self.models_warm_job if warm else self.models_job
+                if prev is not None and prev != job:            # the pending job it replaces is never built
+                    self._models_queue_fail_locked(prev[0], prev[1], kind, "superseded by a newer request")
+                if self._models_queue_find_locked(mspec, job[1], kind) is None:
+                    self._models_queue_add_locked(mspec, job[1], kind)
                 if warm:
                     self.models_warm_job = job                      # never overwrites a pending live job
                 else:
@@ -1205,6 +1216,86 @@ class State:
         xg = plugins.game_of(mod)
         return (plugins.call_game(xg, "models_conv", self) if xg is not None else None) or self.mconv
 
+    # ---- status.json "models_queue": the last models= builds (live / warm / prewarm) -----------------------
+    # One row per request: {req, spec, state: queued|building|ready|error, seconds, error?}. The queue lives under
+    # self.lock (handle() adds requests there; models_worker AND models_bg_worker move them through their states).
+    # spec = the models= value as requested, req = its req id (None for a background prewarm). Newest entry last;
+    # only the last MODELS_QUEUE_MAX are kept. "seconds" is the build time once a row is ready / error.
+    def _models_queue_add_locked(self, spec, req, kind, state="queued"):
+        """append a row (oldest dropped beyond MODELS_QUEUE_MAX); caller holds self.lock"""
+        e = {"req": req, "spec": spec, "state": state, "seconds": None, "_kind": kind,
+             "_start": time.monotonic() if state == "building" else None}
+        self.models_queue.append(e)
+        del self.models_queue[:-MODELS_QUEUE_MAX]
+        self.seq += 1
+        return e
+
+    def _models_queue_find_locked(self, spec, req, kind, states=("queued",)):
+        """the newest row of this build that is in one of `states`; caller holds self.lock"""
+        for e in reversed(self.models_queue):
+            if e.get("_kind") == kind and e.get("spec") == spec and e.get("req") == req and e.get("state") in states:
+                return e
+        return None
+
+    @staticmethod
+    def _models_queue_elapsed(e):
+        t0 = e.get("_start")
+        return round(time.monotonic() - t0, 3) if t0 else None
+
+    def _models_queue_fail_locked(self, spec, req, kind, error):
+        """a queued row that will never be built (superseded / no converter): error + message; caller holds self.lock"""
+        e = self._models_queue_find_locked(spec, req, kind, ("queued",))
+        if e is not None:
+            e.update(state="error", error=str(error)[:300], seconds=self._models_queue_elapsed(e))
+            self.seq += 1
+
+    def _models_queue_start_locked(self, spec, req, kind):
+        """the worker took this build: queued -> building; caller holds self.lock"""
+        e = self._models_queue_find_locked(spec, req, kind, ("queued",))
+        if e is None:                                   # a job set directly (tools / old tests): still show it
+            return self._models_queue_add_locked(spec, req, kind, "building")
+        e.update(state="building", seconds=None)
+        e.pop("error", None)
+        e["_start"] = time.monotonic()
+        self.seq += 1
+        return e
+
+    def _models_queue_finish_locked(self, spec, req, kind, state, seconds=None, error=None):
+        """building / queued -> ready | error (+ seconds, + error message); caller holds self.lock"""
+        e = self._models_queue_find_locked(spec, req, kind, ("building", "queued"))
+        if e is None:
+            return
+        if seconds is None:
+            seconds = self._models_queue_elapsed(e)
+        e["state"] = state
+        e["seconds"] = round(seconds, 3) if isinstance(seconds, (int, float)) else seconds
+        if error:
+            e["error"] = str(error)[:300]
+        else:
+            e.pop("error", None)
+        self.seq += 1
+
+    def _models_queue_job_done_locked(self, spec, req, kind, cancel=None):
+        """models.run_job returned: mirror the models slot (or the warm abort) into the queue row; caller holds self.lock"""
+        e = self._models_queue_find_locked(spec, req, kind, ("building",))
+        if e is None:
+            return
+        st, err, secs = self.models.get("state"), self.models.get("error"), self.models.get("seconds")
+        if st in ("ready", "error") and (self.models.get("req") == req or kind == "live"):
+            self._models_queue_finish_locked(spec, req, kind, st, seconds=secs, error=err)
+        elif kind == "warm" and cancel is not None and cancel.is_set():
+            self._models_queue_finish_locked(spec, req, kind, "error", error="aborted: a live request goes first")
+        elif kind == "warm" and self.models.get("req") != req:
+            self._models_queue_finish_locked(spec, req, kind, "ready")   # built, but the slot belongs to a live request
+        else:
+            self._models_queue_finish_locked(spec, req, kind, "error", error="no result from the model builder")
+
+    def _models_queue_prewarm_done_locked(self, mod, result):
+        """models.prewarm returned {state, seconds?, error?}: finish the background row; caller holds self.lock"""
+        result = result or {"state": "ready"}
+        self._models_queue_finish_locked(mod, None, "prewarm", result.get("state", "ready"),
+                                         seconds=result.get("seconds"), error=result.get("error"))
+
     def models_worker(self, stop, with_bg=True):
         """Own thread for the model packs (a first build takes about a minute): map requests never wait behind it.
         After the first index scan it prewarms the pack of every installed mod that has a model profile, so the
@@ -1234,6 +1325,12 @@ class State:
                 if wjob is not None:
                     tok = self.models_warm_cancel = buildprog.CancelToken()
                     self.models_warm_mod = wjob[0]
+                if mjob is not None:
+                    self._models_queue_start_locked(mjob[0], mjob[1], "live")
+                if wjob is not None:
+                    self._models_queue_start_locked(wjob[0], wjob[1], "warm")
+                if warm is not None:
+                    self._models_queue_start_locked(warm, None, "prewarm")
             xg = plugins.game_of((mjob or wjob)[0]) if (mjob or wjob) else None
             if xg is not None:
                 plugins.call_game(xg, "before_models", self, (mjob or wjob), tok)   # plug-in game: rescan if the install appeared late, wait for its running pre-build item
@@ -1246,6 +1343,8 @@ class State:
             if mjob and self.mconv is not None:
                 with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0])):     # P1: what the world needs now
                     models.run_job(self, self.models_conv(mjob[0]), mjob, log)
+                with self.lock:
+                    self._models_queue_job_done_locked(mjob[0], mjob[1], "live")
             elif wjob and self.mconv is not None:
                 try:
                     with buildsched.SCHED.scope(buildsched.HINT, buildsched.game_id(wjob[0])):     # P2: warm=1 = what it needs next (next music track ...)
@@ -1253,12 +1352,24 @@ class State:
                 finally:
                     with self.lock:
                         self.models_warm_cancel, self.models_warm_mod = None, None
+                with self.lock:
+                    self._models_queue_job_done_locked(wjob[0], wjob[1], "warm", tok)
             elif warm and self.mconv is not None:
                 with buildsched.SCHED.scope(buildsched.BG, buildsched.game_id(warm)):              # P3 / P4: the remaining packs
-                    models.prewarm(self, self.models_conv(warm), warm, log)
+                    res = models.prewarm(self, self.models_conv(warm), warm, log)
+                with self.lock:
+                    self._models_queue_prewarm_done_locked(warm, res)
             elif tile:
                 with buildsched.SCHED.scope(buildsched.BG, nfsu2.MOD):
                     self.tileprebuild.step(self, self.nfsmodels, log=log)
+            elif warm:                                            # a background prewarm without a converter
+                with self.lock:
+                    self._models_queue_prewarm_done_locked(warm, {"state": "error", "error": "no model converter"})
+            elif mjob or wjob:                                     # no converter at all (e.g. --prebuilt-dir without a builder)
+                kind = "live" if mjob else "warm"
+                spec, req = mjob or wjob
+                with self.lock:
+                    self._models_queue_finish_locked(spec, req, kind, "error", error="no model converter")
             with self.lock:
                 more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
             if more:
@@ -1281,9 +1392,17 @@ class State:
                                 break
                         if warm is None and self.tileprebuild.active() and self.nfsmodels is not None and self.bg_allowed(nfsu2.MOD):
                             tile = True
+                        if warm is not None:
+                            self._models_queue_start_locked(warm, None, "prewarm")
                 if warm and self.mconv is not None:
                     with buildsched.SCHED.scope(buildsched.BG, buildsched.game_id(warm)):              # P3 / P4: the remaining packs
-                        models.prewarm(self, self.models_conv(warm), warm, log)
+                        res = models.prewarm(self, self.models_conv(warm), warm, log)
+                    with self.lock:
+                        self._models_queue_prewarm_done_locked(warm, res)
+                elif warm:                                      # no converter: do not leave the row building forever
+                    with self.lock:
+                        self._models_queue_prewarm_done_locked(warm, {"state": "error", "error": "no model converter"})
+                    break
                 elif tile:
                     with buildsched.SCHED.scope(buildsched.BG, nfsu2.MOD):
                         did = self.tileprebuild.step(self, self.nfsmodels, log=log)

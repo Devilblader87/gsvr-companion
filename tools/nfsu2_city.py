@@ -573,6 +573,8 @@ def build_tile(root, plan, ti, out, max_px=128):
     import nfsu2_pack as P
     t = plan['tiles'][ti]; route = tile_route(plan['graph'], t)
     if P.REC is not None: P.REC.tile_plan(plan, ti)       # T2: tile edge indices + region plan hash
+    # '<region>0000' is only build_track's pseudo spec (no race header / event route: the tile route is passed explicitly);
+    # it is not a catalogue event (the event chunk starts at 4000). A 2-node cell-border spur is padded inside build_track.
     pk = P.build_track(root, plan['region'].lower() + '0000', max_px, plan['margin'], far=TILE_FAR, route=route, origin=plan['origin'])
     spec = 'nfsu2.city.%s.%d' % (plan['region'].lower(), ti)
     data = P.encode(pk, spec); P.decode(data)

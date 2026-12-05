@@ -87,7 +87,7 @@ import array, hashlib, json, math, os, struct, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls    # noqa: E402
 
-VERSION = "nfsu2pack-13"       # 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
+VERSION = "nfsu2pack-14"       # 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
@@ -1009,6 +1009,8 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
         # everything; here they are static world geometry, so their additive glow cards (2 km sprites 600 - 1400 m up) hung over the road as streaky
         # light blobs (a4002 / a4101 sky). Additive triangles of those parts with an edge > PAN_GLOW_EDGE are not emitted (the small flares stay).
         big_glow = role in (ROLE_ADD, ROLE_FAR_ADD) and str(p.get('name', '')).upper().startswith(('PAN_', 'XO_VISTA'))
+        pan_add = role == ROLE_ADD and str(p.get('name', '')).upper().startswith('PAN_')      # nfs-city-track-dup (ClientSim layer toggle, a4012 in pool slot 1): additive PAN_* skyline / hill cards are static world geometry here (camera-centred in the game) and hung over the city as a streaky light band; with them off the sky is clean (blend cards + far ring keep the skyline)
+        vista_beam = str(p.get('name', '')).upper().startswith('XO_VISTA')      # the spotlight beams (up to 870 m tall) likewise
         for cnt, texi, _mati, start in p['subs']:            # submesh +0x1C texture-slot index, +0x20 material index (docs/formats.md)
             key = p['slots'][texi] if texi < len(p['slots']) else None
             if keymap: key = keymap.get(key, key)
@@ -1024,7 +1026,8 @@ def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0),
             for t in range(start, start + cnt - 2, 3):
                 a, b, c = ix[t], ix[t + 1], ix[t + 2]
                 if a == b or b == c or a == c or max(a, b, c) >= len(V): continue         # (a few L4RA index buffers point past their vertices)
-                if big_glow and glow_cut(V[a], V[b], V[c]): continue
+                if pan_add: continue
+                if big_glow and (vista_beam or glow_cut(V[a], V[b], V[c])): continue
                 out = []
                 for k in (a, b, c):
                     if k not in remap:
@@ -1992,6 +1995,31 @@ def event_route(root, reg, ev):
     return r
 
 
+def pad_route_nodes(nodes, count=4):
+    """A GSN1 PATH section needs at least `count` points, but a city tile can be one road edge cut apart at a
+    cell border (a152 / a175 are 2-node spurs).  Insert midpoint points on the longest consecutive segment until
+    the closed polyline has `count` nodes; the added nodes stay on the road and the closing segment is untouched."""
+    out = list(nodes)
+    while len(out) < count and len(out) > 1:
+        i = max(range(len(out) - 1), key=lambda k: math.hypot(out[k + 1][0] - out[k][0], out[k + 1][1] - out[k][1]))
+        a, b = out[i], out[i + 1]
+        out.insert(i + 1, ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0))
+    return out
+
+
+def check_path_nodes(spec, nodes, route):
+    """Validate the lap nodes of build_track -> warning text (or None), RuntimeError when the route is unusable.
+    An event needs a real lap (>= 4 nodes). A city tile may be one road edge cut apart at a cell border: a152 / a175 are
+    2-node spurs with no race route at all. The road piece is real, so the tile is kept and the spur is padded to a closed
+    there-and-back lap (pad_route_nodes); only an empty / single-node tile route is an error."""
+    kind = 'tile' if route is not None else 'event'
+    if not nodes: raise RuntimeError("%s %s: no path nodes" % (kind, spec))
+    if len(nodes) >= 4: return None
+    if route is None: raise RuntimeError("event %s: no path nodes" % spec)
+    if len(nodes) < 2: raise RuntimeError("tile %s: no path nodes" % spec)
+    return "tile %s: only %d path nodes (short road spur); building the tile anyway" % (spec, len(nodes))
+
+
 def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, origin=None):
     """route (nfsu2_city tiles): a closed xy walk over the road pieces of a streaming tile replaces the event lap (spec = region letter + any 4 digits,
     no start line / minimap); origin = (x, y, z) NFS world point that becomes Unity (0, 0, 0) so all tiles of the city share one frame."""
@@ -2003,7 +2031,10 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     else:
         rinfo = event_route(root, reg, ev)
         nodes, closed = rinfo['pts'], rinfo['closed']
-    if not nodes or len(nodes) < 4: raise RuntimeError("event %s: no path nodes" % spec)
+    warning = check_path_nodes(spec, nodes, route)
+    if warning:
+        nodes = pad_route_nodes(nodes)
+        print(warning, file=sys.stderr, flush=True)
     buf = open(find_dir(root, 'TRACKS', 'STREAML4R%s.BUN' % reg), 'rb').read()
     progress('parse', 0, 1)
     parts = ug2geom.parse(buf); progress('parse', 1, 1)
@@ -2016,10 +2047,14 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         grp, _n = scenery.groups(l4r); bnames = trackdata.barrier_groups(l4r)
     except (OSError, FileNotFoundError): grp = {}; bnames = []
     shown = scenery.event_shown(grp, ev)
-    xs = [a for a, b in nodes]; ys = [b for a, b in nodes]
+    cn = nodes                                         # nfs-sprint-grid: corridor polyline = the route, plus the start grid / line of an OPEN event (sprint / drag grids sit 40-118 m before the first path node: no ground / walls there before)
+    if not closed and rinfo is not None and rinfo.get('markers'):
+        mkg = rinfo['markers']; sl = mkg['slots']
+        cn = [(sum(q[0] for q in sl[4:8]) / 4.0, sum(q[1] for q in sl[4:8]) / 4.0), (sum(q[0] for q in sl[0:4]) / 4.0, sum(q[1] for q in sl[0:4]) / 4.0), (mkg['line'][0], mkg['line'][1])] + list(nodes)
+    xs = [a for a, b in cn]; ys = [b for a, b in cn]
     X0, X1, Y0, Y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
     quads = [q for q in trackdata.collision_quads(buf) if any(X0 - 20 < p[0] < X1 + 20 and Y0 - 20 < p[1] < Y1 + 20 for p in q[1])]
-    dist = PathDist(nodes, far, closed)
+    dist = PathDist(cn, far, closed)
     if route is None:                                  # events: only the corridor (a long diagonal sprint's bbox holds 50k quads of the city)
         quads = [q for q in quads if dist(sum(p[0] for p in q[1]) / 4, sum(p[1] for p in q[1]) / 4) <= margin + 40.0]
     # collision WALLS with a non-zero low flag byte = the barrier group with that id (L4R?.BUN 0x3412f, trackdata.barrier_groups; L4RA 125 groups,
@@ -2559,14 +2594,18 @@ LINE_POINTS = 64                                 # route outline points per even
 
 
 def event_ids(root):
-    """-> [(region letter, event id int)] of every TRACKS/ROUTESL4R<r>/Paths<4 digits>.bin of the install (sorted by event id)"""
+    """-> [(region letter, event id int)] of every TRACKS/ROUTESL4R<r>/Paths<4 digits>.bin of the install (sorted by event id).
+    Event id 0 is the catalogue's placeholder slot (the chunk starts at 4000; PathsFreeRoam.bin is not a 4-digit file), so a
+    Paths0000.bin some installs carry is filtered here instead of becoming a fake 'event 0' in the catalogue."""
     out = []
     tdir = find_dir(root, 'TRACKS')
     for d in sorted(os.listdir(tdir)):
         if not (d.upper().startswith('ROUTESL4R') and len(d) == 10 and os.path.isdir(os.path.join(tdir, d))): continue
         for f in os.listdir(os.path.join(tdir, d)):
             if f.lower().startswith('paths') and f.lower().endswith('.bin') and f[5:9].isdigit() and len(f) == 13:
-                out.append((d[9].upper(), int(f[5:9])))
+                ev = int(f[5:9])
+                if ev == 0: continue                            # placeholder / free-roam route slot, never a race event
+                out.append((d[9].upper(), ev))
     return sorted(out, key=lambda t: t[1])
 
 
