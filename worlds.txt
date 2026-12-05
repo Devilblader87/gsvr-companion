@@ -13,7 +13,7 @@ wrld_cca6e8e8-d737-494c-8265-4a7a01d00476
 wrld_3a03fa73-b6c8-4116-8785-40fbe353b9b2
 # Ragnarok Online
 wrld_9b3f4e50-27c3-4d0e-b6d6-394957a6748c
-# CoD: World at War range (test)
+# test world (private)
 wrld_171e8c2c-31dd-4d30-9748-b5e163fdc33e
 # GSVR Hub (portal hall)
 wrld_d17a870d-3305-42b8-8ce1-a502fdeef241
@@ -21,3 +21,5 @@ wrld_d17a870d-3305-42b8-8ce1-a502fdeef241
 wrld_c5be4e6c-6b75-4bba-a516-2e43b738d4ab
 # CloverPit VR (test, private)
 wrld_b2a53dbe-e895-4ea4-a837-8f0c9c3cd89e
+# Unreal Tournament 2004 (test, private)
+wrld_56bd5da6-4b74-4932-a3c2-3e8d6b64d84a
