@@ -785,7 +785,7 @@ def read_gup(main_bytes, part_bytes=()):
     sec = ug.read_pack(main_bytes)
     names = sec["STRS"][0].decode("utf-8").split("\n") if "STRS" in sec else []
     pack = dict(sec=sec, names=names, nodes=[], mats=[], texi=[], texts=[], lights=[], env=None, prof=None, part_textures=set(),
-                nmat=[])
+                nmat=[], physics=dict(capsules=0, spheres=0, rigidbodies=0, joints=0))
     if "NODE" in sec:
         w = struct.unpack("<%di" % (sec["NODE"][1] * ug.NODE_W), sec["NODE"][0])
         for i in range(sec["NODE"][1]):
@@ -840,6 +840,9 @@ def read_gup(main_bytes, part_bytes=()):
             pack["prof"] = json.loads(sec["PROF"][0].decode("utf-8"))
         except Exception:                                      # noqa: BLE001
             pack["prof"] = None
+    for tag, key in (("CAPS", "capsules"), ("SPHR", "spheres"), ("RBOD", "rigidbodies"), ("JOIN", "joints")):
+        if tag in sec:
+            pack["physics"][key] = sec[tag][1]
     for b in part_bytes or ():
         ps = ug.validate_part(b, sec)
         pkind = struct.unpack_from("<4i", ps["PINF"][0], 0)[1] if "PINF" in ps else 0

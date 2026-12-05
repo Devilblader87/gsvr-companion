@@ -308,7 +308,7 @@ def run_job(state, mconv, job, log, cancel=None):
         mod = (mod or "").lower()
         if "," in mod:                          # nfsu2 box (models=a,b,c): one download with several packs (nfsu2.build_batch, GSB1 head in nfsu2.box_head)
             return run_box(state, mconv, mod, req, log)
-        if not steam.SAFE_NAME.match(mod):
+        if not steam.SAFE_NAME.match(mod.split("@", 1)[0]):          # "@v2" = the companion's internal pack-format suffix (unity.<game>.<scene>@v2)
             raise RuntimeError("bad mod name")
         base = plugins.mod_of(mod)           # plug-in games: models=<game>.<code>.<code>; the index knows the game
         with state.lock:
@@ -323,11 +323,15 @@ def run_job(state, mconv, job, log, cancel=None):
                 own = state.ownership.get(base)
         if entry is None:
             raise RuntimeError(f"mod '{base}' not allowed ({own['reason'] if own else 'unknown mod'})")
+        root = entry["game_root"]
+        if base == "unity":                    # several Unity games: the pack is built from the install of the game the spec names (index "roots")
+            bits = mod.split(".")
+            root = (entry.get("roots") or {}).get(bits[1] if len(bits) > 1 else "", root)
         if cancel is None:
-            r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
+            r = mconv.build(state.args.cache_dir, mod, root, log=log)
         else:
             with buildprog.cancel_scope(cancel):
-                r = mconv.build(state.args.cache_dir, mod, entry["game_root"], log=log)
+                r = mconv.build(state.args.cache_dir, mod, root, log=log)
         with state.lock:
             if cancel is not None and state.models.get("req") != req:      # a live request owns the slot now (same pack, or it overtook): its own job answers it
                 log(f"models: warm {mod} cached ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s), the slot belongs to a live request")
@@ -337,6 +341,7 @@ def run_job(state, mconv, job, log, cancel=None):
             state.seq += 1
             _notify(state)
         log(f"models: ready {mod} {r['size']} bytes ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s)")
+        _gp_failure(state, mod, None)
     except buildprog.Cancelled:
         with state.lock:
             if state.models.get("req") == req and state.models.get("state") == "building":
@@ -352,6 +357,24 @@ def run_job(state, mconv, job, log, cancel=None):
             state.seq += 1
             _notify(state)
         log(f"models: ERROR {mod}: {ex}")
+        _gp_failure(state, mod, ex)
+
+
+def _gp_failure(state, mod, error):
+    """gameprogress: remember / clear a failed model or Unity pack (status.json game_progress failed_items). Never raises."""
+    book = getattr(state, "gp_failures", None)
+    if book is None or not mod:
+        return
+    try:
+        bits = str(mod).split(".")
+        base = bits[0]
+        gid = ("unity." + bits[1]) if base == "unity" and len(bits) > 1 else base
+        if error is None:
+            book.forget(gid, mod)
+        else:
+            book.remember(gid, mod, str(error)[:200])
+    except Exception:                            # noqa: BLE001 - progress bookkeeping never breaks a build
+        pass
 
 
 def run_box(state, mconv, mod, req, log):

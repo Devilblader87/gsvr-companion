@@ -775,7 +775,7 @@ class FirstRun:
 
     def add_menu(self, btn=None):
         from tkinter import messagebox
-        missing = [e for e in self.entries if not e.get("found")]
+        missing = [e for e in self.entries if not e.get("found") and not e.get("readonly")]
         if not missing:
             messagebox.showinfo("GSVR", tr("cl.add_none"), parent=self.root)
             return

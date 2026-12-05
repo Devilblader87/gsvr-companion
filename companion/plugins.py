@@ -35,6 +35,8 @@ GAME PROTOCOL (every member optional except MOD):
   ensure(state)                (re)create the converters once the index has the game
   start(state, stop)           start the background work of the game
   status(state, d) -> hub dict | None     add keys to status.json `d`; the return value goes to the hub summary
+  game_progress(state, d) -> dict | None  one status.json "game_progress".games row (or {id: row}); see gameprogress.py
+  game_control(state, action)             "pause" | "convert" from the GUI Games overview (optional; own scheduler)
   handle_cmd(state, cmd) / models_conv(state) / map_conv(state) / before_map(state, name) / before_models(state, job, token)
   preempt_models(state, job) / rescan_for(state) / prewarm_mods(state) / spare_prefix
   validate_folder(path) -> (ok, folder-or-message) / not_found_key / bad_key / help_key
@@ -44,6 +46,7 @@ HOOKS (first non-None answer wins for `first`, every fn runs for `call`, results
   update.check(controller) -> result | None        update.client(controller, info) -> client | None
   update.result(result) -> result                  update.install_guard(check)  (raise to refuse)
   about.label() -> str                             log_dir(path)   the VRChat log folder became known
+  progress.collect(state, d) -> {id: row} | None   extra gameprogress rows (a module without a registered game)
   cli.run_converter_extra() -> [script]
 """
 import importlib.util

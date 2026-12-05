@@ -139,7 +139,7 @@ def _mac_mem():
         return None
     page = int64(b"hw.pagesize") or 4096
     try:
-        r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        r = subprocess.run(["vm_stat"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL)
         free = parse_vm_stat(r.stdout, page)
     except (OSError, subprocess.SubprocessError):
         free = None

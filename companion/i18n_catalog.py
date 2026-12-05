@@ -1,5 +1,8 @@
 """The string catalog: key -> (English, Deutsch, Japanese). Placeholders {name} must be identical in all three (test_i18n.py).
-Keep the English text of keys that tests assert on unchanged."""
+Keep the English text of keys that tests assert on unchanged.
+
+CATALOG_EXTRA holds additional languages (Korean / Chinese) for the few keys that carry them; i18n.tr() uses it before falling
+back to English, so every other key stays readable instead of being missing. Today this is the IL2CPP detection notice."""
 
 CATALOG = {
     # ---- first-run screen ----
@@ -182,6 +185,9 @@ CATALOG = {
     "game.rose": ("ROSE Online", "ROSE Online", "ROSE Online (ローズオンライン)"),
     "game.ro": ("Ragnarok Online", "Ragnarok Online", "Ragnarok Online (ラグナロクオンライン)"),
     "game.war3": ("Warcraft III", "Warcraft III", "Warcraft III"),
+    "game.nfsu2": ("Need for Speed Underground 2", "Need for Speed Underground 2", "ニード・フォー・スピード アンダーグラウンド2"),
+    "game.cloverpit": ("CloverPit", "CloverPit", "クローバーピット (CloverPit)"),
+    "game.lethal": ("Lethal Company", "Lethal Company", "リーサル・カンパニー (Lethal Company)"),
 
     # ---- clear error messages (what to install / which folder) ----
     "err.nf.goldsrc": ("{game} was not found. Install it from Steam (the normal game, not only a server tool), or press \"Choose folder\" "
@@ -230,6 +236,10 @@ CATALOG = {
     "err.rose_conv": ("This GSVR version cannot build ROSE packs. Please update GSVR.",
                       "Diese GSVR-Version kann keine ROSE-Pakete erzeugen. Bitte aktualisiere GSVR.",
                       "このバージョンのGSVRはROSEのパックを作成できません。GSVRを更新してください。"),
+    # Unity scripting backend detection (unitygame.py): an IL2CPP install has GameAssembly.dll + global-metadata.dat and no
+    # Managed/Assembly-CSharp.dll. It is found (ownership) but refused before any conversion. Korean / Chinese live in CATALOG_EXTRA.
+    "unity.il2cpp": ("IL2CPP game: not supported yet", "IL2CPP-Spiel: noch nicht unterstützt",
+                     "IL2CPPゲーム: まだ対応していません"),
 
     # ---- main window ----
     "m.start": ("Start", "Start", "スタート"),
@@ -295,6 +305,36 @@ CATALOG = {
     "rose.all_ready": ("all zones ready", "alle Zonen fertig", "すべてのゾーンが完了"),
     "rose.some_ready": ("{a}/{b} zones ready", "{a}/{b} Zonen fertig", "{a}/{b} ゾーン完了"),
     "rose.queued": (", {n} queued", ", {n} in der Warteschlange", "、待機 {n} 件"),
+
+    # ---- Games overview: per-game conversion progress (gameprogress.py) ----
+    "gp.title": ("Conversion progress", "Konvertierungsfortschritt", "変換の進捗"),
+    "gp.help": ("How far each game is converted into packs. Pause stops only the background conversion; a request from the world still runs.",
+                "Wie weit jedes Spiel in Pakete umgewandelt ist. Pausieren stoppt nur die Hintergrund-Konvertierung; eine Anfrage der Welt läuft weiter.",
+                "各ゲームのパック変換の進み具合です。一時停止はバックグラウンド変換だけを止め、ワールドからの要求は実行されます。"),
+    "gp.ready": ("{ready}/{total} ready", "{ready}/{total} fertig", "{ready}/{total} 完了"),
+    "gp.eta": ("about {eta} left", "noch ca. {eta}", "残り約 {eta}"),
+    "gp.eta_none": ("time left unknown", "Restzeit unbekannt", "残り時間は不明"),
+    "gp.building": ("{n} building", "{n} in Arbeit", "{n} 作成中"),
+    "gp.failed": ("{n} failed", "{n} fehlgeschlagen", "{n} 失敗"),
+    "gp.no_failed": ("no failures", "keine Fehler", "失敗なし"),
+    "gp.convert": ("Convert now", "Jetzt konvertieren", "今すぐ変換"),
+    "gp.pause": ("Pause", "Pausieren", "一時停止"),
+    "gp.paused": ("paused", "pausiert", "一時停止中"),
+    "gp.auto": ("automatic", "automatisch", "自動"),
+    "gp.failed_title": ("Failed items - {game}", "Fehlgeschlagene Elemente - {game}", "失敗した項目 - {game}"),
+    "gp.failed_empty": ("No failed items.", "Keine fehlgeschlagenen Elemente.", "失敗した項目はありません。"),
+    "gp.failed_line": ("{name}: {reason}", "{name}: {reason}", "{name} — 理由: {reason}"),
+    "gp.close": ("Close", "Schließen", "閉じる"),
+    "gp.empty": ("No game catalogues found yet.", "Noch keine Spielkataloge gefunden.", "ゲームのカタログはまだ見つかっていません。"),
+    "gp.part_line": ("{part}: {ready}/{total}", "{part}: {ready}/{total}", "{part}: {ready}/{total} 件"),
+    "gp.part.tracks": ("tracks", "Strecken", "コース"),
+    "gp.part.tiles": ("tiles", "Kacheln", "タイル"),
+    "gp.part.cars": ("cars", "Autos", "車"),
+    "gp.part.rooms": ("rooms", "Räume", "部屋"),
+    "gp.part.maps": ("maps", "Karten", "マップ"),
+    "gp.part.zones": ("zones", "Zonen", "ゾーン"),
+    "gp.part.scenes": ("scenes", "Szenen", "シーン"),
+    "gp.part.packs": ("packs", "Pakete", "パック"),
 
     # ---- Games tab ----
     "g.col_game": ("Game", "Spiel", "ゲーム"),
@@ -425,4 +465,18 @@ CATALOG = {
     "d.map_q": ("The host shares a map you do not have ({k}).\n\nDownload it from the relay? Only the map file (Counter-Strike: and the custom files that map needs, never Valve's own content) is downloaded; everything is checked before use.",
                 "Der Host teilt eine Karte, die du nicht hast ({k}).\n\nVom Relay laden? Es wird nur die Kartendatei geladen (Counter-Strike: und die benötigten eigenen Dateien der Karte, nie Inhalte von Valve); alles wird vor der Nutzung geprüft.",
                 "ホストがあなたの持っていないマップ({k})を共有しています。\n\nリレーからダウンロードしますか? ダウンロードされるのはマップのファイル(Counter-Strike ではマップに必要なカスタムファイル)のみで、Valve自身のコンテンツは含まれません。使用前にすべて検証されます。"),
+}
+
+# Extra language columns (currently Korean / Chinese) for keys whose message must be readable even when most of the UI falls
+# back to English. Same keys as CATALOG; i18n.tr() falls back to the English entry when a translation is missing.
+CATALOG_EXTRA = {
+    "unity.il2cpp": {"ko": "IL2CPP 게임: 아직 지원되지 않습니다", "zh": "IL2CPP 游戏：尚不支持"},
+}
+
+# Convenience view for callers/tests that only need the notice: language code -> text.
+IL2CPP_NOT_SUPPORTED = {
+    "en": CATALOG["unity.il2cpp"][0],
+    "de": CATALOG["unity.il2cpp"][1],
+    "ja": CATALOG["unity.il2cpp"][2],
+    **CATALOG_EXTRA["unity.il2cpp"],
 }

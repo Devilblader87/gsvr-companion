@@ -1,14 +1,16 @@
-"""One string catalog for the whole companion UI (English / Deutsch / Japanese) + language detection + UI font choice.
+"""One string catalog for the whole companion UI (English / Deutsch / Japanese, plus Korean / Chinese messages) +
+language detection + UI font choice.
 
 tr("key", name=value) -> text in the current language (fallback: English, then the key itself).
-Catalog: i18n_catalog.CATALOG = {key: (en, de, ja)} - every user-visible string of gui.py / firstrun*.py lives there.
-Language: gui.json "lang" ("auto" or en/de/ja); "auto" = the Windows UI language (GetUserDefaultUILanguage), else $LC_ALL/$LANG.
+Catalog: i18n_catalog.CATALOG = {key: (en, de, ja)} - every user-visible string of gui.py / firstrun*.py lives there;
+i18n_catalog.CATALOG_EXTRA holds ko / zh columns for the keys that carry them (the IL2CPP notice).
+Language: gui.json "lang" ("auto" or en/de/ja/ko/zh); "auto" = the Windows UI language (GetUserDefaultUILanguage), else $LC_ALL/$LANG.
 Stdlib only. Nothing here touches the network.
 """
 import os
 import sys
 
-from i18n_catalog import CATALOG
+from i18n_catalog import CATALOG, CATALOG_EXTRA
 from i18n_catalog_worlds import CATALOG_WORLDS
 
 CATALOG = dict(CATALOG, **CATALOG_WORLDS)
@@ -17,13 +19,14 @@ import plugins                       # noqa: E402  optional plug-in modules add 
 plugins.load_all()
 CATALOG.update(plugins.strings())
 
-LANGS = ("en", "de", "ja")
-LANG_NAMES = {"en": "English", "de": "Deutsch", "ja": "日本語"}          # shown in the selector, always in their own language
-_IDX = {l: i for i, l in enumerate(LANGS)}
+LANGS = ("en", "de", "ja", "ko", "zh")
+UI_LANGS = ("en", "de", "ja")                                            # full UI translations offered in the selector
+LANG_NAMES = {"en": "English", "de": "Deutsch", "ja": "日本語", "ko": "한국어", "zh": "中文"}   # always in their own language
+_IDX = {"en": 0, "de": 1, "ja": 2}                                       # CATALOG tuple columns; ko / zh come from CATALOG_EXTRA
 _current = "en"                                                          # tests / headless code default to English
 
 # Windows primary language ids (LANGID & 0x3ff)
-_WIN_PRIMARY = {0x09: "en", 0x07: "de", 0x11: "ja"}
+_WIN_PRIMARY = {0x09: "en", 0x07: "de", 0x11: "ja", 0x12: "ko", 0x04: "zh"}
 
 
 def normalize(code, default="en"):
@@ -72,7 +75,8 @@ def tr(key, **kw):
     ent = CATALOG.get(key)
     if ent is None:
         return key
-    s = ent[_IDX[_current]] or ent[0]
+    extra = CATALOG_EXTRA.get(key) or {}
+    s = extra.get(_current) or ent[_IDX.get(_current, 0)] or ent[0]
     if kw:
         try:
             return s.format(**kw)
@@ -92,15 +96,18 @@ def tr_in(code, key, **kw):
         _current = old
 
 
-# ---- fonts: Segoe UI has no Japanese glyphs; pick an installed CJK-capable UI font when the language needs it ----
+# ---- fonts: Segoe UI has no Japanese / Korean / Chinese glyphs; pick an installed CJK-capable UI font when needed ----
 JA_FONTS = ("Yu Gothic UI", "Meiryo UI", "Meiryo", "MS UI Gothic", "Noto Sans CJK JP", "Hiragino Sans", "Hiragino Kaku Gothic ProN")
+KO_FONTS = ("Malgun Gothic", "Gulim", "Dotum", "Noto Sans CJK KR", "Apple SD Gothic Neo")
+ZH_FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Noto Sans CJK SC", "PingFang SC")
 LATIN_FONTS = ("Segoe UI", "Helvetica Neue", "DejaVu Sans")
+_CJK_FONTS = {"ja": JA_FONTS, "ko": KO_FONTS, "zh": ZH_FONTS}
 
 
 def pick_font(families, code=None):
-    """-> font family for the language: the first installed of JA_FONTS for ja, else the first installed LATIN font ("" = Tk default)"""
+    """-> font family for the language: the first installed CJK font for ja/ko/zh, else the first installed LATIN font ("" = Tk default)"""
     have = {f.lower(): f for f in families or ()}
-    order = (list(JA_FONTS) if normalize(code or _current) == "ja" else []) + list(LATIN_FONTS)
+    order = list(_CJK_FONTS.get(normalize(code or _current), ())) + list(LATIN_FONTS)
     for name in order:
         if name.lower() in have:
             return have[name.lower()]

@@ -28,6 +28,8 @@ Fixed URL set (VRCUrls can't be built at runtime, so the world bakes these in, p
   GET /pack/ro.pack       ready Ragnarok Online pack (RPG1) of the last `ro=` request (companion/ro.py; 503 before ready, 404 file missing)
   GET /ro/state           GUI only (header X-GSVR-Rose: 1, else 403): ro_public_state() + install_set (the folder path stays inside the GUI)
   POST /ro/install?dir=<folder> | /ro/build_all[?force=1] | /ro/cancel[?scope=batch]   GUI only (header X-GSVR-Rose: 1), like /rose/*
+  POST /game/pause?game=<id>&paused=1|0    GUI only (header X-GSVR-Gui: 1): the Games overview's Convert now / Pause toggle; the
+                          companion's background prebuilds / autorebuild skip that game (State.game_paused)
   GET /rose/state         GUI only (header X-GSVR-Rose: 1, else 403): the full rosebuild.state() incl. the install path
   GET /gui/status.json    GUI only (header X-GSVR-Gui: 1, else 403): the full status incl. games[].root / maps_root / host.
                           A world's /status.json (+ the /pack/wait.bin status) never carries a filesystem path; outside an allowed
@@ -39,6 +41,9 @@ status.json "build": [{kind: map|models|hologram|war3, mod, name, pct 0-100, eta
 (empty list when idle; companion/buildprog.py parses the converters' "@progress" stdout lines; old worlds ignore the field).
 status.json "models_queue": the last 10 models= builds (live, warm, prewarm) as
 [{req, spec, state: queued|building|ready|error, seconds, error?}], newest last; only inside an allowed world (never outside it).
+status.json "game_progress": {"rev": 1, "games": {<game id>: {ready, total, building, failed, eta_s, parts, paused,
+                          priority, failed_items}}} = per-game conversion progress against the cache (gameprogress.py;
+                          "hl", "nfsu2", "ro", "rose", "unity.<game>" and plug-in rows; "games" stays the GAME-FOLDERS list).
 status.json "nfsu2_prebuild": the NFSU2 background pre-builds - {ready, total, current, ...} for the garage (nfsprebuild.Prebuilder) and
 .tracks {done, total, current, state} for the track packs, which is the same object as "nfsu2_track_prebuild" (nfsu2-tracks).
 Requests from the world arrive as VRChat log lines:
@@ -88,7 +93,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, buildsched, hubstatus, plugins, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, prewarm, ro, rose, rosebuild, runtime, saveio, steam, unitygame, war3, worlds   # noqa: E402
+import builder, buildprog, buildsched, gameprogress, hubstatus, plugins, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, prewarm, ro, rose, rosebuild, runtime, saveio, steam, unitygame, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -190,6 +195,7 @@ def fetch_world_list(url, timeout=5):
 
 MAP_WATCH_S = 10                # the player's map folders are checked this often for new / changed maps
 RESCAN_ON_MISS_S = 30           # a requested map that is not in the index triggers a rescan at most this often
+GAMEPROGRESS_S = 5.0            # status.json "game_progress" is rebuilt this often (cache dir listing + catalogue checks)
 TRAM_ARGS = ("--only-model", "train", "--max-tex", "256")   # /pack/tram.bin: c0a0's intro tram (func_tracktrain "train", *12) only
 WORLD_LIST_REFETCH_S = 30       # an unknown world re-reads --world-list at most this often (new official worlds)
 
@@ -205,6 +211,17 @@ def default_cache_dir():
     if sys.platform == "darwin":
         return os.path.expanduser("~/Library/Caches/GSVR")
     return os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "gsvr")
+
+
+def progress_game_id(spec):
+    """map request spec ('cstrike/de_dust2', 'unity.cloverpit.main', ...) -> status.json game_progress game id."""
+    base = plugins.mod_of(spec)
+    if base in steam.MOD_TO_APP:
+        return "hl"
+    if base == unitygame.MOD:
+        bits = str(spec or "").split(".")
+        return "unity." + bits[1] if len(bits) > 1 and bits[1] else base
+    return base
 
 
 def _folder_sorted(maps):
@@ -239,6 +256,12 @@ class State:
         self.models_warm_cancel, self.models_warm_mod = None, None   # comp-preempt: CancelToken + mod of the warm build running now (a live request for ANOTHER mod aborts it)
         self.xg = {}                               # plug-in games (plugins.py): per game id a dict of builders / pre-builders the plug-in keeps
         self.conv_revs = dict({g.MOD: g.conv_rev() for g in plugins.games() if hasattr(g, "conv_rev")}, nfsu2=nfsu2.conv_rev())   # comp-conv: converter revisions a world can require with minrev=
+        self.gp_paused = set()                     # gameprogress: games the player paused in the GUI Games overview (background builds wait)
+        self.gp_failures = gameprogress.FailureBook(os.path.join(args.cache_dir, "game_failures.json") if getattr(args, "cache_dir", None) else None)
+        self._gp_cache = (0.0, None)               # gameprogress.build() result, refreshed every GAMEPROGRESS_S
+        self.unity_scenes = {}                     # unitygame.scene_names() per installed Unity game (background scan, gameprogress)
+        self._unity_scan_at = 0.0
+        self._unity_scan_running = False
         self.nfspre = None                         # nfsu2-preload: NFSU2 garage background pre-build (nfsprebuild.Prebuilder), set by main
         self.nfstracks = None                      # nfsu2-tracks: NFSU2 track packs of the event catalogue in the background (nfsprebuild.TrackPrebuilder)
         self.umodels = None                        # Unity game packs (unitygame.py PackBuilder), set by main
@@ -502,6 +525,7 @@ class State:
             d["hub"] = {"rev": 1, "up": 0, "g": {}, "error": str(e)[:80]}
         d["sched"] = buildsched.SCHED.status()                   # comp-scheduler: mode / cap / running, paused, waiting jobs + the last decisions
         d["conv"] = dict(self.conv_revs)                        # comp-conv: converter revisions (per game; nfsu2 pack-<n>): worlds log / require them (minrev=)
+        d["game_progress"] = self.game_progress(d, rb=rb, rob=rob, npub=npub, tpub=tpub)   # per-game conversion progress (gameprogress.py)
         d["host"] = hostinfo.HOST.public()                 # ADAPTIVE PRELOAD memory guard (docs/design/rose_preload_adaptive.md): 3 rounded numbers, cached 5 s, outside self.lock
         return d
 
@@ -700,6 +724,14 @@ class State:
                 mspec = mspec[:600] + ("," if "," not in mspec else "")
             else:
                 mspec = mspec[:64]
+            if mspec.startswith(unitygame.MOD + ".") and unitygame.parse_spec(mspec) is not None and not mspec.endswith(unitygame.V2_SUFFIX):
+                # pack format v2 (DXT textures, header 4) only for a loader that says fmt=2; a world without it (already live, v1 loader) keeps getting the v1 pack
+                try:
+                    fmt = int(str(cmd.get("fmt", "1"))[:3] or 1)
+                except ValueError:
+                    fmt = 1
+                if fmt >= 2:
+                    mspec += unitygame.V2_SUFFIX
             job = (mspec, cmd.get("req", "")[:32] or None)
             with self.lock:
                 self.models_seen = time.monotonic()
@@ -983,6 +1015,10 @@ class State:
                     if not superseded:              # superseded: the status stays on the queued request (C-QUEUE)
                         self._set(slot, state="ready", map=f"{mod}/{name}", size=r["size"], key=r["key"],
                                   path=r["path"], seconds=r["seconds"])
+                        try:
+                            self.gp_failures.forget(progress_game_id(spec), spec)     # gameprogress: no longer failed
+                        except Exception:           # noqa: BLE001
+                            pass
                     log(f"{slot}: ready {mod}/{name} {r['size']} bytes ({'cache hit' if r['cached'] else 'built'}"
                         f" in {r['seconds']} s){' — superseded, rebuilding' if superseded else ''}")
                     if not superseded and slot == "current":
@@ -999,13 +1035,18 @@ class State:
                     if not superseded:
                         self._set(slot, state="error", error=str(ex)[:300], size=0, key=None, path=None)
                     log(f"{slot}: ERROR {spec}: {ex}")
+                    try:                            # gameprogress: remembered failure for the Games overview
+                        self.gp_failures.remember(progress_game_id(spec), spec, str(ex)[:200])
+                    except Exception:               # noqa: BLE001
+                        pass
                 if any(self.jobs.values()):
                     self.wake.set()
             # idle: pre-convert one neighbouring level into the cache (a later map= / next= request is a cache hit)
             with self.lock:
                 # comp-scheduler: the remaining levels of the game being played are P3 (throttled, not during play=1, only when a converter slot is free:
                 # this thread also serves the live requests, it must never wait in the scheduler)
-                go = self.neighbors and not any(self.jobs.values()) and buildsched.SCHED.admissible(buildsched.game_id(self.neighbors[0][0]))
+                go = self.neighbors and not any(self.jobs.values()) and buildsched.SCHED.admissible(buildsched.game_id(self.neighbors[0][0])) \
+                    and not State.game_paused(self, progress_game_id(self.neighbors[0][0] + "/" + self.neighbors[0][1]))
                 nb = self.neighbors.pop(0) if go else None
             if nb:
                 try:
@@ -1081,6 +1122,8 @@ class State:
 
     def hub_pause(self, game):
         """"world" (shown as paused in the hub board / no new ROSE / RO top-up) while the background build of `game` may not run now, else None"""
+        if State.game_paused(self, game):                  # comp-game-progress: the player paused this game in the GUI
+            return "user"
         if buildsched.SCHED.enabled:
             return "world" if buildsched.SCHED.hold_reason(game) else None
         return "world" if self.pause_background(game) else None
@@ -1133,6 +1176,146 @@ class State:
         now = time.monotonic() if now is None else now
         return now < getattr(self, "play_until", 0.0)
 
+    # ---- per-game progress (gameprogress.py) + the GUI's Convert now / Pause toggle -------------------------
+    def game_paused(self, game_id):
+        """True = the player paused this game in the GUI: its background prebuilds / autorebuild wait, a live request still runs."""
+        return game_id in getattr(self, "gp_paused", ())
+
+    def set_game_paused(self, game_id, paused, log_fn=None):
+        """POST /game/pause -> the schedule of one game. paused=True: background conversion waits; False ("Convert now"):
+        resume + queue the game's missing packs. Returns {game, paused, priority, ok}."""
+        gid = str(game_id or "").strip().lower()[:64]
+        if not gid or not all(c.isalnum() or c in "._-" for c in gid):
+            return {"ok": False, "reason": "bad game id"}
+        if paused:
+            self.gp_paused.add(gid)
+            try:
+                if gid == "rose":
+                    self.rosebuild.cancel(batch_only=True)       # stop the running background zone + drop the queue
+                elif gid == "ro":
+                    self.robuild.cancel(batch_only=True)
+                elif gid == nfsu2.MOD:
+                    if self.nfspre is not None:
+                        self.nfspre.pause()
+                    if self.nfstracks is not None:
+                        self.nfstracks.stop("paused in the GUI")
+                    self.tileprebuild.queue = []                 # no new tile until Convert now
+                    self.tileprebuild.need_plan = False
+            except Exception as e:                        # noqa: BLE001
+                log_fn = log_fn or log
+                log_fn(f"game progress: pause {gid} failed: {e}")
+            xg = plugins.game(gid)
+            if xg is not None:
+                try:
+                    plugins.call_game(xg, "game_control", self, "pause")
+                except Exception:                        # noqa: BLE001
+                    pass
+        else:
+            self.gp_paused.discard(gid)
+            self.resume_game(gid, log_fn)
+        self._gp_cache = (0.0, None)                        # next status poll shows the new state at once
+        return {"ok": True, "game": gid, "paused": bool(paused), "priority": "paused" if paused else "auto"}
+
+    def resume_game(self, gid, log_fn=None):
+        """Convert now: queue the missing background packs of that game (a live request always ran anyway)."""
+        log_fn = log_fn or log
+        try:
+            if gid == "rose":
+                queued = self.rosebuild.build_all()
+                log_fn(f"game progress: ROSE resumed, {len(queued)} pack(s) queued")
+            elif gid == "ro":
+                queued = self.robuild.build_all()
+                log_fn(f"game progress: Ragnarok resumed, {len(queued)} pack(s) queued")
+            elif gid == nfsu2.MOD:
+                if self.nfstracks is not None:
+                    self.nfstracks.stopped = 0
+                if self.nfspre is not None:
+                    self.nfspre.paused = None
+                if self.tileprebuild.enabled:
+                    self.tileprebuild.need_plan = True           # rebuild the city plan, then the nearest tiles again
+                log_fn("game progress: NFSU2 resumed")
+            else:
+                xg = plugins.game(gid)
+                if xg is not None:
+                    plugins.call_game(xg, "game_control", self, "convert")
+                    log_fn(f"game progress: {gid} resumed")
+        except Exception as e:                              # noqa: BLE001 - a broken game must not break the POST / status
+            log_fn(f"game progress: resume {gid} failed: {e}")
+        self.models_wake.set()
+        self.warm_wake.set()
+        try:
+            self.wake.set()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def _unity_scene_scan(self):
+        """background (never the status / GUI thread): scene list of every installed Unity game for gameprogress."""
+        entry = self.index.get(unitygame.MOD) or {}
+        root = entry.get("game_root")
+        games = entry.get("games") or []
+        out = {}
+        if root:
+            try:
+                data = unitygame.find_data_dir(root)
+                for gid in games:
+                    try:
+                        out[gid] = list(unitygame.scene_names(data) or []) if data else []
+                    except Exception:                       # noqa: BLE001 - UnityPy / a broken install: no scene list
+                        out[gid] = []
+            except Exception:                               # noqa: BLE001
+                out = {gid: [] for gid in games}
+        self.unity_scenes = out
+        self._unity_scan_at = time.monotonic()
+
+    def game_progress(self, d=None, rb=None, rob=None, npub=None, tpub=None):
+        """status.json "game_progress": cached 5 s. Never raises (a progress model error must not break status.json)."""
+        now = time.monotonic()
+        at, cached = getattr(self, "_gp_cache", (0.0, None))
+        if cached is not None and now - at < GAMEPROGRESS_S:
+            return cached
+        if self.index.get(unitygame.MOD) and now - getattr(self, "_unity_scan_at", 0.0) > 300 and not self._unity_scan_running:
+            self._unity_scan_running = True
+            def scan():
+                try:
+                    self._unity_scene_scan()
+                finally:
+                    self._unity_scan_running = False
+            threading.Thread(target=scan, daemon=True).start()
+        try:
+            failures = self.gp_failures.as_dict()
+            for pb in (self.nfspre, self.nfstracks):
+                if pb is not None and hasattr(pb, "failure_rows"):
+                    failures.setdefault(nfsu2.MOD, []).extend(pb.failure_rows())
+            plugin_entries = {}
+            for _g, r in plugins.each_game("game_progress", self, d or {}):
+                if isinstance(r, dict):
+                    plugin_entries.update(r if "id" not in r else {str(r["id"]): r})
+            for r in plugins.call("progress.collect", self, d or {}):
+                if isinstance(r, dict):
+                    plugin_entries.update(r)
+            with self.lock:
+                index = dict(self.index)
+            out = gameprogress.build(
+                index=index, cache_dir=self.args.cache_dir,
+                hl_versions={"": getattr(self.conv, "version", "") or ""},
+                history=buildprog.TRACKER.history, build_rows=buildprog.TRACKER.public(),
+                rose_state=rb if rb is not None else self.rosebuild.state(cached=True),
+                rose_conv=getattr(self.rosebuild, "conv", None),
+                ro_state=rob if rob is not None else self.robuild.state(cached=True),
+                ro_conv=getattr(self.robuild, "conv", None),
+                nfsu2_state=npub if npub is not None else (self.nfspre.public() if self.nfspre is not None else None),
+                nfsu2_tracks=tpub if tpub is not None else (self.nfstracks.public() if self.nfstracks is not None else None),
+                tile_state=self.tileprebuild.status(),
+                unity_games=(index.get(unitygame.MOD) or {}).get("games") or [],
+                unity_scenes=self.unity_scenes,
+                unity_names={gid: spec.get("name") or gid for gid, spec in unitygame.GAMES.items()},
+                failures=failures, paused=self.gp_paused, plugin_entries=plugin_entries)
+            self._gp_cache = (time.monotonic(), out)
+            return out
+        except Exception as e:                              # noqa: BLE001
+            log(f"game progress failed: {e}")
+            return {"rev": gameprogress.REV, "games": {}, "error": str(e)[:120]}
+
     def pause_background(self, game_world):
         """True while the player is in a GSVR world of ANOTHER game: background prebuilds of this game (prewarm, ROSE / RO autorebuild)
         wait, so they do not slow the PC / laptop down while the world of the other game runs (owner laptop, RO prebuilds in another game's world).
@@ -1142,6 +1325,16 @@ class State:
         cur = self.world_key() if self.world_ok else None
         return cur is not None and game_world is not None and cur != game_world
 
+    def background_hold(self, game_id):
+        """None / "user" / "world" / "play": why this game's BACKGROUND conversion must wait (gameprogress's Pause toggle,
+        the other game's world, the play heartbeat). Plug-in games can use the same rule for their own scheduler."""
+        if State.game_paused(self, game_id):
+            return "user"
+        if State.playing(self):
+            return "play"
+        w = worlds.world_for_game(game_id)
+        return "world" if (w is not None and State.pause_background(self, w)) else ""
+
     def nfsu2_ctx(self):
         """nfsprebuild: (index entry, PackBuilder) of the NFSU2 install, or None"""
         with self.lock:
@@ -1149,9 +1342,11 @@ class State:
         return (e, self.nfsmodels) if e and self.nfsmodels is not None else None
 
     def nfsu2_pause_reason(self):
-        """nfsprebuild: "live" while any world request is pending / building (same rule as the plug-in pause rule), "world" while the player is in a GSVR world
+        """nfsprebuild: "user" (the player paused NFSU2 in the GUI), "live" while any world request is pending / building (same rule as the plug-in pause rule), "world" while the player is in a GSVR world
         of ANOTHER game (the NFS world has no worlds.WORLDS row yet: every registered world is another game's), else None.
         comp-scheduler: the central scheduler's rule when it is on (a plug-in game's pause rule may call buildsched.SCHED.hold_reason(<mod>))"""
+        if State.game_paused(self, nfsu2.MOD):
+            return "user"
         if buildsched.SCHED.enabled:
             return buildsched.SCHED.hold_reason(nfsu2.MOD)
         with self.lock:
@@ -1169,10 +1364,13 @@ class State:
         return "world" if self.pause_background(own) else None
 
     def nfsu2_track_pause_reason(self):
-        """nfsprebuild.TrackPrebuilder: only IN the NFSU2 world, idle from the world's point of view. "world" = not in the NFSU2 world (it has no
+        """nfsprebuild.TrackPrebuilder: only IN the NFSU2 world, idle from the world's point of view. "user" = the player paused NFSU2,
+        "world" = not in the NFSU2 world (it has no
         worlds.WORLDS row yet: an allowed unregistered world counts; once it gets a row the usual world_for_game rule applies), "play" = play=1
         heartbeat (driving), "live" = a models request is pending / building or a garage pre-build runs, else None.
         comp-scheduler: scheduler rule (play=1 / other game only when idle) + the garage pre-build goes first (both are P3 in the NFSU2 world)."""
+        if State.game_paused(self, nfsu2.MOD):
+            return "user"
         if buildsched.SCHED.enabled:
             why = buildsched.SCHED.hold_reason(nfsu2.MOD)
             if why:
@@ -1312,14 +1510,14 @@ class State:
                 if mjob is None and not self.playing():  # comp-preempt: a warm request only when no live one waits (lowest priority); comp-throttle: not while playing
                     wjob, self.models_warm_job = self.models_warm_job, None
                 warm = None
-                if with_bg and mjob is None and wjob is None:        # background prewarm: skip the games of other worlds while a world is open
+                if with_bg and mjob is None and wjob is None:        # background prewarm: skip the games of other worlds / paused games
                     for i, m in enumerate(self.prewarm):
-                        if self.bg_allowed(m):
+                        if self.bg_allowed(m) and not self.game_paused(m):
                             warm = self.prewarm.pop(i)
                             break
                 tile = None
                 if with_bg and mjob is None and wjob is None and warm is None and self.tileprebuild.active() and self.nfsmodels is not None \
-                        and self.bg_allowed(nfsu2.MOD):
+                        and self.bg_allowed(nfsu2.MOD) and not self.game_paused(nfsu2.MOD):
                     tile = True                          # NFSU2 city prebuild: lowest priority (after a live request, warm request and prewarm)
                 tok = None
                 if wjob is not None:
@@ -1371,7 +1569,7 @@ class State:
                 with self.lock:
                     self._models_queue_finish_locked(spec, req, kind, "error", error="no model converter")
             with self.lock:
-                more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
+                more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) and not self.game_paused(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
             if more:
                 self.models_wake.set()
 
@@ -1387,10 +1585,10 @@ class State:
                 with self.lock:
                     if self.models_job is None:          # a live request pending: it goes first, background work waits for the next round
                         for i, m in enumerate(self.prewarm):
-                            if self.bg_allowed(m):
+                            if self.bg_allowed(m) and not self.game_paused(m):
                                 warm = self.prewarm.pop(i)
                                 break
-                        if warm is None and self.tileprebuild.active() and self.nfsmodels is not None and self.bg_allowed(nfsu2.MOD):
+                        if warm is None and self.tileprebuild.active() and self.nfsmodels is not None and self.bg_allowed(nfsu2.MOD) and not self.game_paused(nfsu2.MOD):
                             tile = True
                         if warm is not None:
                             self._models_queue_start_locked(warm, None, "prewarm")
@@ -1746,6 +1944,13 @@ def make_handler(state):
                 return self._rose_post(q)
             if q.path in ("/ro/install", "/ro/build_all", "/ro/cancel") and self.headers.get("X-GSVR-Rose") == "1":
                 return self._rose_post(q, ro_flavor=True)
+            if q.path == "/game/pause" and self.headers.get(GUI_HEADER) == "1":
+                qs = urllib.parse.parse_qs(q.query)
+                gid = (qs.get("game") or [""])[0]
+                paused = (qs.get("paused") or [""])[0].strip().lower() in ("1", "true", "yes", "on")
+                body = state.set_game_paused(gid, paused, log_fn=log)
+                body["game_progress"] = (state.status_json() or {}).get("game_progress")
+                return self._send(200 if body.get("ok") else 400, json.dumps(body, separators=(",", ":")), "application/json")
             if q.path != "/ask" or self.headers.get("X-GSVR-Ask") != "1":
                 return self._reject()
             qs = urllib.parse.parse_qs(q.query)

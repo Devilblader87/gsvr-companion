@@ -117,6 +117,10 @@ def build_tiny_pack():
                                m_FogColor=col(0, 0, 0), m_FogDensity=0.01, m_LinearFogStart=15.0, m_LinearFogEnd=30.0,
                                m_ReflectionIntensity=1.0, m_ReflectionBounces=1, m_UseRadianceAmbientProbe=False)
     pb.env = ug.env_record(rs, 1, pb.name("SkyMat"))
+    pb.capsules.append((0.0,) * 13 + (0.5, 2.0, 1.0))
+    pb.spheres.append((0.0,) * 13 + (0.75, 0.0, 0.0))
+    pb.rigidbodies.append([0, 5, 0, 0, 0] + [0.0] * 19)
+    pb.joints.append([0] * 5 + [0.0] * 35)
     pb.prof = json.dumps(dict(camera=dict(name="MainCam", pos=[0.0, 0.0, 0.0], fov=60.0), spawn=dict(pos=[0.0, 0.0, 0.0], yaw=0.0)),
                          sort_keys=True).encode("utf-8")
     return pb.build({}), pb
@@ -154,6 +158,9 @@ class TestDiff(unittest.TestCase):
     def test_node_ok(self):
         it = self.items("Room/ok")[0]
         self.assertEqual(it["status"], "OK", it)
+
+    def test_physics_counts(self):
+        self.assertEqual(self.pack["physics"], dict(capsules=1, spheres=1, rigidbodies=1, joints=1))
 
     def test_node_missing(self):
         it = self.items("Room/missing")[0]

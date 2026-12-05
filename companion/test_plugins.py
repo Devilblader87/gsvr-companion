@@ -20,6 +20,8 @@ class Demo:
     def owns(self, spec): return spec.split(".")[0] == "demo"
     def conv_rev(self): return 7
     def scan(self, a): return {"demo": {"allowed": True}}, {"demo": {"maps": {}}}
+    def game_progress(self, state, d): return {"id": "demo", "name": "Demo", "parts": {"maps": [1, 2]}}
+    def game_control(self, state, action): return action
 def register(api):
     api.register_game(Demo())
     api.hook("about.label", lambda: "demo build")
@@ -75,6 +77,10 @@ class PluginHook(unittest.TestCase):
         self.assertEqual(plugins.menu_entries()[0][0], "demo")
         (_g, (own, idx)), = plugins.each_game("scan", None)
         self.assertTrue(own["demo"]["allowed"] and "demo" in idx)
+        (_g, prog), = plugins.each_game("game_progress", None, {})
+        self.assertEqual(prog["parts"], {"maps": [1, 2]})
+        (_g, act), = plugins.each_game("game_control", None, "convert")
+        self.assertEqual(act, "convert")
 
     def test_load_is_idempotent(self):
         make_module(self.t, "demo")

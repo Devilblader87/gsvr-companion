@@ -9,7 +9,9 @@ One window:
           if the companion can't start (exit code 3: no free port) its message is shown in red
   bars    (between headline and tabs, only while a converter runs) one progress bar per build job with percent + time left
           (status.json "build", companion/buildprog.py)
-  Spiele  per game: folder, how it was found (Steam / Registry / Ordner-Suche / manuell), Aendern... / Zuruecksetzen
+  Spiele  per game: folder, how it was found (Steam / Registry / Ordner-Suche / manuell), Aendern... / Zuruecksetzen;
+          above it the conversion overview (status.json "game_progress"): ready/total bar, parts, failed items, ETA,
+          Jetzt konvertieren / Pausieren (gameprogress.py)
   Log     live companion output + GUI/update messages (Copy / Clear)
   Settings allowed world IDs, extra arguments, update server + optional read token, auto check, cache tools
 Settings: %APPDATA%\\GSVR\\gui.json (macOS/Linux: ~/.config/gsvr/gui.json) — kept across updates.
@@ -518,6 +520,19 @@ class Controller:
         """Ragnarok build control in the running companion (POST /ro/install?dir=... | /ro/build_all | /ro/cancel; same header as rose_post)"""
         return self.rose_post(path)
 
+    def game_pause(self, game_id, paused):
+        """Games overview: POST /game/pause?game=<id>&paused=1|0 (GUI header = no CSRF from a page). -> parsed JSON or None."""
+        if self.active_port is None:
+            return None
+        q = urllib.parse.urlencode({"game": game_id, "paused": "1" if paused else "0"})
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/game/pause?%s" % (self.active_port, q), data=b"", method="POST",
+                                         headers={"Host": "127.0.0.1", companion.GUI_HEADER: "1"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read(1 << 16).decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            return None
+
     def save_import(self, path, slot):
         """GET /save/import?file=..&slot=.. (GUI header = no CSRF from a page): the companion converts the file and keeps it as the pending
         import the world pulls. -> (ok, parsed json | error text)."""
@@ -672,12 +687,57 @@ def game_rows(gs):
                 folder += "   " + tr("g.version", v=g["version"])
             if g.get("maps_root"):
                 folder += "   " + tr("g.maps", p=g["maps_root"])
+            if g.get("hint"):                              # e.g. a found IL2CPP Unity game: show the localized notice
+                folder += "   - " + g["hint"]
         elif g.get("root"):
             folder = "%s - %s" % (g["root"], g.get("hint", ""))
         else:
             folder = tr("g.not_found", hint=g.get("hint") or "")
         rows.append((g.get("id", ""), g.get("name", "?"), folder, firstrun.how_text(g.get("source") or "none"),
                      bool(g.get("found"))))
+    return rows
+
+
+def part_label(key):
+    """a gameprogress part key -> the localized label (generic gp.part.<key>, then a game name, else the key)."""
+    for candidate in ("gp.part." + key, "game." + key):
+        s = tr(candidate)
+        if s != candidate:
+            return s
+    return key
+
+
+def part_summary(parts):
+    """'tracks 3/8 · cars 4/29' (localized labels, catalogue order as the companion sent it)."""
+    out = []
+    for k, v in (parts or {}).items():
+        try:
+            out.append("%s %d/%d" % (part_label(k), int(v[0]), int(v[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return " · ".join(out)
+
+
+def game_progress_rows(gp):
+    """status.json "game_progress" -> [(gid, name, ready, total, pct, failed, eta_text, parts_text, paused, failed_items)]."""
+    rows = []
+    games = (gp or {}).get("games") if isinstance(gp, dict) else None
+    for gid, g in (games or {}).items():
+        if not isinstance(g, dict):
+            continue
+        try:
+            ready, total = int(g.get("ready") or 0), int(g.get("total") or 0)
+        except (TypeError, ValueError):
+            ready, total = 0, 0
+        pct = int(round(100.0 * ready / total)) if total else 0
+        eta = g.get("eta_s")
+        eta_text = fmt_eta(eta if isinstance(eta, (int, float)) else None) if ready < total else ""
+        if not eta_text:
+            eta_text = tr("gp.eta_none") if ready < total else tr("gp.ready", ready=ready, total=total)
+        failed_items = [f for f in (g.get("failed_items") or ()) if isinstance(f, dict)]
+        rows.append((str(gid), g.get("name") or str(gid), ready, total, pct, int(g.get("failed") or len(failed_items)),
+                     eta_text, part_summary(g.get("parts")), bool(g.get("paused")), failed_items))
+    rows.sort(key=lambda r: r[1].lower())
     return rows
 
 
@@ -893,7 +953,7 @@ def run_gui(sim=None):
     head_lbl = tk.Label(top, text=tr("head.stopped"), font=(UIF, 13, "bold"), anchor="w", bg=root_bg, fg=C["text"])
     head_lbl.pack(side="left", fill="x", expand=True)
     lang_var = tk.StringVar(value=i18n.LANG_NAMES[i18n.lang()])
-    lang_cb = ttk.Combobox(top, textvariable=lang_var, values=[i18n.LANG_NAMES[l] for l in i18n.LANGS], state="readonly", width=9)
+    lang_cb = ttk.Combobox(top, textvariable=lang_var, values=[i18n.LANG_NAMES[l] for l in i18n.UI_LANGS], state="readonly", width=9)
     lang_cb.pack(side="right")
     ttk.Label(top, text=tr("m.language") + ": ", style="Muted.TLabel").pack(side="right")
     btn_easy = ttk.Button(top, text=tr("fr.easy"), style="Link.TButton")     # back to the simple view
@@ -1023,16 +1083,85 @@ def run_gui(sim=None):
     gm_tab_scroll = gm_tab.scroll_bar
     #                                   # 2nd tab (Status first); insert(1, …) needs an existing tab 1
     gm_frame = ttk.Frame(gm_tab)
-    gm_frame.grid(row=0, column=0, sticky="nsew")
+    gm_frame.grid(row=1, column=0, sticky="nsew")
     gm_note = ttk.Label(gm_tab, text="", foreground=MUTED, wraplength=700, justify="left")
-    gm_note.grid(row=1, column=0, sticky="w", pady=(8, 0))
+    gm_note.grid(row=2, column=0, sticky="w", pady=(8, 0))
     ttk.Label(gm_tab, text=tr("g.legal"),
-              foreground=MUTED, wraplength=700, justify="left").grid(row=2, column=0, sticky="w", pady=(4, 0))
+              foreground=MUTED, wraplength=700, justify="left").grid(row=3, column=0, sticky="w", pady=(4, 0))
     gm_tab.columnconfigure(0, weight=1)
+
+    # ---- Games overview: per-game conversion progress (status.json "game_progress", gameprogress.py) ----
+    gp_box = ttk.LabelFrame(gm_tab, text=tr("gp.title"), padding=PX(10))
+    gp_box.grid(row=0, column=0, sticky="ew", pady=(0, PX(10)))
+    gp_box.columnconfigure(0, weight=1)
+    ttk.Label(gp_box, text=tr("gp.help"), foreground=MUTED, wraplength=700, justify="left").grid(
+        row=0, column=0, columnspan=6, sticky="w")
+    gp_rows_frame = ttk.Frame(gp_box)
+    gp_rows_frame.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(PX(6), 0))
+    gp_rows_frame.columnconfigure(1, weight=1)
+    gp_state = {"sig": None}
+
+    def gp_failed_dialog(name, items):
+        win = tk.Toplevel(root)
+        win.title(tr("gp.failed_title", game=name))
+        win.configure(background=root_bg)
+        ttk.Label(win, text=tr("gp.failed_title", game=name), font=(UIF, 11, "bold")).pack(anchor="w", padx=PX(12), pady=(PX(10), PX(4)))
+        txt = tk.Text(win, width=78, height=min(18, max(4, len(items) + 1)), wrap="word", font=(UIF, 10))
+        txt.pack(fill="both", expand=True, padx=PX(12))
+        txt.insert("1.0", "\n".join(tr("gp.failed_line", name=f.get("name") or "?", reason=f.get("reason") or "?")
+                                    for f in items) or tr("gp.failed_empty"))
+        txt.configure(state="disabled")
+        ttk.Button(win, text=tr("gp.close"), command=win.destroy).pack(anchor="e", padx=PX(12), pady=PX(10))
+
+    def gp_toggle(game_id, paused):
+        def work():
+            r = c.game_pause(game_id, not paused)          # paused -> Convert now, running -> Pause
+            ui_q.put(("game_pause", (game_id, r)))
+        bg(work)
+
+    def show_game_progress(st=None):
+        st = st if st is not None else last_status.get("st")
+        gp = (st or {}).get("game_progress")
+        if not isinstance(gp, dict):
+            gp_box.grid_remove()                           # companion without the model: no empty box
+            return
+        gp_box.grid()
+        rows = game_progress_rows(gp)
+        sig = [(r[0], r[2], r[3], r[5], r[6], r[7], r[8], tuple((f.get("name"), f.get("reason")) for f in r[9]))
+               for r in rows]
+        if sig == gp_state["sig"]:
+            return
+        gp_state["sig"] = sig
+        for w in gp_rows_frame.winfo_children():
+            w.destroy()
+        if not rows:
+            ttk.Label(gp_rows_frame, text=tr("gp.empty"), foreground=MUTED).grid(row=0, column=0, sticky="w")
+            return
+        for i, (gid, name, ready, total, pct, failed, eta_text, parts_text, paused, failed_items) in enumerate(rows):
+            ttk.Label(gp_rows_frame, text=name, font=(UIF, 10, "bold")).grid(row=i * 2, column=0, sticky="nw", padx=(0, PX(10)), pady=(PX(3), 0))
+            bar = ttk.Progressbar(gp_rows_frame, orient="horizontal", mode="determinate", maximum=100, value=pct, length=220)
+            bar.grid(row=i * 2, column=1, sticky="we", padx=(0, PX(8)), pady=(PX(3), 0))
+            ttk.Label(gp_rows_frame, text=tr("gp.ready", ready=ready, total=total)).grid(row=i * 2, column=2, sticky="w", padx=(0, PX(8)))
+            if failed:
+                ttk.Button(gp_rows_frame, text=tr("gp.failed", n=failed), style="Link.TButton",
+                           command=lambda n=name, f=failed_items: gp_failed_dialog(n, f)).grid(
+                    row=i * 2, column=3, sticky="w", padx=(0, PX(8)))
+            else:
+                ttk.Label(gp_rows_frame, text=tr("gp.no_failed"), foreground=MUTED).grid(row=i * 2, column=3, sticky="w", padx=(0, PX(8)))
+            ttk.Label(gp_rows_frame, text=eta_text, foreground=MUTED).grid(row=i * 2, column=4, sticky="w", padx=(0, PX(8)))
+            ttk.Button(gp_rows_frame, text=tr("gp.convert") if paused else tr("gp.pause"),
+                       command=lambda g=gid, p=paused: gp_toggle(g, p)).grid(row=i * 2, column=5, sticky="e")
+            sub = parts_text or ""
+            if paused:
+                sub = (sub + "   " if sub else "") + tr("gp.paused")
+            if sub:
+                ttk.Label(gp_rows_frame, text=sub, foreground=MUTED, wraplength=620, justify="left").grid(
+                    row=i * 2 + 1, column=0, columnspan=6, sticky="w", pady=(0, PX(3)))
+        gp_rows_frame.columnconfigure(1, weight=1)
 
     # ---- save backup / import (saveio.py, docs/save_import_export.md of the world repo) ----
     sv_box = ttk.LabelFrame(gm_tab, text=tr("sv.box"), padding=PX(10))
-    sv_box.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+    sv_box.grid(row=6, column=0, sticky="ew", pady=(12, 0))
     ttk.Label(sv_box, text=tr("sv.help"), foreground=MUTED, wraplength=700, justify="left").grid(row=0, column=0, columnspan=4, sticky="w")
     sv_slot = tk.StringVar(value="1")
     ttk.Label(sv_box, text=tr("sv.slot")).grid(row=1, column=0, sticky="w", pady=(8, 0))
@@ -1069,7 +1198,7 @@ def run_gui(sim=None):
 
     # ---- game modules (modules.py, docs/design/companion_modules.md): version / update / rollback per module; off by default ----
     mod_box = ttk.LabelFrame(gm_tab, text="Module (experimentell)", padding=PX(10))
-    mod_box.grid(row=4, column=0, sticky="ew", pady=(12, 0))          # below the folder box (both sat on row 3)
+    mod_box.grid(row=5, column=0, sticky="ew", pady=(12, 0))          # below the folder box (both sat on row 3)
     mod_on = tk.BooleanVar(value=modules.enabled())
     mod_info = {"avail": {}, "msg": ""}
 
@@ -1259,6 +1388,7 @@ def run_gui(sim=None):
 
     def show_games(val):
         gm_state["val"] = val
+        show_game_progress()
         worlds_draw()
         gs, live = val
         rows = game_rows(gs) + [rose_row(), ro_row()]
@@ -1317,7 +1447,7 @@ def run_gui(sim=None):
     vlog_var = tk.StringVar(value=c.settings.get("vrchat_log_dir", ""))
     # GAME-FOLDERS (maintainer 2026-10-29): folder settings live only on the Spiele tab, not on Settings
     gx = ttk.LabelFrame(gm_tab, text=tr("g.manual_box"), padding=PX(10))
-    gx.grid(row=3, column=0, sticky="we", pady=(10, 0))
+    gx.grid(row=4, column=0, sticky="we", pady=(10, 0))
     gx.columnconfigure(0, weight=1)
     r = 0
     # Half-Life / Counter-Strike folder (HL-DETECT): empty = Steam detection; set = used as-is (no ownership check)
@@ -1914,6 +2044,7 @@ def run_gui(sim=None):
         fatal_lbl.configure(text=(tr("m.fatal") + c.fatal) if (c.fatal and not c.running()) else "")
         show_rows(status_rows(st, c.foreign))
         show_build(build_rows(st))
+        show_game_progress(st)
         worlds_draw(st)
         refresh_buttons()
 
@@ -1939,6 +2070,14 @@ def run_gui(sim=None):
                 elif kind == "games":
                     if not first.visible:
                         show_games(val)
+                elif kind == "game_pause":
+                    gid, r = val
+                    if not r:
+                        c.log("[gui] pause/convert for %s failed: companion not reachable" % gid)
+                    gp_state["sig"] = None
+                    show_game_progress()
+                    if not first.visible:
+                        bg(poll_once)
                 elif kind == "modules":
                     mod_done(val)
                 elif kind == "update":

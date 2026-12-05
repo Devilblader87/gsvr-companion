@@ -20,7 +20,8 @@ import steam
 import worlds
 from i18n import tr
 
-ORDER = ("rose", "ro", "valve", "cstrike", "svencoop", "gearbox", "war3") + tuple(g.MOD for g in plugins.games() if getattr(g, "FIRSTRUN", False))      # first-run list order (games that have a GSVR world; plug-in games last)
+EXTRA = ("nfsu2", "cloverpit", "lethal")       # chips only (found by their own detectors, no folder picker, no first-run world): Need for Speed Underground 2 + the Unity games
+ORDER = ("rose", "ro", "valve", "cstrike", "svencoop", "gearbox", "war3") + tuple(g.MOD for g in plugins.games() if getattr(g, "FIRSTRUN", False)) + EXTRA      # first-run list order (games that have a GSVR world; plug-in games last)
 GOLDSRC = ("valve", "cstrike", "svencoop", "gearbox")
 
 
@@ -54,7 +55,11 @@ def detect(settings, local_view=None, rose_find=None, ro_find=None):
     except Exception:                                          # noqa: BLE001 - a broken detection must not block the first run
         gs = {}
     out = []
+    extra = _detect_extra(settings)
     for gid in ORDER:
+        if gid in EXTRA:
+            out.append(extra.get(gid) or _entry(gid, False, "", "none", False, readonly=True))
+            continue
         if gid == "rose":
             try:
                 found = rf((settings.get("rose_install") or "").strip())
@@ -85,10 +90,35 @@ def detect(settings, local_view=None, rose_find=None, ro_find=None):
     return out
 
 
-def _entry(gid, found, root, how, picked):
+def _entry(gid, found, root, how, picked, readonly=False):
     how = {"drive scan": "scan", "common folder": "common"}.get(how, how)
-    return {"id": gid, "name": game_name(gid), "found": found, "root": root, "how": how,
-            "world": worlds.world_for_game(gid), "picked": picked}
+    e = {"id": gid, "name": game_name(gid), "found": found, "root": root, "how": how,
+         "world": worlds.world_for_game(gid), "picked": picked}
+    if readonly:
+        e["readonly"] = True
+    return e
+
+
+def _detect_extra(settings):
+    """NFSU2 (EA registry / Program Files / nfsu2_root) and the Unity games (Steam / unity_root) -> {id: entry}; a broken detector gives nothing"""
+    out = {}
+    try:
+        import nfsu2
+        f = nfsu2.find_installs([(settings.get("nfsu2_root") or "").strip()] if (settings.get("nfsu2_root") or "").strip() else ())
+        if f:
+            out["nfsu2"] = _entry("nfsu2", True, f[0]["root"], f[0].get("source", "none"), False, readonly=True)
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        import unitygame
+        man = [(settings.get("unity_root") or "").strip()] if (settings.get("unity_root") or "").strip() else ()
+        for f in unitygame.find_installs(man, steam.find_steam_root()):
+            g = f.get("game")
+            if g in EXTRA and g not in out:
+                out[g] = _entry(g, True, f["root"], f.get("source", "none"), False, readonly=True)
+    except Exception:                                          # noqa: BLE001
+        pass
+    return out
 
 
 def how_text(how):

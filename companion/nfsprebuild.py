@@ -147,6 +147,19 @@ class Prebuilder:
                 self.cond.wait(min(5.0 if cancel is None else 0.25, max(0.05, end - self.clock())))
         return waited
 
+    def failure_rows(self):
+        """remembered failures -> [{"name": "nfsu2.car.350z", "reason": ...}] for status.json game_progress (no paths)."""
+        with self.cond:
+            return [{"name": mod_of(it) if isinstance(it, tuple) else str(it), "reason": str(r[1])[:200]}
+                    for it, r in self.failed.items()]
+
+    def pause(self):
+        """Games overview Pause: stop the running background item (it stays first in the plan) and let step() see the pause reason."""
+        with self.cond:
+            tok = self.token
+        if tok is not None:
+            tok.cancel()
+
     def step(self):
         """-> "off" | "no-install" | "paused" | "all-ready" | "built" | "cached" | "failed" | "preempted" (what this step did)"""
         if not self.enabled:
@@ -335,6 +348,12 @@ class TrackPrebuilder:
             return nfsu2.validate_pack(p)
         except RuntimeError:
             return None
+
+    def failure_rows(self):
+        """remembered track failures -> [{"name": "nfsu2.track.c4301", "reason": ...}] for status.json game_progress."""
+        with self.cond:
+            return [{"name": mod_of(("track", it)) if it != "*" else "track catalogue", "reason": str(r[1])[:200]}
+                    for it, r in self.failed.items()]
 
     def step(self):
         """-> "off" | "no-install" | "paused" | "all-ready" | "built" | "cached" | "stopped" | "failed" (what this step did)"""

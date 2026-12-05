@@ -117,10 +117,10 @@ class ProcessProbe:
     @staticmethod
     def _run():
         if sys.platform == "win32":
-            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq VRChat.exe", "/NH"], capture_output=True, text=True, timeout=10,
-                               stdin=subprocess.DEVNULL, creationflags=0x08000000)
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq VRChat.exe", "/NH"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=10, stdin=subprocess.DEVNULL, creationflags=0x08000000)       # German tasklist prints cp850 umlauts (0x81)
             return "vrchat.exe" in (r.stdout or "").lower()
-        r = subprocess.run(["pgrep", "-f", "VRChat"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        r = subprocess.run(["pgrep", "-f", "VRChat"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, stdin=subprocess.DEVNULL)
         return r.returncode == 0
 
     def running(self):

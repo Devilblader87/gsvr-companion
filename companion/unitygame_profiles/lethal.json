@@ -1,0 +1,4 @@
+{
+ "_doc": "Lethal Company profile for companion/unitygame.py (format: docs/unity_game_converter_MODULE.md). Deliberately minimal: the converter's auto-detected facts (camera, spawn, scale, environment) are used unchanged, exactly as in the ClientSim runs of the Labs LC module (2026-12-04). Gameplay numbers come from the Labs module (lc_core_1_0.md), not from this file. The file must exist and be non-empty: an empty profile makes the companion refuse the build as a broken install.",
+ "game": "lethal"
+}

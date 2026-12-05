@@ -66,6 +66,11 @@ class VersionOrder(unittest.TestCase):
             "0.9.67-beta.13",
         )
 
+    def test_beta_14_dev_build_sits_between_beta_14_and_beta_15(self):
+        self.assertOrdered("0.9.67-beta.14", "0.9.67-beta.14.dev1", "0.9.67-beta.15", "0.9.67")
+        self.assertEqual(cv("0.9.67-beta.14.dev1-p", "0.9.67-beta.14.dev1"), 0)
+        self.assertLess(cv("0.9.67-beta.14.dev1-p", "0.9.67-beta.15-p"), 0)
+
     def test_beta_0_dev_build_sorts_below_beta_1(self):
         self.assertEqual(cv("0.9.67-beta.0.dev1", "0.9.67-beta.1"), -1)
         self.assertOrdered(

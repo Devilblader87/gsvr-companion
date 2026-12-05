@@ -32,6 +32,12 @@ def sim_status():
             "world_ok": True, "build": [], "rose_build": {"conv": True, "install": ROSE_ROOT, "install_ok": True,
                                                                               "packs": {"z1": {"state": "fresh"}}, "queue": []},
             "rose": {"all_ready": True}, "ownership": {"valve": True}, "games": sim_games(), "log": True, "log_ok": True,
+            "game_progress": {"rev": 1, "games": {
+                "hl": {"id": "hl", "name": "Half-Life / GoldSrc", "ready": 3, "total": 7, "building": 0, "failed": 1,
+                       "eta_s": 120, "paused": False, "priority": "auto", "parts": {"valve": [3, 5], "cstrike": [0, 2]},
+                       "failed_items": [{"name": "cstrike/de_dust2", "reason": "converter exit 2"}]},
+                "rose": {"id": "rose", "name": "ROSE Online", "ready": 1, "total": 2, "building": 1, "failed": 0,
+                         "eta_s": -1, "paused": True, "priority": "paused", "parts": {"zones": [1, 2]}}}},
             "map": "c1a0", "size": 18300000, "seconds": 2.1}
 
 
@@ -96,6 +102,9 @@ class SimController(gui.Controller):
 
     def rose_post(self, path):
         return None
+
+    def game_pause(self, game_id, paused):
+        return {"ok": True, "game": game_id, "paused": bool(paused), "priority": "paused" if paused else "auto"}
 
     def answer_ask(self, key, yes):
         return False

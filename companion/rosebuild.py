@@ -911,7 +911,8 @@ class Manager:
                 size = 0
             spec = self.conv.PACKS.get(n) if isinstance(self.conv.PACKS, dict) else None
             label = spec.get("label") if isinstance(spec, dict) else None
-            packs[n] = {"state": self.pack_state(n, fp), "bytes": size, "built": sc.get("built"), "label": label or n}
+            packs[n] = {"state": self.pack_state(n, fp), "bytes": size, "built": sc.get("built"), "label": label or n,
+                        "seconds": sc.get("seconds")}       # gameprogress: a recent duration per pack for the per-game ETA
             if n in getattr(self.conv, "NO_PREBUILD", ()):
                 packs[n]["ondemand"] = True       # never queued by the background prebuild / "build all": only built when the world asks (GUI: not part of "all ready")
         return packs

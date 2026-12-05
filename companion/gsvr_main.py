@@ -219,6 +219,18 @@ def main(argv=None):
         with open(os.path.join(cache, "unity_result.json"), "w", encoding="utf-8") as fh:
             json.dump({"spec": spec, "path": r.get("path"), "size": r.get("size"), "seconds": r.get("seconds"), "cached": r.get("cached")}, fh)
         print("@result " + json.dumps({"size": r.get("size"), "seconds": r.get("seconds")}), flush=True)
+        # release gate: the pack must be of the format the spec asked for (fmt=2 -> unity2- cache prefix + header 4; fmt-less -> unity-, header 3)
+        want_v2 = unitygame.spec_fmt(spec) == 2
+        base = os.path.basename(r.get("path") or "")
+        try:
+            with open(r["path"], "rb") as fh:
+                head = fh.read(16)
+        except (OSError, KeyError, TypeError):
+            head = b""
+        print("@format file=%s want=%s" % (base, "v2" if want_v2 else "v1"), flush=True)
+        if not base.startswith("unity2-" if want_v2 else "unity-") or not r.get("size"):
+            print("FAIL: pack %r is not the %s format the spec asked for" % (base, "v2" if want_v2 else "v1"), file=sys.stderr)
+            return 1
         return 0
     if argv[:1] == ["--unity-smoke"]:                    # frozen check: UnityPy + its native decoders are inside the build
         return 0 if unity_smoke() else 1
