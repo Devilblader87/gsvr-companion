@@ -249,10 +249,43 @@ def parse_child_line(line):
     return None
 
 
-def _watch_stdin():
-    """child: the companion holds our stdin open; EOF = it died (or was killed) -> stop building at once."""
+def _watch_stdin_win():
+    """Windows: poll the stdin pipe with PeekNamedPipe (no blocking read at all: 0.5 s granularity). A blocked synchronous read on the handle (or the
+    BufferedReader lock of sys.stdin.buffer.read) deadlocked the frozen build child - every RO pack build hung at 94 % objects after the stdin watcher
+    started (2026-12-03, verified on the real exe: GSVR_ROSE_CHILD_STDIN_WATCH=0 builds in 11 s). The writer closing = ERROR_BROKEN_PIPE = the companion
+    died -> stop. Anything else (stdin is a console / file / NUL, not a pipe) = nothing to watch."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.PeekNamedPipe.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD]
     try:
-        while sys.stdin.buffer.read(4096):
+        h = msvcrt.get_osfhandle(0)
+    except (OSError, ValueError):
+        return
+    avail = wintypes.DWORD(0)
+    while True:
+        if not k32.PeekNamedPipe(h, None, 0, None, ctypes.byref(avail), None):
+            if ctypes.get_last_error() == 109:           # ERROR_BROKEN_PIPE
+                os._exit(3)
+            return
+        if avail.value:
+            try:
+                os.read(0, min(avail.value, 4096))
+            except OSError:
+                os._exit(3)
+        else:
+            time.sleep(0.5)
+
+
+def _watch_stdin():
+    """child: the companion holds our stdin open; EOF = it died (or was killed) -> stop building at once.
+    0.9.67-beta.13: never a blocking sys.stdin.buffer.read here (Windows: _watch_stdin_win polls; POSIX: os.read on the raw fd, no BufferedReader lock)."""
+    if sys.platform == "win32":
+        _watch_stdin_win()
+        return
+    try:
+        while os.read(0, 4096):
             pass
     except (OSError, ValueError, AttributeError):
         pass
