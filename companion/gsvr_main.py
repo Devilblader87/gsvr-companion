@@ -15,6 +15,12 @@
     <exe> --run-unity-build SPEC GAME_ROOT CACHE_DIR
                                      build one Unity game pack (unity.<game>.<scene>) in this process (tools/win_smoke.sh: frozen release gate);
                                      writes <CACHE_DIR>/unity_result.json, exit 0 = pack built
+    <exe> --run-ut2004-build SPEC GAME_ROOT CACHE_DIR
+                                     build one UT2004 pack (ut2004.<map>[@v2]) incl. the UCC rules export in this process (tools/win_smoke.sh);
+                                     writes <CACHE_DIR>/ut2004_result.json, exit 0 = pack built and (Windows) rules exported
+    <exe> --run-nfs-music-stream GAME_ROOT CACHE_DIR
+                                     build the NFSU2 music pack nfsu2.music.t00 + its PCM16 WAV stream file (what /stream/nfsu2/music/t00.wav serves) and
+                                     check the WAV header / size and a ranged read; writes <CACHE_DIR>/nfs_music_stream.json (tools/win_smoke.sh)
     <exe> --selftest                 headless GUI-controller self-test (gui.py --selftest)
     <exe> --update-check             print the update check result (no install)
     <exe> --version                  print the version
@@ -230,6 +236,43 @@ def main(argv=None):
         print("@format file=%s want=%s" % (base, "v2" if want_v2 else "v1"), flush=True)
         if not base.startswith("unity2-" if want_v2 else "unity-") or not r.get("size"):
             print("FAIL: pack %r is not the %s format the spec asked for" % (base, "v2" if want_v2 else "v1"), file=sys.stderr)
+            return 1
+        return 0
+    if argv[:1] == ["--run-ut2004-build"]:               # one UT2004 pack build + the UCC rules export (the frozen release gate, tools/win_smoke.sh)
+        if len(argv) != 4:
+            print("usage: --run-ut2004-build SPEC GAME_ROOT CACHE_DIR", file=sys.stderr)
+            return 2
+        import json, ut2004, ut2004_ucc
+        spec, root, cache = argv[1:]
+        os.makedirs(cache, exist_ok=True)
+        r = ut2004.PackBuilder().build(cache, spec, root, log=lambda m: print(m, flush=True))
+        rules = ut2004.PackBuilder.rules_file(cache, root)
+        with open(os.path.join(cache, "ut2004_result.json"), "w", encoding="utf-8") as fh:
+            json.dump({"spec": spec, "path": r.get("path"), "size": r.get("size"), "seconds": r.get("seconds"), "rules": bool(rules)}, fh)
+        print("@result " + json.dumps({"size": r.get("size"), "seconds": r.get("seconds"), "rules": bool(rules)}), flush=True)
+        if not r.get("size") or (ut2004_ucc.supported() and not rules):
+            print("FAIL: UT2004 pack or UCC rules export missing (size=%s rules=%s)" % (r.get("size"), bool(rules)), file=sys.stderr)
+            return 1
+        return 0
+    if argv[:1] == ["--run-nfs-music-stream"]:           # NFSU2 music pack -> WAV stream file + ranged read (frozen release gate, tools/win_smoke.sh)
+        if len(argv) != 3:
+            print("usage: --run-nfs-music-stream GAME_ROOT CACHE_DIR", file=sys.stderr)
+            return 2
+        import json, struct, nfsu2
+        root, cache = argv[1:]
+        os.makedirs(cache, exist_ok=True)
+        r = nfsu2.PackBuilder().build(cache, "nfsu2.music.t00", root, log=lambda m: print(m, flush=True))
+        wav = nfsu2.ensure_music_wav(cache, r["path"], log=lambda m: print(m, flush=True))
+        size = os.path.getsize(wav)
+        with open(wav, "rb") as fh:
+            head = fh.read(44)
+            fh.seek(max(44, size // 2)); mid = fh.read(4096)                     # the ranged read a Range: bytes=N- request does
+        ok = head[:4] == b"RIFF" and head[8:16] == b"WAVEfmt " and struct.unpack_from("<I", head, 40)[0] == size - 44 and len(mid) == 4096 and size > 1 << 20
+        with open(os.path.join(cache, "nfs_music_stream.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wav": wav, "size": size, "ok": ok}, fh)
+        print("@result " + json.dumps({"size": size, "ok": ok}), flush=True)
+        if not ok:
+            print("FAIL: music WAV stream file is not a valid PCM16 WAV (size=%d)" % size, file=sys.stderr)
             return 1
         return 0
     if argv[:1] == ["--unity-smoke"]:                    # frozen check: UnityPy + its native decoders are inside the build

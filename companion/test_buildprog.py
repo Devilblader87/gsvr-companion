@@ -94,7 +94,7 @@ class JobParse(unittest.TestCase):
         js = [self.t.job("map", "valve", "m%d" % i) for i in range(7)]
         pub = self.t.public()
         self.assertEqual(len(pub), buildprog.MAX_JOBS)
-        self.assertEqual(sorted(pub[0]), ["eta_s", "kind", "mod", "name", "pct", "state"])
+        self.assertEqual(sorted(pub[0]), ["eta_s", "kind", "mod", "name", "pct", "stage", "state"])
         self.assertLess(len(json.dumps(pub)), 600)
         for j in js:
             self.t.finish(j)

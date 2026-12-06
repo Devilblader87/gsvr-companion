@@ -37,8 +37,9 @@ Fixed URL set (VRCUrls can't be built at runtime, so the world bakes these in, p
                           Every loopback request without that header counts as world contact.
 status.json "host": {ram_total_mb, ram_free_mb, cpu_pct} = rounded numbers of this PC (-1 unknown; companion/hostinfo.py), the ROSE
                           world sizes its hidden neighbour zones from them (docs/design/rose_preload_adaptive.md)
-status.json "build": [{kind: map|models|hologram|war3, mod, name, pct 0-100, eta_s (-1 unknown), state}] = the converter runs in progress
-(empty list when idle; companion/buildprog.py parses the converters' "@progress" stdout lines; old worlds ignore the field).
+status.json "build": [{kind: map|models|hologram|war3, mod, name, pct 0-100, eta_s (-1 unknown), state, stage}] = the converter runs in progress
+(empty list when idle; companion/buildprog.py parses the converters' "@progress" stdout lines; stage = the current conversion stage, e.g. the
+Unity converter's typetree / objects / textures / audio / write; old worlds ignore the extra field).
 status.json "models_queue": the last 10 models= builds (live, warm, prewarm) as
 [{req, spec, state: queued|building|ready|error, seconds, error?}], newest last; only inside an allowed world (never outside it).
 status.json "game_progress": {"rev": 1, "games": {<game id>: {ready, total, building, failed, eta_s, parts, paused,
@@ -109,6 +110,7 @@ ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 # done. WAIT_MAX_S stays well under the client's tolerance (warcraft3 docs/load_times.md, measured in the test
 # client) and under the world's own no-answer watchdog.
 WAIT_MAX_S = 20
+MODELS_GRACE_S = 6.0     # nfsu2-load: hold a GET of an already served models slot this long for the world's next request line
 WAIT_FRESH_S = 5.0      # a map request seen this recently (or during the hold) is what the waiting world asked for
 WAIT_GRACE_S = 3.0      # no fresh request: give the log tailer this long to read the world's new request line
 WAIT_MAGIC = b"GSVW"
@@ -117,7 +119,7 @@ MODELS_QUEUE_MAX = 10           # status.json "models_queue": the last models= b
 # and host numbers is GUI only: GET /gui/status.json with header GUI_HEADER: 1 (custom header = no CSRF from a web page, like /rose/state).
 GUI_HEADER = "X-GSVR-Gui"
 MIN_STATUS_KEYS = ("app", "proto", "port", "v", "companion", "world", "world_ok", "seq", "wait", "batch")   # the only keys outside an allowed world
-_PATH_KEYS = {"root", "path", "install", "dir", "folder", "maps_root", "game_root", "cache_dir", "log_dir"}
+_PATH_KEYS = {"root", "path", "install", "dir", "folder", "maps_root", "game_root", "cache_dir", "log_dir", "get_url"}
 _PATH_KEY_SUFFIXES = ("_root", "_path", "_dir", "_folder")
 # absolute paths inside free text (errors, hints): drive letters, UNC shares, POSIX home / mount / temp folders
 # (a path ends at a quote / newline / ", " / "; " / ": " / " (" - but "Program Files (x86)" stays inside it)
@@ -268,6 +270,8 @@ class State:
         self.nfsmodels = None                      # Need for Speed Underground 2 GSN1 packs (nfsu2.py), set by main
         self.tileprebuild = nfsu2.TilePrebuild()   # background prebuild of the open-city tiles (docs/nfsu2_city.md), started by main
         self.models_wake = threading.Event()
+        self.models_build_threads = {}                    # live-progress: in-process Unity builds run on their own thread (a paused / stale one never blocks the next live request)
+        self.models_served = None                         # req of the models slot that was last downloaded (200) - wait_models holds a repeated GET for a newer request
         self.models_seen = None                           # monotonic time of the last models= request (wait_models)
         self.holo, self.holo_job, self.hconv = holo.new_slot(), None, None       # /pack/hologram.bin (holo.py)
         self.holo_wake = threading.Event()
@@ -556,7 +560,7 @@ class State:
     def _status_locked(self):
         pub = {s: {k: v for k, v in d.items() if k != "path"} for s, d in self.slots.items()}
         st = pub["current"]
-        return {"app": APP, "wait": getattr(self.args, "wait_max", 0), "batch": nfsu2.BATCH_PARTS, "proto": PROTO, "port": self.port, "v": 1, "companion": VERSION, "seq": self.seq, "time": int(time.time()),
+        return {"app": APP, "wait": getattr(self.args, "wait_max", 0), "batch": nfsu2.BATCH_PARTS, "direct": 1, "stream": 1, "proto": PROTO, "port": self.port, "v": 1, "companion": VERSION, "seq": self.seq, "time": int(time.time()),
                 "state": st["state"], "map": st["map"], "req": st["req"], "size": st["size"],
                 "key": st["key"], "error": st["error"], "seconds": st["seconds"], "next": pub["next"],
                 "percent": st["percent"], "phase": st["phase"],
@@ -640,6 +644,12 @@ class State:
             while True:
                 busy = self.models_job is not None or self.models.get("state") in ("building", "queued")
                 end = t0 + max_s if busy and self.world_ok else t0
+                if not busy and self.world_ok and self.models_served is not None and self.models.get("req") == self.models_served:
+                    # nfsu2-load: this slot (a request of the world) was already downloaded once and nothing newer is pending -> this GET belongs to a
+                    # request whose log line the tailer has not read yet. Hold for it (<= MODELS_GRACE_S) instead of answering the stale pack: the
+                    # world then needs ONE string load per request (no status poll, no wrong-pack retry with backoff). An old world re-reading its
+                    # own pack loses at most MODELS_GRACE_S once.
+                    end = t0 + min(MODELS_GRACE_S, max_s)
                 now = time.monotonic()
                 if now >= end:
                     return dict(self.models)
@@ -682,6 +692,7 @@ class State:
             log(f"world: {val} ({'allowed' if ok else 'NOT in --world-allow, requests ignored'})")
             if changed and ok:                                  # comp-scheduler: P3 / P4 follow the world; no converter is stopped (paused / resumed there)
                 self.note_played(self.game_now())
+                buildsched.SCHED.set_world(self.world_key())     # live-progress: the previous world's build is demoted / paused, the new world's live request goes first
             buildsched.SCHED.poke()
             return
         cmd = val
@@ -732,6 +743,13 @@ class State:
                     fmt = 1
                 if fmt >= 2:
                     mspec += unitygame.V2_SUFFIX
+            xg_fmt = plugins.game_of(mspec)
+            if xg_fmt is not None and getattr(xg_fmt, "spec_v2", None) is not None:      # plug-in game with the pack format negotiation (ut2004.<map>@v2)
+                try:
+                    fmt = int(str(cmd.get("fmt", "1"))[:3] or 1)
+                except ValueError:
+                    fmt = 1
+                mspec = xg_fmt.spec_v2(mspec, fmt)
             job = (mspec, cmd.get("req", "")[:32] or None)
             with self.lock:
                 self.models_seen = time.monotonic()
@@ -1118,7 +1136,8 @@ class State:
 
     def sched_env(self):
         return buildsched.Env(playing=lambda: State.playing(self), idle=self.vr_idle, game_now=self.game_now, owned=self.game_owned,
-                              rank=self.game_rank, workers=self.worker_rule)
+                              rank=self.game_rank, workers=self.worker_rule,
+                              world=lambda: self.world_key() if self.world_ok else None)
 
     def hub_pause(self, game):
         """"world" (shown as paused in the hub board / no new ROSE / RO top-up) while the background build of `game` may not run now, else None"""
@@ -1479,8 +1498,10 @@ class State:
         if e is None:
             return
         st, err, secs = self.models.get("state"), self.models.get("error"), self.models.get("seconds")
-        if st in ("ready", "error") and (self.models.get("req") == req or kind == "live"):
+        if st in ("ready", "error") and self.models.get("req") == req and self.models.get("mod") == spec:
             self._models_queue_finish_locked(spec, req, kind, st, seconds=secs, error=err)
+        elif st in ("ready", "error"):
+            self._models_queue_finish_locked(spec, req, kind, "ready")   # built, but the slot belongs to a newer request
         elif kind == "warm" and cancel is not None and cancel.is_set():
             self._models_queue_finish_locked(spec, req, kind, "error", error="aborted: a live request goes first")
         elif kind == "warm" and self.models.get("req") != req:
@@ -1493,6 +1514,43 @@ class State:
         result = result or {"state": "ready"}
         self._models_queue_finish_locked(mod, None, "prewarm", result.get("state", "ready"),
                                          seconds=result.get("seconds"), error=result.get("error"))
+
+    def _start_models_thread(self, mjob, wjob, tok):
+        """live-progress: run one in-process Unity build on its own thread. The models worker stays free, so a live request from the CURRENT
+        world can start while the previous world's build is paused (buildsched set_world / newest-live rule) instead of waiting for it."""
+        spec = (mjob or wjob)[0]
+        kind = "live" if mjob else "warm"
+        with self.lock:
+            self.models_gen = getattr(self, "models_gen", 0) + 1
+            gen = self.models_gen
+
+        def run():
+            try:
+                if mjob:
+                    with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0])):     # P1: what the current world needs now
+                        models.run_job(self, self.models_conv(mjob[0]), mjob, log, build_id=gen)
+                    with self.lock:
+                        self._models_queue_job_done_locked(mjob[0], mjob[1], "live")
+                else:
+                    try:
+                        with buildsched.SCHED.scope(buildsched.HINT, buildsched.game_id(wjob[0])):     # P2: warm=1 (next pack)
+                            models.run_job(self, self.models_conv(wjob[0]), wjob, log, cancel=tok, build_id=gen)
+                    finally:
+                        with self.lock:
+                            self.models_warm_cancel, self.models_warm_mod = None, None
+                    with self.lock:
+                        self._models_queue_job_done_locked(wjob[0], wjob[1], "warm", tok)
+            except Exception as e:                         # noqa: BLE001 - models.run_job already reports; never kill the worker thread
+                log(f"models: {kind} {spec} thread failed: {e}")
+            finally:
+                with self.lock:
+                    if self.models_build_threads.get(spec) is threading.current_thread():
+                        self.models_build_threads.pop(spec, None)
+                self.models_wake.set()
+        th = threading.Thread(target=run, name="models-" + kind, daemon=True)
+        with self.lock:
+            self.models_build_threads[spec] = th
+        th.start()
 
     def models_worker(self, stop, with_bg=True):
         """Own thread for the model packs (a first build takes about a minute): map requests never wait behind it.
@@ -1538,6 +1596,28 @@ class State:
                 self.nfspre.wait_same((mjob or wjob)[0], cancel=tok)    # nfsu2-preload: the pre-build converts exactly this pack now: wait, then a cache hit
             if (mjob or wjob) and getattr(self, "nfstracks", None) is not None and plugins.mod_of((mjob or wjob)[0]) == nfsu2.MOD:
                 self.nfstracks.wait_same((mjob or wjob)[0], cancel=tok)  # nfsu2-tracks: the track pre-build converts exactly this track now: wait, then a cache hit (never convert it twice)
+            if (mjob or wjob) and plugins.mod_of((mjob or wjob)[0]) == unitygame.MOD and self.umodels is not None:
+                # live-progress: Unity conversion is IN-PROCESS. Run it on its own thread so this worker can take the next live request at
+                # once; the scheduler pauses / demotes the previous world's build (world change) instead of making the new world wait for it.
+                uspec = (mjob or wjob)[0]
+                with self.lock:
+                    uth = self.models_build_threads.get(uspec)
+                if uth is not None and uth.is_alive():
+                    # the very same pack is already converting (same cache key): do not run it twice, let that build finish (a cache hit next)
+                    with self.lock:
+                        if mjob is not None and self.models_job is None:
+                            self.models_job = mjob
+                        if wjob is not None and self.models_warm_job is None:
+                            self.models_warm_job = wjob
+                    buildsched.SCHED.boost(uspec, buildsched.LIVE if mjob else buildsched.HINT)
+                    stop.wait(0.5)
+                    continue
+                self._start_models_thread(mjob, wjob, tok)
+                with self.lock:
+                    more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) and not self.game_paused(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
+                if more:
+                    self.models_wake.set()
+                continue
             if mjob and self.mconv is not None:
                 with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0])):     # P1: what the world needs now
                     models.run_job(self, self.models_conv(mjob[0]), mjob, log)
@@ -1767,6 +1847,9 @@ def make_handler(state):
                 if self.command != "HEAD":
                     self.wfile.write(data)
                 return
+            sm = re.match(r"^/stream/nfsu2/music/t(\d{2})\.wav$", path)
+            if sm:                                              # nfsu2-load: the EA Trax track as a PCM16 WAV for the world's AVPro player (Range requests)
+                return self._send_music_stream(sm.group(1))
             model_part = 0
             mp = re.match(r"^/pack/models\.(\d{1,2})\.bin$", path)
             if mp:
@@ -1824,6 +1907,8 @@ def make_handler(state):
                     s = dict(s, path=parts[model_part - 1]["path"])
                 if s["state"] != "ready" or not s["path"]:
                     return self._send(503, f"pack not ready ({s['state']})\n")
+                if path == "/pack/models.bin" and self.command != "HEAD":
+                    state.models_served = s.get("req")
                 with state.lock:                          # a hub-prewarmed pack is held in RAM: no disk read
                     hot = state.hot.get(s["path"])
                 if hot is not None:
@@ -1857,9 +1942,69 @@ def make_handler(state):
                 return
             return self._send(404, "not found\n")
 
+        def _send_music_stream(self, num):
+            """GET /stream/nfsu2/music/tNN.wav: the WAV a warm request (models.run_job) made from the cached GSNM pack. 404 = not prepared (the world asks warm first)."""
+            with state.lock:
+                ent = state.index.get(nfsu2.MOD)
+            nm = state.nfsmodels
+            if ent is None or nm is None:
+                return self._send(404, "no NFSU2 install\n")
+            try:
+                gsm = nm.cache_path(state.args.cache_dir, "nfsu2.music.t" + num, ent["game_root"])
+            except (RuntimeError, ValueError, OSError):
+                return self._send(404, "no such track\n")
+            wav = nfsu2.music_wav_path(state.args.cache_dir, gsm)
+            try:
+                fh = open(wav, "rb")
+            except OSError:
+                return self._send(404, "track not prepared\n")
+            with fh:
+                size = os.fstat(fh.fileno()).st_size
+                a, b = 0, size - 1
+                rng = self.headers.get("Range")
+                code = 200
+                if rng:
+                    m = re.match(r"^bytes=(\d*)-(\d*)$", rng.strip())
+                    if m and (m.group(1) or m.group(2)):
+                        if m.group(1):
+                            a = int(m.group(1))
+                            b = int(m.group(2)) if m.group(2) else size - 1
+                        else:                                   # suffix range: the last N bytes
+                            a = max(0, size - int(m.group(2)))
+                        b = min(b, size - 1)
+                        if a > b or a >= size:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        code = 206
+                self.send_response(code)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(b - a + 1))
+                if code == 206:
+                    self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    fh.seek(a)
+                    left = b - a + 1
+                    try:
+                        while left > 0:
+                            chunk = fh.read(min(left, 1 << 18))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            left -= len(chunk)
+                    except CONN_DROPPED:                        # the player seeks / stops: a normal end
+                        self.close_connection = True
+
         def _send_box(self, s):
             if s["state"] != "ready":
                 return self._send(503, f"pack not ready ({s['state']})\n")
+            if self.command != "HEAD":
+                state.models_served = s.get("req")
             fhs = []
             try:
                 for p in s["_parts"]:

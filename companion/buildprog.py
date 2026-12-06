@@ -28,6 +28,7 @@ class Job:
         self.plan = {}                 # stage -> weight
         self.stages = {}               # stage -> (done, total)
         self.order = []
+        self.current = ""              # stage of the last @progress line (status.json "build"[].stage)
         self.best = 0.0                # pct never goes down
 
     def feed(self, line):
@@ -52,6 +53,7 @@ class Job:
                 if stage not in self.stages:
                     self.order.append(stage)
                 self.stages[stage] = (max(0, min(done, total)), total)
+                self.current = stage
                 return True
         except ValueError:
             return True
@@ -89,7 +91,7 @@ class Job:
         pct = max(self.best, min(pct, 99.0))                 # 100 is never shown: the job disappears when the converter exits
         self.best = pct
         return {"kind": self.kind, "mod": self.mod, "name": self.name, "pct": int(pct),
-                "eta_s": int(round(eta)) if eta >= 0 else -1, "state": "building"}
+                "eta_s": int(round(eta)) if eta >= 0 else -1, "state": "building", "stage": self.current}
 
     def __enter__(self):
         return self

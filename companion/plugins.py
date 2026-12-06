@@ -49,6 +49,7 @@ HOOKS (first non-None answer wins for `first`, every fn runs for `call`, results
   progress.collect(state, d) -> {id: row} | None   extra gameprogress rows (a module without a registered game)
   cli.run_converter_extra() -> [script]
 """
+import importlib
 import importlib.util
 import json
 import os
@@ -59,6 +60,7 @@ ENV = "GSVR_PRIVATE_MODULES"
 DIRNAME = "private_modules"
 MANIFEST = "module.json"
 ENTRY = "gsvr_plugin.py"
+BUILTIN_GAMES = ("ut2004",)        # companion modules of the public build that follow the game protocol (BYOG); registered only by the default search (dirs=None)
 
 _games, _strings, _worlds, _menu, _hooks, _converters, _conv_dirs = [], {}, {}, [], {}, [], []
 LOADED, SKIPPED, SEARCHED = [], [], []
@@ -185,6 +187,7 @@ def load_all(dirs=None, force=False):
     if force:
         reset()
     _loaded = True
+    builtin = dirs is None
     dirs = search_dirs() if dirs is None else [os.path.abspath(d) for d in dirs]
     SEARCHED[:] = dirs
     for name, folder, manifest in discover(dirs):
@@ -195,6 +198,14 @@ def load_all(dirs=None, force=False):
             if isinstance(e, KeyboardInterrupt):
                 raise
             SKIPPED.append((name, "%s: %s" % (type(e).__name__, e)))
+    if builtin:
+        for name in BUILTIN_GAMES:
+            try:
+                PluginAPI(name).register_game(importlib.import_module(name))          # not listed in LOADED (that list is the private modules)
+            except BaseException as e:                   # noqa: BLE001 - a broken built-in game never stops the app
+                if isinstance(e, KeyboardInterrupt):
+                    raise
+                SKIPPED.append((name, "%s: %s" % (type(e).__name__, e)))
     return list(LOADED)
 
 

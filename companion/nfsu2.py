@@ -37,7 +37,7 @@ An install is found, in this order:
   3. the default folder <Program Files (x86)>\\EA GAMES\\Need for Speed Underground 2 (and Program Files), source "default"
 Nothing is copied or executed: the converter reads the files in place (never SPEED2.EXE), the packs go to the companion cache.
 """
-import hashlib, json, os, re, shlex, struct, subprocess, sys, threading, time
+import array, hashlib, json, os, re, shlex, struct, subprocess, sys, threading, time
 
 import prebuildmemo, buildprog, builder, runtime
 
@@ -994,3 +994,67 @@ def game_entry(own):
     else:
         g["hint"] = "Need for Speed Underground 2 (PC) not found: install it or start the companion with --nfsu2-root <folder>"
     return g
+
+
+# ---------------------------------------------------------------------------------------------------------------- music stream (nfsu2-load)
+STREAM_DIR = "nfsu2_stream"          # <cache>/nfsu2_stream/<pack key>.wav : PCM16 WAV of a cached GSNM music pack, served at /stream/nfsu2/music/tNN.wav (world's AVPro player)
+STREAM_KEEP = 12                     # WAV files kept (about 40 MB each)
+MUSIC_TRACK = re.compile(r"^nfsu2\.music\.t(\d{2})$")
+
+
+def wav_header(channels, rate, frames):
+    """44 byte RIFF/WAVE header of a PCM16 stream with `frames` samples per channel."""
+    data = frames * channels * 2
+    return (b"RIFF" + struct.pack("<I", 36 + data) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, channels, rate, rate * channels * 2, channels * 2, 16)
+            + b"data" + struct.pack("<I", data))
+
+
+def music_wav_path(cache_dir, gsm_path):
+    return os.path.join(cache_dir, STREAM_DIR, os.path.basename(gsm_path) + ".wav")
+
+
+def ensure_music_wav(cache_dir, gsm_path, log=print):
+    """GSNM music pack (float32 interleaved) -> PCM16 WAV next to the cache (once; a repeat is a stat). Returns the wav path."""
+    out = music_wav_path(cache_dir, gsm_path)
+    if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(gsm_path):
+        return out
+    t0 = time.monotonic()
+    with open(gsm_path, "rb") as f:
+        head = f.read(32)
+        if len(head) < 32 or head[:4] != b"GSNM":
+            raise ValueError("not a GSNM music pack")
+        _m, ver, ch, rate, frames, off, _flags, _crc = struct.unpack("<4sIIIIIII", head)
+        if ver != 1 or ch not in (1, 2) or not (8000 <= rate <= 192000) or off != 32:
+            raise ValueError("unsupported GSNM header")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        tmp = out + ".part"
+        with open(tmp, "wb") as o:
+            o.write(wav_header(ch, rate, frames))
+            left = frames * ch
+            while left > 0:
+                n = min(left, 1 << 20)
+                raw = f.read(n * 4)
+                if len(raw) < n * 4:
+                    raise ValueError("truncated GSNM pack")
+                a = array.array("f")
+                a.frombytes(raw)
+                if sys.byteorder != "little":
+                    a.byteswap()
+                if max(a) > 1.0 or min(a) < -1.0:
+                    a = array.array("f", [-1.0 if x < -1.0 else 1.0 if x > 1.0 else x for x in a])
+                h = array.array("h", [int(x * 32767.0) for x in a])
+                if sys.byteorder != "little":
+                    h.byteswap()
+                o.write(h.tobytes())
+                left -= n
+    os.replace(tmp, out)
+    # keep the newest STREAM_KEEP files
+    d = os.path.dirname(out)
+    try:
+        files = sorted((os.path.join(d, x) for x in os.listdir(d) if x.endswith(".wav")), key=os.path.getmtime, reverse=True)
+        for old in files[STREAM_KEEP:]:
+            os.remove(old)
+    except OSError:
+        pass
+    log(f"nfsu2: music stream wav {os.path.basename(out)} ({os.path.getsize(out)} bytes) in {time.monotonic() - t0:.1f} s")
+    return out

@@ -10,6 +10,7 @@ separate "game_progress" object with ONE row per installed / owned game:
       "ro": ..., "rose": ..., "hl": ..., "unity.<game>": ...}}
 
   ready / total = the game's catalogue (tracks, tiles, cars, maps, zones, scenes) against the conversion cache;
+  on_demand    = maps are built on request; ready counts cached maps, not a pre-build backlog; no completion ETA.
   building     = items of this game converting right now (status.json "build" + the ROSE / RO managers + the pre-builds);
   failed       = the remembered failures (nfsprebuild's failure dict, rosebuild's pack errors, or this session's errors);
   eta_s        = seconds left from recent build durations PER KIND (-1 = unknown, 0 = nothing left);
@@ -21,6 +22,7 @@ file lists and never need game data (test_gameprogress.py).
 """
 import json
 import os
+import re
 
 import nfsu2
 import steam
@@ -70,6 +72,18 @@ def cache_hit(files, prefix, suffix=""):
 def cache_count(files, prefix, suffix=""):
     p, s = (prefix or "").lower(), (suffix or "").lower()
     return sum(1 for f in files or () if str(f).lower().startswith(p) and str(f).lower().endswith(s))
+
+
+def pack_hit(files, prefix, extension, version=""):
+    """Match a complete converter pack, including optional version/post-pass suffixes.
+
+    Input hashes are exactly 16 hex digits. A catalogue ID prefix alone must
+    not mistake another ID, a temporary output or a backup for a ready pack.
+    """
+    tail = re.escape(str(version)) + r"(?:-[a-z0-9-]+)?" if version else r"[vs]-[a-z0-9-]+"
+    pattern = re.compile(r"^" + re.escape(prefix) + r"[0-9a-f]{16}-" + tail
+                         + re.escape(extension) + r"$", re.I)
+    return any(pattern.fullmatch(str(f)) for f in files or ())
 
 
 def estimate_eta(remaining, avg_seconds):
@@ -163,30 +177,17 @@ def hl_progress(index, files, versions=None, history=None, failures=None, paused
     maps = _hl_maplists(index)
     if not maps:
         return None
-    parts, failed, remaining, eta_sum, eta_known = {}, [], 0, 0, True
+    parts, failed = {}, []
     for mod, names in sorted(maps.items()):
         ver = versions.get(mod) or versions.get("") or ""
-        suffix = ("-" + str(ver) + ".bin") if ver else ".bin"
-        prefix = mod + "-"
-
-        def ready(name, _p=prefix, _s=suffix):
-            return cache_hit(files, _p + name.lower() + "-", _s)
-
-        p = part(names, ready)
-        parts[mod] = p
-        left = p[1] - p[0]
-        remaining += left
-        if left:
-            avg = history_average(history, "map", mod)
-            if avg:
-                eta_sum += left * avg
-            else:
-                eta_known = False
+        parts[mod] = part(names, lambda name: pack_hit(files, mod + "-" + name + "-", ".bin", ver))
         for f in (failures or {}).get("hl", ()):
             if str(f.get("name", "")).startswith(mod + "/"):
                 failed.append(f)
-    eta = 0 if remaining == 0 else (int(round(eta_sum)) if eta_known and eta_sum else -1)
-    return entry("hl", "Half-Life / GoldSrc", parts, failed, building=building, eta_s=eta, paused=paused, source="hl")
+    # Model packs (models-<mod>-<hash>-<version>.gsm) are not map packs.
+    # Missing maps are not queued work: they are converted when a world requests them.
+    return entry("hl", "Half-Life / GoldSrc", parts, failed, building=building, eta_s=-1,
+                 paused=paused, source="hl", extra={"on_demand": True})
 
 
 def _nfsu2_tile_files(files):
@@ -213,12 +214,12 @@ def nfsu2_progress(index, files, cache_dir=None, versions=None, entry_data=None,
     tile_state = tile_state or {}
 
     parts = {
-        "cars": part(cars, lambda c: cache_hit(files, "nfsu2-car-%s-" % c, ".gsn")),
-        "tracks": part(tracks, lambda t: cache_hit(files, "nfsu2-track-%s-" % t, ".gsn")),
-        "rooms": part(rooms, lambda r: cache_hit(files, "nfsu2-room-%s-" % r, ".gsn")),
+        "cars": part(cars, lambda c: pack_hit(files, "nfsu2-car-%s-" % c, ".gsn")),
+        "tracks": part(tracks, lambda t: pack_hit(files, "nfsu2-track-%s-" % t, ".gsn")),
+        "rooms": part(rooms, lambda r: pack_hit(files, "nfsu2-room-%s-" % r, ".gsn")),
     }
-    tile_ready, tile_cached = _nfsu2_tile_files(files)
-    tile_total = max(int(tile_state.get("total") or 0), tile_ready, tile_cached)
+    tile_ready, _tile_cached = _nfsu2_tile_files(files)
+    tile_total = max(int(tile_state.get("total") or 0), tile_ready)
     parts["tiles"] = [min(tile_ready, tile_total), tile_total]
 
     failed = list((failures or {}).get("nfsu2", ()))

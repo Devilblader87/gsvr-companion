@@ -18,7 +18,7 @@ WIN = sys.platform == "win32"
 EXE_SUFFIX = ".exe" if WIN else ""
 GUI_EXE = "GSVR" + EXE_SUFFIX
 CLI_EXE = "gsvr-cli" + EXE_SUFFIX
-CONVERTERS = ("pack.py", "modelpack.py", "w3pack.py", "previewpack.py", "zfix_pack.py", "nfsu2_pack.py", "nfsu2_sound.py", "nfsu2_art.py", "nfsu2_music.py", "nfsu2_career.py")          # the only scripts --run-converter will execute
+CONVERTERS = ("pack.py", "modelpack.py", "w3pack.py", "previewpack.py", "zfix_pack.py", "nfsu2_pack.py", "nfsu2_sound.py", "nfsu2_art.py", "nfsu2_music.py", "nfsu2_career.py", "ut2004_pack.py")          # the only scripts --run-converter will execute
 
 
 def converter_dirs():

@@ -19,6 +19,7 @@ WORLDS = {
     "cs": ("wrld_5ab8566b-7e6a-4cfb-a0ac-b6d099b94ffb", "GSVR - Counter-Strike", ("cstrike",)),
     "ro": ("wrld_9b3f4e50-27c3-4d0e-b6d6-394957a6748c", "GSVR - RO", ("ro",)),   # Ragnarok Online world (BYOG, public since companion 0.9.62)
     "labs": ("wrld_9c5010ab-807d-4746-8c27-5edd8b665285", "GSVR - Labs (private test)", ("cloverpit", "lethal")),   # holodeck: Lethal Company + CloverPit (dev companion only, no UI row: not in WORLD_ORDER)
+    "ut2004": ("wrld_475a4416-9b10-49da-95c8-25defa2123b0", "GSVR - UT2004 (private test)", ("ut2004",)),   # DM-Gael test world (private, dev only, no UI row: not in WORLD_ORDER)
 }
 WORLD_ORDER = ("rose", "hl", "cs", "ro", "war3")
 SVEN_SCENE_WORLD_ID = "wrld_19508790-4711-46f7-bf73-e5b96f944db9"   # old separate Sven scene: no row/button, id kept for reference

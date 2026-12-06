@@ -69,6 +69,19 @@ class Rows(unittest.TestCase):
         self.assertTrue(rose[8])
         self.assertEqual(rose[7], "zones 1/2")
 
+    def test_on_demand_has_cached_parts_and_no_eta(self):
+        try:
+            i18n.set_lang("de")
+            row, = gui.game_progress_rows({"games": {"hl": {
+                "ready": 37, "total": 422, "on_demand": True, "eta_s": 123,
+                "parts": {"cstrike": [37, 37]}}}})
+            self.assertEqual(row[6], "")
+            self.assertIn("37 gecacht", row[7])
+            self.assertNotIn("/", row[7])
+            self.assertEqual(i18n.tr("gp.on_demand", ready=37), "bei Bedarf · 37 gecacht")
+        finally:
+            i18n.set_lang("en")
+
     def test_part_labels_are_localized(self):
         try:
             i18n.set_lang("de")

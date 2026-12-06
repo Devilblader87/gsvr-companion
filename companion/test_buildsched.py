@@ -26,8 +26,10 @@ class FakeEnv(B.Env):
     def __init__(self):
         self.play, self.is_idle, self.now_game, self.own, self.ranks = False, False, "ro", {"ro", "nfsu2", "gamex", "rose"}, {}
         self.worker_limit = None                    # comp-parallel: a test may pin the worker rule
+        self.now_world = "ro"                       # live-progress: the world the player is in (world switches demote the old one)
         B.Env.__init__(self, playing=lambda: self.play, idle=lambda: self.is_idle and not self.play, game_now=lambda: self.now_game,
-                       owned=lambda g: g in self.own, rank=lambda g: self.ranks.get(g, 9), workers=self.workers)
+                       owned=lambda g: g in self.own, rank=lambda g: self.ranks.get(g, 9), workers=self.workers,
+                       world=lambda: self.now_world)
 
     def workers(self):
         return self.worker_limit if self.worker_limit is not None else (2 if self.is_idle and not self.play else 1)
@@ -372,6 +374,82 @@ class Idle(unittest.TestCase):
         self.assertEqual(B.game_id("valve"), "hl")
         self.assertEqual(B.game_id("cstrike"), "cs")
         self.assertEqual(B.game_id("gamex-zm"), "gamex")
+
+
+class WorldSwitch(unittest.TestCase):
+    """live-progress: a live request from the CURRENT world never waits behind the previous world's still-running build. The old build
+    is demoted to background and paused (resumable), the current one runs first (fake builders, two worlds, order of completion)."""
+
+    def test_switch_pauses_the_previous_worlds_build_and_the_new_live_runs_first(self):
+        s, env, lines = make()
+        started, ended = [], []
+        _ta, rel_a = start(s, "live.ro", B.LIVE, "ro", started)
+        self.assertTrue(wait_for(lambda: started == [("live.ro", "start")]))
+        self.assertEqual(s.works[0].world, "ro")
+        env.now_world, env.now_game = "nfsu2", "nfsu2"
+        self.assertEqual(s.set_world("nfsu2"), 1)                          # ro build demoted to background + paused
+        self.assertEqual(s.pauser.events, [("pause", "live.ro")])
+        self.assertEqual([r["id"] for r in s.status()["paused"]], ["live.ro"])
+        self.assertTrue(any("demoted to background" in l for l in lines))
+        _tb, rel_b = start(s, "live.nfsu2", B.LIVE, "nfsu2", started)
+        self.assertTrue(wait_for(lambda: ("live.nfsu2", "start") in started))
+        self.assertEqual([w for w, _e in started], ["live.ro", "live.nfsu2"])   # the CURRENT world starts while the old build is paused
+        rel_b.set()
+        self.assertTrue(wait_for(lambda: len(started) == 2))                   # b finished / thread done; a is still paused (not idle)
+        self.assertIn("live.ro", [r["id"] for r in s.status()["paused"]])
+        env.is_idle = True                                                     # idle: the demoted background build resumes where it stopped
+        s.poke()
+        self.assertTrue(wait_for(lambda: not s.status()["paused"]))
+        rel_a.set()
+        self.assertTrue(wait_for(lambda: s.status()["paused"] == [] and s.status()["running"] == []))
+        self.assertIn(("resume", "live.ro"), s.pauser.events)
+
+    def test_in_process_build_stops_at_its_checkpoint_and_continues_later(self):
+        """a unitygame.CompanionBuilder style job (no child process): attach_inproc + checkpoint, paused by a world switch"""
+        s, env, lines = make()
+        env.now_world = "labs"
+        steps, release = [], threading.Event()
+
+        def inproc(wid, world, game):
+            w = s.begin(wid, game=game, kind=B.LIVE, world=world)
+            s.attach_inproc(w)
+            for i in range(20):
+                s.checkpoint(w)                       # the converter's stage boundary
+                steps.append((wid, i))
+                time.sleep(0.02)
+            s.finish(w)
+
+        ta = threading.Thread(target=inproc, args=("inproc.lethal", "labs", "ro"), daemon=True)
+        ta.start()
+        self.assertTrue(wait_for(lambda: len(steps) >= 2))
+        env.now_world, env.now_game = "cloverpit", "nfsu2"
+        s.set_world("cloverpit")
+        self.assertTrue(wait_for(lambda: len([r for r in s.status()["paused"] if r["id"] == "inproc.lethal"]) == 1))
+        time.sleep(0.3)
+        at = len(steps)
+        time.sleep(0.2)
+        self.assertLessEqual(len(steps), at)          # it stopped at its checkpoint: no work after the pause
+        _tb, rel_b = start(s, "live.cloverpit", B.LIVE, "nfsu2", [])
+        self.assertTrue(wait_for(lambda: True))
+        env.is_idle = True                            # the current world's build finished / the PC is idle: resume the old job
+        s.poke()
+        self.assertTrue(wait_for(lambda: len(steps) > at))
+        self.assertTrue(all(x[0] == "inproc.lethal" for x in steps[at:]))     # it continued, never restarted
+        ta.join(5)
+        rel_b.set()
+        self.assertFalse(ta.is_alive())
+
+    def test_newer_live_request_pauses_an_older_live_of_the_same_world(self):
+        s, env, _ = make()
+        started = []
+        _ta, rel_a = start(s, "live.a", B.LIVE, "ro", started)
+        self.assertTrue(wait_for(lambda: started))
+        _tb, rel_b = start(s, "live.b", B.LIVE, "ro", started)
+        self.assertTrue(wait_for(lambda: ("live.b", "start") in started))
+        self.assertEqual(s.pauser.events, [("pause", "live.a")])            # the newest live request wins, the older resumes after it
+        rel_b.set()
+        self.assertTrue(wait_for(lambda: s.pauser.events[-1:] == [("resume", "live.a")]))
+        rel_a.set()
 
 
 class RealProcess(unittest.TestCase):

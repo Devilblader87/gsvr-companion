@@ -9,7 +9,7 @@ import os
 import re
 
 ENTRIES = ["pack.py", "modelpack.py", "w3pack.py", "previewpack.py",       # what --run-converter starts (builder.py)
-           "nfsu2_pack.py", "nfsu2_sound.py", "nfsu2_art.py", "nfsu2_feng.py", "nfsu2_music.py", "nfsu2_career.py",                                   # Need for Speed Underground 2 (companion/nfsu2.py): packs, sound packs
+           "nfsu2_pack.py", "nfsu2_sound.py", "nfsu2_art.py", "nfsu2_feng.py", "nfsu2_music.py", "nfsu2_career.py", "ut2004_pack.py",                                   # Need for Speed Underground 2 (companion/nfsu2.py): packs, sound packs
            "w3info.py", "war3fs.py", "w3mapfolders.py",                      # imported by companion/war3.py (lobby map info)
            "zfix_pack.py"]                                                      # z-fighting pass after every GSV3 / GSN1 build (builder.zfix_postpass)
 _IMPORT = re.compile(r'^\s*(?:import|from)\s+([A-Za-z_]\w*)(?:\s+as\s+\w+)?', re.M)

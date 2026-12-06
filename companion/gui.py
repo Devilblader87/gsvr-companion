@@ -707,12 +707,13 @@ def part_label(key):
     return key
 
 
-def part_summary(parts):
+def part_summary(parts, on_demand=False):
     """'tracks 3/8 · cars 4/29' (localized labels, catalogue order as the companion sent it)."""
     out = []
     for k, v in (parts or {}).items():
         try:
-            out.append("%s %d/%d" % (part_label(k), int(v[0]), int(v[1])))
+            out.append(("%s: %s" % (part_label(k), tr("gp.cached", ready=int(v[0])))) if on_demand
+                       else "%s %d/%d" % (part_label(k), int(v[0]), int(v[1])))
         except (TypeError, ValueError, IndexError):
             continue
     return " · ".join(out)
@@ -734,9 +735,11 @@ def game_progress_rows(gp):
         eta_text = fmt_eta(eta if isinstance(eta, (int, float)) else None) if ready < total else ""
         if not eta_text:
             eta_text = tr("gp.eta_none") if ready < total else tr("gp.ready", ready=ready, total=total)
+        if g.get("on_demand"):
+            eta_text = ""
         failed_items = [f for f in (g.get("failed_items") or ()) if isinstance(f, dict)]
         rows.append((str(gid), g.get("name") or str(gid), ready, total, pct, int(g.get("failed") or len(failed_items)),
-                     eta_text, part_summary(g.get("parts")), bool(g.get("paused")), failed_items))
+                     eta_text, part_summary(g.get("parts"), g.get("on_demand")), bool(g.get("paused")), failed_items))
     rows.sort(key=lambda r: r[1].lower())
     return rows
 
@@ -1139,9 +1142,11 @@ def run_gui(sim=None):
             return
         for i, (gid, name, ready, total, pct, failed, eta_text, parts_text, paused, failed_items) in enumerate(rows):
             ttk.Label(gp_rows_frame, text=name, font=(UIF, 10, "bold")).grid(row=i * 2, column=0, sticky="nw", padx=(0, PX(10)), pady=(PX(3), 0))
+            on_demand = bool(gp["games"][gid].get("on_demand"))
             bar = ttk.Progressbar(gp_rows_frame, orient="horizontal", mode="determinate", maximum=100, value=pct, length=220)
-            bar.grid(row=i * 2, column=1, sticky="we", padx=(0, PX(8)), pady=(PX(3), 0))
-            ttk.Label(gp_rows_frame, text=tr("gp.ready", ready=ready, total=total)).grid(row=i * 2, column=2, sticky="w", padx=(0, PX(8)))
+            if not on_demand:
+                bar.grid(row=i * 2, column=1, sticky="we", padx=(0, PX(8)), pady=(PX(3), 0))
+            ttk.Label(gp_rows_frame, text=tr("gp.on_demand", ready=ready) if on_demand else tr("gp.ready", ready=ready, total=total)).grid(row=i * 2, column=2, sticky="w", padx=(0, PX(8)))
             if failed:
                 ttk.Button(gp_rows_frame, text=tr("gp.failed", n=failed), style="Link.TButton",
                            command=lambda n=name, f=failed_items: gp_failed_dialog(n, f)).grid(
@@ -1149,8 +1154,9 @@ def run_gui(sim=None):
             else:
                 ttk.Label(gp_rows_frame, text=tr("gp.no_failed"), foreground=MUTED).grid(row=i * 2, column=3, sticky="w", padx=(0, PX(8)))
             ttk.Label(gp_rows_frame, text=eta_text, foreground=MUTED).grid(row=i * 2, column=4, sticky="w", padx=(0, PX(8)))
-            ttk.Button(gp_rows_frame, text=tr("gp.convert") if paused else tr("gp.pause"),
-                       command=lambda g=gid, p=paused: gp_toggle(g, p)).grid(row=i * 2, column=5, sticky="e")
+            if not on_demand:
+                ttk.Button(gp_rows_frame, text=tr("gp.convert") if paused else tr("gp.pause"),
+                           command=lambda g=gid, p=paused: gp_toggle(g, p)).grid(row=i * 2, column=5, sticky="e")
             sub = parts_text or ""
             if paused:
                 sub = (sub + "   " if sub else "") + tr("gp.paused")
@@ -1386,6 +1392,13 @@ def run_gui(sim=None):
         if d:
             game_changed(gid, d)
 
+    def open_get_page(url):
+        import webbrowser
+        try:
+            webbrowser.open(url)
+        except Exception as e:                                        # noqa: BLE001
+            c.log("[gui] cannot open %s: %s" % (url, e))
+
     def show_games(val):
         gm_state["val"] = val
         show_game_progress()
@@ -1410,6 +1423,9 @@ def run_gui(sim=None):
                         ((lambda g=gid: game_change(g)), (lambda g=gid: game_changed(g, ""))))
             ttk.Button(bf, text=tr("g.change"), command=chg).pack(side="left")
             ttk.Button(bf, text=tr("g.reset"), command=rst).pack(side="left", padx=(4, 0))
+            get_url = next((x.get("get_url") for x in gs if x.get("id") == gid and not x.get("found")), "") if gid not in ("rose", "ro") else ""
+            if get_url and str(get_url).startswith("https://"):        # "Get <game>": only opens the official download page in the browser
+                ttk.Button(bf, text=tr("g.get", name=name), command=lambda u=get_url: open_get_page(u)).pack(side="left", padx=(4, 0))
         gm_frame.columnconfigure(1, weight=1)
 
     # ---- Log tab ----

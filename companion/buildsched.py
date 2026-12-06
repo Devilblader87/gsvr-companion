@@ -6,6 +6,8 @@ can never stop a background job (a 0.01 s hit pauses nothing).
 Priorities (what a job is, set by the producer with scope(kind, game); the effective number is computed from the CURRENT world):
   P1 "live"  what the current world needs now (map= / models= / rose= / ro= / holo=, an unlabelled run). Admitted at once; when it starts its
              converter and the cap is exceeded, worse jobs are PAUSED (SIGSTOP / NtSuspendProcess) and resumed afterwards - progress is never lost.
+             A NEWER live request supersedes an older one: the older job is paused (process jobs) or asked to stop at its next checkpoint
+             (in-process jobs, attach_inproc + checkpoint), so a live request never waits behind a stale one.
   P2 "hint"  what the current world needs next: next=, warm=1 models (next music track), nfstrack=, hub portal prewarm=.
   P3 "bg" of the game being played (the remaining packs), throttled: not while play=1, a pause between two jobs while VRChat is busy.
   P4 "bg" of any OTHER game: only when idle (VRChat not running, or the player is in the hub) and only for games the player owns,
@@ -16,6 +18,11 @@ While VRChat runs (outside the hub), a play= heartbeat is valid, RAM is low / un
 behaviour). The limit is re-read every 30 s (WorkerRule) and it is an ADMISSION limit: when it falls, running converters finish, no new
 job starts above it. A P1 job may still pause worse jobs while it is the one that is waited for (as before).
 The per-child memory cap (runtime.limit_child_memory) stays where it was: buildprog.run applies it to every child.
+
+World changes (live-progress, 2026-12-05): set_world() is called when the VRChat world changes. Jobs of the PREVIOUS world are demoted to
+background and paused (process: SIGSTOP / NtSuspendProcess; in-process converter: it stops at its next checkpoint()), so the current
+world's live request gets the single converter slot while VRChat runs. The demoted build resumes later - nothing is lost. An in-process
+converter (unitygame.CompanionBuilder) registers with begin() + attach_inproc() and calls checkpoint() from its progress callback.
 
 Every decision is one log line + the last ones in status.json "sched":
   sched: P1 nfsu2.track.a4122 (live) preempts P3 ro.prt_fild05 (paused 34%)
@@ -93,13 +100,14 @@ class Env:
     game_now() = game id of the current world (None: no world); owned(game); rank(game) = order of P4 games (lower = played more / later).
     workers() = the current worker limit (WorkerRule); the companion supplies it, a test may pin it, None = 1 (old behaviour)."""
 
-    def __init__(self, playing=None, idle=None, game_now=None, owned=None, rank=None, workers=None):
+    def __init__(self, playing=None, idle=None, game_now=None, owned=None, rank=None, workers=None, world=None):
         self.playing = playing or (lambda: False)
         self.idle = idle or (lambda: False)
         self.game_now = game_now or (lambda: None)
         self.owned = owned or (lambda game: True)
         self.rank = rank or (lambda game: 0)
         self.workers = workers                      # callable -> current worker limit (WorkerRule in the companion); None = 1
+        self.world = world or (lambda: None)        # callable -> current world key (worlds.WORLDS key; None when no allowed world)
 
 
 def idle_state(playing, vrchat_running, in_hub):
@@ -201,11 +209,13 @@ class WorkerRule:
 
 # ---- one converter run ---------------------------------------------------------------------------------------------------
 class Work:
-    def __init__(self, wid, game, kind, seq, pct_fn=None, cancel_check=None):
+    def __init__(self, wid, game, kind, seq, pct_fn=None, cancel_check=None, world=None):
         self.id, self.game, self.kind, self.seq = wid, game, kind, seq
         self.pct_fn, self.cancel_check = pct_fn, cancel_check
+        self.world = world              # world key this job belongs to (None = no world / a hub prewarm)
         self.state = WAITING
         self.proc = None
+        self.coop = None                # threading.Event for an IN-PROCESS job (attach_inproc): cleared while paused
         self.t_start = None
         self.paused_at = None           # clock() of the running pause
         self.paused_total = 0.0
@@ -233,6 +243,8 @@ class Scheduler:
         self.works = []
         self.env = None
         self.enabled = False
+        self.world = None               # current VRChat world key (set_world on a world change)
+        self.world_seq = 0
         self.seq = 0
         self.last_p3_end = -1e9
         self.decisions = []
@@ -253,9 +265,74 @@ class Scheduler:
         """the player state changed (play=, world): re-evaluate now"""
         if not self.enabled:
             return
+        cur = self._world_now()
+        if cur != self.world:                               # a test / caller updated Env.world without set_world(): do the world change now
+            self.set_world(cur)
+            return
         with self.cv:
             self._dispatch()
             self.cv.notify_all()
+
+    def _world_now(self):
+        """current world key: the Env's callable when it has one, else the value set with set_world() (test / old env)"""
+        if self.env is not None and getattr(self.env, "world", None) is not None:
+            try:
+                return self.env.world()
+            except Exception:                               # noqa: BLE001 - a broken world probe must not stop the scheduler
+                return self.world
+        return self.world
+
+    def set_world(self, world):
+        """The VRChat world changed (companion.handle: 'world'). Jobs of the PREVIOUS world are demoted to background and paused, so
+        the current world's live request gets the converter slot; they resume (nothing lost) once it is free. -> number demoted.
+        A None world (left an allowed world) pauses nothing."""
+        if not self.enabled:
+            self.world = world
+            return 0
+        with self.cv:
+            self.world_seq += 1
+            if world == self.world:
+                self.world = world
+                return 0
+            old, self.world = self.world, world
+            n = 0
+            if world is not None:
+                now = self.clock()
+                for w in list(self.works):
+                    if w.world is None or w.world == world or self.prio(w) > P2:
+                        continue
+                    was = KIND_NAMES.get(w.kind, w.kind)
+                    w.kind, n = BG, n + 1
+                    stopped = w.state == RUNNING and self._pause(w, "world:" + str(world), now)
+                    self._log("%s (%s, world %s) demoted to background for world %s%s" % (
+                        self._name(w), was, w.world, world, " (paused %s)" % w.pct_text() if stopped else ""))
+            self._dispatch()
+            self.cv.notify_all()
+            return n
+
+    def attach_inproc(self, w, pauser=None):
+        """An in-process converter (no child process: unitygame.CompanionBuilder) becomes pausable: the job gets a cooperative
+        event and the converter calls checkpoint(w) at progress stages. `pauser` (optional) is an extra callback(True=pause /
+        False=resume); a raising callback does not break the scheduler."""
+        if w is None:
+            return
+        with self.cv:
+            w.coop = threading.Event()
+            w.coop.set()
+            if pauser is not None:
+                w.coop_pauser = pauser
+            self._dispatch()
+            self.cv.notify_all()
+
+    def checkpoint(self, w):
+        """In-process converter: block here while the scheduler paused this job (world change / a live job preempts it). Returns
+        at once for a running job, a disabled scheduler or a job that already ended. Nothing is lost: the converter continues
+        exactly where it stopped."""
+        if w is None:
+            return
+        with self.cv:
+            while w.state == PAUSED and w in self.works:
+                self.cv.wait(POLL_S)
 
     def tick_loop(self, stop, every=1.0):
         while not stop.wait(every):
@@ -327,8 +404,19 @@ class Scheduler:
         return "P%d %s" % (self.prio(w), w.id)
 
     def _pause(self, w, by, now):
-        """pause a spawned running work; False when it cannot be paused"""
-        if w.proc is None or not self.pauser.pause(w.proc):
+        """pause a spawned running work (child process) or an in-process job (cooperative event); False when it cannot be paused"""
+        if w.proc is not None:
+            if not self.pauser.pause(w.proc):
+                return False
+        elif w.coop is not None:
+            w.coop.clear()
+            fn = getattr(w, "coop_pauser", None)
+            if fn is not None:
+                try:
+                    fn(True)
+                except Exception:                           # noqa: BLE001 - a cosmetic callback never blocks the pause
+                    pass
+        else:
             return False
         w.paused_pct = w.pct()
         w.state, w.paused_at, w.by = PAUSED, now, by
@@ -337,6 +425,14 @@ class Scheduler:
     def _resume(self, w, now):
         if w.proc is not None:
             self.pauser.resume(w.proc)
+        elif w.coop is not None:
+            w.coop.set()
+            fn = getattr(w, "coop_pauser", None)
+            if fn is not None:
+                try:
+                    fn(False)
+                except Exception:                           # noqa: BLE001
+                    pass
         if w.paused_at is not None:
             w.paused_total += now - w.paused_at
         w.paused_at = None
@@ -361,9 +457,9 @@ class Scheduler:
         if cap != self._cap_last:
             self._log("worker limit %d%s" % (cap, "" if self._cap_last is None else " (was %d)" % self._cap_last))
             self._cap_last = cap
-        if any(x.proc is not None and self.prio(x) == P1 for x in active()):
+        if any((x.proc is not None or x.coop is not None) and self.prio(x) == P1 for x in active()):
             while True:
-                act = [x for x in active() if x.proc is not None]           # only a job whose converter RUNS counts: a cache hit never starts one
+                act = [x for x in active() if x.proc is not None or x.coop is not None]   # only jobs whose converter RUNS count: a cache hit never starts one
                 if len(act) <= cap:
                     break
                 best = min(self.prio(x) for x in act)
@@ -374,6 +470,7 @@ class Scheduler:
                 by = min(act, key=lambda x: self._key(x))
                 if not self._pause(v, by.id, now):
                     v.proc = None                               # cannot be paused: leave it running, do not retry forever
+                    v.coop = None
                     continue
                 self._log("%s (%s) preempts %s (paused %s)" % (self._name(by), KIND_NAMES.get(by.kind, by.kind), self._name(v), v.pct_text()))
         # 3. admit waiting / resume paused work in order while there is room (or a worse job to pause)
@@ -387,14 +484,15 @@ class Scheduler:
                 continue
             act = active()
             if len(act) >= self.cap():
-                if any(x.proc is None and self.prio(x) == P1 for x in act):
+                if any(x.proc is None and x.coop is None and self.prio(x) == P1 for x in act):
                     continue                                    # a live job is about to start its converter: step 2 decides at attach()
-                vic = [x for x in act if x.proc is not None and self.prio(x) > self.prio(c)]
+                vic = [x for x in act if (x.proc is not None or x.coop is not None) and self.prio(x) > self.prio(c)]
                 if not vic:
                     continue
                 v = max(vic, key=lambda x: (self.prio(x), x.seq))
                 if not self._pause(v, c.id, now):
                     v.proc = None
+                    v.coop = None
                     continue
                 self._log("%s (%s) preempts %s (paused %s)" % (self._name(c), KIND_NAMES.get(c.kind, c.kind), self._name(v), v.pct_text()))
             if c.state == PAUSED:
@@ -408,18 +506,24 @@ class Scheduler:
         self.cv.notify_all()
 
     # -- the three hooks buildprog.run / rosebuild call
-    def begin(self, wid, game=None, kind=None, pct_fn=None, cancel_check=None):
-        """block until the converter may start -> Work, or None when cancel_check() became true while waiting. P1 is admitted at once."""
+    def begin(self, wid, game=None, kind=None, pct_fn=None, cancel_check=None, world=None):
+        """block until the converter may start -> Work, or None when cancel_check() became true while waiting. P1 is admitted at once.
+        A newer LIVE request pauses an older live job (it is stale now; it resumes afterwards), so a live request never waits
+        behind one from a previous world (companion.handle set_world demotes those to background first)."""
         if not self.enabled:
             return None
         lk, lg = self.label()
         kind = kind or lk
         with self.cv:
             self.seq += 1
-            w = Work(wid, game or lg or game_id(wid), kind, self.seq, pct_fn, cancel_check)
+            w = Work(wid, game or lg or game_id(wid), kind, self.seq, pct_fn, cancel_check,
+                     world if world is not None else self._world_now())
             self.works.append(w)
             if kind == LIVE:
                 w.state, w.t_start = RUNNING, self.clock()
+                for old in [x for x in self.works if x is not w and x.id != w.id and x.state == RUNNING and self.prio(x) == P1]:
+                    if self._pause(old, w.id, self.clock()):
+                        self._log("%s (live) supersedes %s (paused %s)" % (self._name(w), self._name(old), old.pct_text()))
             self._dispatch()
             while w.state == WAITING:
                 if cancel_check is not None and cancel_check():
@@ -445,6 +549,8 @@ class Scheduler:
         with self.cv:
             if w in self.works:
                 self.works.remove(w)
+            if w.coop is not None:
+                w.coop.set()                                # release a thread waiting in checkpoint()
             if w.paused_at is not None:
                 w.paused_total += self.clock() - w.paused_at
                 w.paused_at = None
@@ -516,7 +622,7 @@ class Scheduler:
                 return {"enabled": False}
             cap = self.cap()
             return {"enabled": True, "mode": "idle" if env.idle() else ("playing" if env.playing() else "busy"), "cap": cap,
-                    "workers": cap, "running": rows(RUNNING), "paused": rows(PAUSED), "waiting": rows(WAITING),
+                    "workers": cap, "world": self.world, "running": rows(RUNNING), "paused": rows(PAUSED), "waiting": rows(WAITING),
                     "last": list(self.decisions[-LOG_KEEP:])}
 
 

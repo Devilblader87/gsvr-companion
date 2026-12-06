@@ -245,6 +245,17 @@ ANIM_REDUCE_SCALE_TOL = 0.001                           # 0.1 % of the scale val
 # PART (optional): one ParticleSystem record + colour-over-lifetime gradient keys + size-over-lifetime curve keys.
 PART_HDR, PART_W, PART_COLOR_W, PART_SIZE_W = 8, 80, 8, 4
 PART_F_LOOP, PART_F_PREWARM, PART_F_PLAY, PART_F_EMISSION, PART_F_SHAPE, PART_F_COLOR, PART_F_SIZE, PART_F_UV = 1, 2, 4, 8, 16, 32, 64, 128
+# PEFX (optional, additive): effect TEMPLATES. A PART record with PART_F_TEMPLATE is a definition only (loaders with PEFX support never build it in place; it is pooled and spawned by name
+# at runtime: muzzle flashes, impacts, trails). Header 4 i32 (version 1, effect count, 0, 0), record 4 words: name STR, first PART record, emitter count, pool size (0 = loader default).
+# Old loaders skip the unknown tag; they would build template records in place (hidden at the origin: a template has no PART_F_PLAY), so mixed old / new use is harmless.
+PEFX_HDR, PEFX_W, PART_F_TEMPLATE = 4, 4, 256
+# VATX / VBON (optional, additive): vertex-animation-texture assets (common/vat-animation). VATX header 4 i32 (version 1, asset count, clip count, 0); asset record 20 words:
+# name STR, mesh, material (-1), tex0, tex1 (-1), format (0 packed, 1 half, 2 bone), width, height, rows per frame, total frames, first clip, clip count, first VBON vertex (-1),
+# f32 bounds min xyz, f32 bounds size xyz, material count (consecutive MATS records from `material`, one per submesh). Clip record 5 words: name STR, start frame, frames, f32 fps, loop (0 / 1). VBON = 8 f32 per vertex (4 bone ids, 4 weights) for bone format meshes.
+# VAT textures: TEXI fmt 0 RGBA32 or 3 RGBAHalf, flags clamp | point | linear | TEXI_VAT, 1 mip (never DXT / resized / mipped). The material keeps class 0 (old loaders show a static lit mesh).
+VATX_HDR, VATX_ASSET_W, VATX_CLIP_W, VBON_W = 4, 20, 5, 8
+TEXI_VAT, TEXI_FMT_HALF = 512, 3
+VAT_PACKED, VAT_HALF, VAT_BONE = 0, 1, 2
 # SKIN (optional): SkinnedMeshRenderer skin data: one record per renderer, per-bone hierarchy / bind-pose records and 4-influence weights per vertex.
 SKIN_HDR, SKIN_W, SKIN_BONE_W, SKIN_BIND_W, SKIN_VERT_W = 12, 12, 12, 16, 8
 # TERR (optional): Unity Terrain data + a ready-made heightmap mesh per terrain. The section is self contained (old readers skip the unknown
@@ -343,6 +354,115 @@ class UnsupportedGameError(UnityGameError):
         self.unity = self.info.get("unity") or self.info.get("unity_version") or ""
         self.supported = bool(self.info.get("supported", self.backend != "il2cpp"))
         super().__init__(self.info.get("message") or unsupported_message(self.info, lang=lang))
+
+
+# ───────────────────────── build progress (companion log + status.json "build") ─────────────────────────
+# Stages of one Unity conversion, in order, with their rough share of the run time. The names in the first column are what the companion
+# log shows; the tokens are what buildprog's @progress protocol (no spaces) gets, so status.json "build" carries stage + pct.
+PROGRESS_STAGES = (("typetree load", "typetree", 12), ("objects", "objects", 38), ("meshes", "meshes", 15),
+                   ("textures DXT", "textures", 15), ("audio", "audio", 15), ("write", "write", 5))
+PROGRESS_EVERY_S = 30.0
+PROGRESS_LINE = "unity build %s %s %d%% (%d s)"
+
+
+class BuildProgress:
+    """Progress of one Unity conversion: the converter log line `unity build <spec> <stage> <pct>% (<s> s)` at every stage change and at least
+    every `every` seconds, the @plan / @progress lines buildprog.TRACKER publishes as status.json "build" (stage + pct for the Labs load room),
+    and a final `ready ... (built in N s)` / `error ...` line. A scheduler checkpoint (buildsched.Scheduler.checkpoint) is called on every
+    update, so an in-process build can be paused (resumable) when the world changes. Pure stdlib; a test passes log/clock/feed fakes."""
+
+    def __init__(self, spec, log=print, feed=None, checkpoint=None, clock=time.monotonic, every=PROGRESS_EVERY_S, heartbeat=True):
+        self.spec, self.log, self.feed, self.checkpoint = str(spec or "unity"), log, feed, checkpoint
+        self.clock, self.every, self.heartbeat_on = clock, float(every), bool(heartbeat)
+        self.t0 = clock()
+        self.stage, self.pct = "", 0
+        self.last_log = -1e9
+        self.finished = False
+        self._stop = __import__("threading").Event()
+        self._thread = None
+
+    def _weight(self, label):
+        for i, (name, token, weight) in enumerate(PROGRESS_STAGES):
+            if label == name:
+                base = sum(w for _n, _t, w in PROGRESS_STAGES[:i])
+                return base, weight, token
+        return None, None, None
+
+    def start(self):
+        if self.feed is not None:
+            try:
+                self.feed("@plan " + " ".join("%s=%d" % (token, weight) for _n, token, weight in PROGRESS_STAGES))
+            except Exception:                                  # noqa: BLE001 - progress never breaks a build
+                pass
+        if self.heartbeat_on:
+            self._thread = __import__("threading").Thread(target=self._heartbeat, name="unity-progress", daemon=True)
+            self._thread.start()
+        return self
+
+    def _heartbeat(self):
+        while not self._stop.wait(5.0):
+            self.poll()
+
+    def poll(self):
+        """emit the current line when `every` seconds passed (the heartbeat thread calls this for a long single stage)"""
+        if not self.finished and self.stage and self.clock() - self.last_log >= self.every:
+            self._emit(force=True)
+
+    def set(self, stage, done=1, total=1):
+        """stage started / progressed: done of total items. Updates the overall pct (stage weights, monotonic) and the status feed.
+        Blocks in the scheduler checkpoint while the build is paused."""
+        if self.finished or stage not in [s[0] for s in PROGRESS_STAGES]:
+            return self.pct
+        base, weight, token = self._weight(stage)
+        frac = 0.0 if not total else max(0.0, min(float(done) / float(total), 1.0))
+        pct = int(round(base + weight * frac))
+        self.pct = max(self.pct, min(pct, 100))
+        first = stage != self.stage
+        self.stage = stage
+        if self.feed is not None:
+            try:
+                self.feed("@progress %s %d %d" % (token, max(0, int(done)), max(1, int(total))))
+            except Exception:                                  # noqa: BLE001
+                pass
+        if first or self.clock() - self.last_log >= self.every:
+            self._emit(force=True)
+        if self.checkpoint is not None:
+            try:
+                self.checkpoint()
+            except Exception:                                  # noqa: BLE001 - a scheduler hiccup never breaks the conversion
+                pass
+        return self.pct
+
+    def _emit(self, force=False):
+        now = self.clock()
+        if not force and now - self.last_log < self.every:
+            return
+        self.last_log = now
+        try:
+            self.log(PROGRESS_LINE % (self.spec, self.stage or "start", self.pct, int(max(0.0, now - self.t0))))
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def finish(self, ok=True, detail="", error=None):
+        """stop the heartbeat and log the final line: `ready ... (built in N s)` or `error after N s: ...`"""
+        if self.finished:
+            return
+        self.finished = True
+        self._stop.set()
+        sec = int(round(max(0.0, self.clock() - self.t0)))
+        try:
+            if ok:
+                self.log("unity build %s ready%s (built in %d s)" % (self.spec, (" " + str(detail)) if detail else "", sec))
+            else:
+                self.log(("unity build %s error after %d s: %s" % (self.spec, sec, str(error or "?")[:300]))[:500])
+        except Exception:                                      # noqa: BLE001
+            pass
+        if self.feed is not None:
+            try:
+                self.feed("@progress write 1 1")
+            except Exception:                                  # noqa: BLE001
+                pass
+
 
 
 # ───────────────────────── pure math (stdlib) ─────────────────────────
@@ -1123,7 +1243,7 @@ def validate_pack(b, expected_kind=KIND):
         w, h, mips, off, fmt, fl, nn, _ = ti[i * TEXI_W:(i + 1) * TEXI_W]
         ext = bool(fl & TEXI_EXTERNAL)
         common = bool(fl & TEXI_COMMON)
-        if w < 1 or h < 1 or mips < 1 or fmt not in (0, 1, 2) or off < 0 or not 0 <= nn < nstr:
+        if w < 1 or h < 1 or mips < 1 or fmt not in (0, 1, 2, TEXI_FMT_HALF) or off < 0 or not 0 <= nn < nstr:
             raise UnityGameError("texture %d" % i)
         if common and (ext or off != 0):
             raise UnityGameError("texture %d common record" % i)
@@ -1338,6 +1458,8 @@ def _validate_optional(s, nm, v, nn_, nw, ntex, nstr, nmat):
     _validate_anow(s, nstr, s["NODE"][1] if "NODE" in s else 0, struct.unpack_from("<i", s["ANIM"][0], 20)[0] if "ANIM" in s else 0,
                    struct.unpack_from("<i", s["ANIM"][0], 8)[0] if "ANIM" in s else 0, s["PREF"][1] if "PREF" in s else 0)
     _validate_pbrs(s, struct.unpack_from("<i", s["PART"][0], 4)[0] if "PART" in s else 0)
+    _validate_pefx(s, nstr, struct.unpack_from("<i", s["PART"][0], 4)[0] if "PART" in s else 0)
+    _validate_vatx(s, nstr, nmat, ntex)
     _validate_data(s, nstr)
 
 
@@ -2335,6 +2457,102 @@ def pbrs_section(bursts):
     for (pi, t, mn, mx, cyc, itv, prob) in bursts:
         out += struct.pack("<i3f1i2f1i", int(pi), float(t), float(mn), float(mx), int(cyc), float(itv), float(prob), 0)
     return bytes(out), len(bursts)
+
+
+def pefx_section(effects):
+    """effects [(name STR index, first PART record, emitter count, pool size)] -> (PEFX bytes, count)."""
+    out = bytearray(struct.pack("<4i", 1, len(effects), 0, 0))
+    for (nm, first, cnt, pool) in effects:
+        out += struct.pack("<4i", int(nm), int(first), int(cnt), int(pool))
+    return bytes(out), len(effects)
+
+
+def vatx_section(assets, namer):
+    """assets [dict(name, mesh, material, tex0, tex1, format, width, height, rows, frames, clips [(name, start, frames, fps, loop)], bone_first, bmin, bsize)] -> (VATX bytes, asset count)."""
+    out = bytearray(struct.pack("<4i", 1, len(assets), sum(len(a["clips"]) for a in assets), 0))
+    first = 0
+    for a in assets:
+        out += struct.pack("<13i", namer(a["name"]), int(a["mesh"]), int(a.get("material", -1)), int(a["tex0"]), int(a.get("tex1", -1)), int(a["format"]), int(a["width"]),
+                           int(a["height"]), int(a["rows"]), int(a["frames"]), first, len(a["clips"]), int(a.get("bone_first", -1)))
+        out += struct.pack("<6f", *(list(a.get("bmin", (0, 0, 0))) + list(a.get("bsize", (1, 1, 1))))) + struct.pack("<i", int(a.get("material_count", 1 if a.get("material", -1) >= 0 else 0)))
+        first += len(a["clips"])
+    for a in assets:
+        for (cn, cs, cf, fps, lp) in a["clips"]:
+            out += struct.pack("<3if i", namer(cn), int(cs), int(cf), float(fps), 1 if lp else 0)
+    return bytes(out), len(assets)
+
+
+def _validate_vatx(s, nstr, nmat, ntex):
+    """optional VATX / VBON: mirror of GsvrUnityPack.LVatInfo (rule 18)."""
+    if "VATX" not in s:
+        if "VBON" in s:
+            raise UnityGameError("VBON without VATX")
+        return
+    b = s["VATX"][0]
+    if len(b) < VATX_HDR * 4:
+        raise UnityGameError("VATX header")
+    ver, na, nc, _z = struct.unpack_from("<4i", b, 0)
+    if ver != 1 or na < 0 or nc < 0 or len(b) != VATX_HDR * 4 + na * VATX_ASSET_W * 4 + nc * VATX_CLIP_W * 4:
+        raise UnityGameError("VATX size")
+    nbon = 0
+    if "VBON" in s:
+        nbon = len(s["VBON"][0]) // (VBON_W * 4)
+        if len(s["VBON"][0]) != nbon * VBON_W * 4:
+            raise UnityGameError("VBON size")
+    meshes = struct.unpack("<%di" % (s["MESH"][1] * MESH_W), s["MESH"][0])
+    texi = struct.unpack("<%di" % (ntex * TEXI_W), s["TEXI"][0])
+    ao = VATX_HDR * 4
+    co = ao + na * VATX_ASSET_W * 4
+    for i in range(na):
+        w = struct.unpack_from("<20i", b, ao + i * VATX_ASSET_W * 4)
+        nm, me, ma, t0, t1, fmt, tw, th, rows, frames, cf, cc, vb = w[:13]
+        mcnt = w[19]
+        if mcnt < 0 or (ma < 0 and mcnt != 0) or (ma >= 0 and (mcnt < 1 or ma + mcnt > nmat)):
+            raise UnityGameError("VATX asset %d material range" % i)
+        fl = struct.unpack_from("<6f", b, ao + i * VATX_ASSET_W * 4 + 52)
+        if not (0 <= nm < nstr and 0 <= me < s["MESH"][1] and -1 <= ma < nmat and 0 <= t0 < ntex and -1 <= t1 < ntex):
+            raise UnityGameError("VATX asset %d reference" % i)
+        if not (0 <= fmt <= VAT_BONE and tw >= 1 and th >= 1 and rows >= 1 and frames >= 1 and cf >= 0 and cc >= 1 and cf + cc <= nc):
+            raise UnityGameError("VATX asset %d fields" % i)
+        vc = meshes[me * MESH_W + 1]
+        if fmt != VAT_BONE and (tw * rows < vc or th != frames * rows):
+            raise UnityGameError("VATX asset %d texture does not cover vertices x frames" % i)
+        if fmt in (VAT_PACKED, VAT_HALF) and t1 < 0:
+            raise UnityGameError("VATX asset %d needs tex1" % i)
+        if fmt == VAT_BONE and not (0 <= vb <= nbon - vc):
+            raise UnityGameError("VATX asset %d VBON range" % i)
+        if fmt != VAT_BONE and (texi[t0 * TEXI_W + 5] & 22) != 22:
+            raise UnityGameError("VATX asset %d texture must be clamp + point + linear" % i)
+        if any(f != f or abs(f) == float("inf") for f in fl):
+            raise UnityGameError("VATX asset %d bounds" % i)
+        for k in range(cf, cf + cc):
+            cn, cs, cfr, fps, lp = struct.unpack_from("<3ifi", b, co + k * VATX_CLIP_W * 4)
+            if not (0 <= cn < nstr and cs >= 0 and cfr >= 1 and cs + cfr <= frames and fps > 0 and lp in (0, 1)):
+                raise UnityGameError("VATX asset %d clip %d" % (i, k))
+
+
+def _validate_pefx(s, nstr, npart):
+    """optional PEFX: exact size, names in the string table, every effect a non-empty range of PART records that all carry PART_F_TEMPLATE."""
+    if "PEFX" not in s:
+        return
+    b = s["PEFX"][0]
+    if len(b) < PEFX_HDR * 4:
+        raise UnityGameError("PEFX header")
+    ver, n, _a, _b = struct.unpack_from("<4i", b, 0)
+    if ver != 1 or n < 0 or len(b) != PEFX_HDR * 4 + n * PEFX_W * 4:
+        raise UnityGameError("PEFX size")
+    flags = {}
+    if "PART" in s and npart:
+        pb = s["PART"][0]
+        _c, offs = _particle_info(pb, nstr, 1 << 30)
+        for i in range(npart):
+            flags[i] = struct.unpack_from("<i", pb, offs[0] + i * PART_W * 4 + 4)[0]
+    for i in range(n):
+        nm, first, cnt, pool = struct.unpack_from("<4i", b, PEFX_HDR * 4 + i * PEFX_W * 4)
+        if not (0 <= nm < nstr and 0 <= first and cnt >= 1 and first + cnt <= npart and 0 <= pool <= 64):
+            raise UnityGameError("PEFX effect %d" % i)
+        if any(not (flags.get(k, 0) & PART_F_TEMPLATE) for k in range(first, first + cnt)):
+            raise UnityGameError("PEFX effect %d: record without PART_F_TEMPLATE" % i)
 
 
 def _validate_anow(s, nstr, nnode, nctrl, nclip, npref):
@@ -3396,11 +3614,14 @@ class PackBuilder:
         self.prefab_meshes = set()                    # meshes first seen through a prefab node
         self.anim = None                              # optional ANIM section: dict(clips=[...], controllers=[...]) (see anim_section)
         self.particles = []                           # optional PART section: ParticleSystem records (see particle_section)
+        self.vats, self.vat_bone = [], bytearray()   # optional VATX / VBON sections: asset dicts (see add_vat), bone rows
+        self.effects = []                             # optional PEFX section: (name, first particle, count, pool) over template particles (PART_F_TEMPLATE)
         self.anim_owners, self.anim_links = [], []    # optional ANOW section (see anow_section)
         self.bursts = []                              # optional PBRS section: (particle, time, min, max, cycles, interval, probability)
         self.skins = []                               # optional SKIN section: SkinnedMeshRenderer records (see skin_section)
         self.dungeon = None                           # optional DUNG section: DunGen tile / doorway data (see dungeon_section)
         self.terrains = []                            # optional TERR section: Unity Terrain records + heightmap mesh (see terrain_section)
+        self.extra = []                               # optional extra sections [(4 char tag, bytes, count)] appended after the standard ones (UTGP of tools/ut2004_pack.py; old loaders skip unknown tags)
 
     def name(self, s):
         s = (s or "").replace("\n", " ")
@@ -3408,6 +3629,32 @@ class PackBuilder:
             self._name_ix[s] = len(self.names)
             self.names.append(s)
         return self._name_ix[s]
+
+    def add_vat_texture(self, key, name, w, h, data, half=False):
+        """VAT data texture: exact RGBA32 / RGBAHalf bytes, clamp + point + linear, one mip, TEXI_VAT (never DXT / resized)."""
+        return self.add_texture(key, lambda: dict(w=int(w), h=int(h), mips=1, flags=2 | 4 | TEXI_LINEAR | TEXI_VAT, fmt=TEXI_FMT_HALF if half else 0, data=bytes(data),
+                                                  src_w=int(w), src_h=int(h), capped=False, name=self.name(name)))
+
+    def add_vat(self, name, mesh, material, bake, key=None, material_count=1):
+        """VAT asset of a vat_baker.bake_rig result over `mesh` (pack mesh index, vertex order = the bake's) and `material` (MATS index, class 0 / lit: the loader swaps in its VAT template).
+        -> asset index. Textures go through add_vat_texture, clips become the clip table, bone format rows go to VBON."""
+        m = bake["meta"]
+        key = key or name
+        fmt = dict(packed=VAT_PACKED, half=VAT_HALF, bone=VAT_BONE)[m["format"]]
+        tx = bake["textures"]
+        t0 = self.add_vat_texture(("vat", key, 0), name + ".vat0", tx["tex0"]["w"], tx["tex0"]["h"], tx["tex0"]["data"], tx["tex0"]["kind"] == "rgbahalf")
+        t1 = self.add_vat_texture(("vat", key, 1), name + ".vat1", tx["tex1"]["w"], tx["tex1"]["h"], tx["tex1"]["data"]) if "tex1" in tx else -1
+        first = -1
+        if fmt == VAT_BONE:
+            first = len(self.vat_bone) // (VBON_W * 4)
+            mesh_d = bake["mesh"]
+            for ids, ws in zip(mesh_d["uv2"], mesh_d["uv3"]):
+                self.vat_bone += struct.pack("<8f", *ids, *ws)
+        self.vats.append(dict(name=name, mesh=int(mesh), material=int(material), material_count=(int(material_count) if material >= 0 else 0), tex0=t0, tex1=t1, format=fmt, width=m["width"], height=m["height"], rows=m.get("rows_per_frame", 1),
+                              frames=m["total_frames"], bone_first=first, bmin=m.get("bounds_min", (0, 0, 0)), bsize=m.get("bounds_size", (1, 1, 1)),
+                              clips=[(c["name"], c["start"], c["frames"], c["fps"], c["loop"]) for c in m["clips"]]))
+        self.prefab_meshes.add(int(mesh))
+        return len(self.vats) - 1
 
     def add_mesh(self, key, build):
         if key not in self.mesh_keys:
@@ -3557,6 +3804,8 @@ class PackBuilder:
             # They stay 0 for every other class, so older pack layouts are byte-identical there.
             if m["cls"] == CLASS_HDRPLIT:
                 extras = (m["normal_tex"], m["mask_tex"], _f32bits(m["normal_scale"]), _f32bits(m["metallic"]), _f32bits(m["smoothness"]))
+            elif m.get("detail_tex", -1) >= 0:            # optional detail layer of the lit / unlit / cutout families (UT2004): detail texture + 1, f32 UV scale bits
+                extras = (m["detail_tex"] + 1, _f32bits(m.get("detail_scale", 8.0)), 0, 0, 0)
             else:
                 extras = (0, 0, 0, 0, 0)
             mats += struct.pack("<4i4f3ff4f3i5i", m["tex"], m["emtex"], m["cls"], m["flags"], *m["color"], *m["emis"], m["cutoff"], *m["st"],
@@ -3654,6 +3903,13 @@ class PackBuilder:
         if self.particles:
             for p in self.particles:
                 self.name(p.get("name", ""))
+        for e in self.effects:
+            if isinstance(e[0], str):
+                self.name(e[0])
+        for a in self.vats:
+            self.name(a["name"])
+            for c in a["clips"]:
+                self.name(c[0])
         if self.skins:
             for sk in self.skins:
                 self.name(sk.get("name", ""))
@@ -3712,6 +3968,16 @@ class PackBuilder:
             ob, ocount = anow_section(self.anim_owners, self.anim_links, self.name)
             secs.append(("ANOW", ob, ocount))
             meta["counts"]["animation_owners"] = ocount
+        if self.effects:
+            eb, ecount = pefx_section([(self.name(e[0]) if isinstance(e[0], str) else e[0], e[1], e[2], e[3]) for e in self.effects])
+            secs.append(("PEFX", eb, ecount))
+            meta["counts"]["particle_effects"] = ecount
+        if self.vats:
+            vb, vcount = vatx_section(self.vats, self.name)
+            secs.append(("VATX", vb, vcount))
+            meta["counts"]["vat_assets"] = vcount
+            if self.vat_bone:
+                secs.append(("VBON", bytes(self.vat_bone), len(self.vat_bone) // (VBON_W * 4)))
         if self.bursts:
             bb, bcount = pbrs_section(self.bursts)
             secs.append(("PBRS", bb, bcount))
@@ -3737,6 +4003,8 @@ class PackBuilder:
                 pn += struct.pack("<6i10f6f2i", mesh, ms, mc, fl, nm, parent, *pos, *q, *sc, *b[0], *b[1], 0, 0)
             secs.append(("PNOD", bytes(pn), len(self.pnodes)))
             secs.append(("PNMT", struct.pack("<%di" % len(self.pnmat), *self.pnmat), len(self.pnmat)))
+        for tag, blob, cnt in self.extra:
+            secs.append((tag, bytes(blob), cnt))
         if mani:
             secs.append(("MANI", bytes(mani), (len(mani) - MANI_HDR * 4) // (MANI_W * 4)))
         return secs
@@ -8672,10 +8940,10 @@ def build_profile(profile, goi, tr, world, rep, objs=None, gen=None):
     return json.dumps(prof, sort_keys=True, separators=(",", ":")).encode("utf-8") if prof else None
 
 
-def export_bundle(data_dir, scene_file="auto", **kw):
+def export_bundle(data_dir, scene_file="auto", progress=None, **kw):
     """export_scene_once at the textures' ORIGINAL size -> (main bytes, [part dict(name, kind, size, sha, count, bytes)], report).
     Only when the MAIN pack would exceed --part-limit-mb (95) is a downscale cap forced (2048 -> 1024 -> ... -> 128); the report's
-    textures_capped lists every affected texture."""
+    textures_capped lists every affected texture. `progress` (BuildProgress) receives the stage updates."""
     cap = int(kw.pop("tex_cap", 0) or 0)
     log = kw.get("log", print)
     if kw.get("tex_fmt", "dxt") == "dxt" and cap <= 0:
@@ -8683,7 +8951,7 @@ def export_bundle(data_dir, scene_file="auto", **kw):
     mem_mb = float(kw.pop("tex_mem_budget_mb", TEX_MEM_BUDGET_MB) or 0)
     while True:
         try:
-            main, parts, rep = export_scene_once(data_dir, scene_file, tex_cap=cap, **kw)
+            main, parts, rep = export_scene_once(data_dir, scene_file, tex_cap=cap, progress=progress, **kw)
         except UnityGameError as e:
             if "string download cap" in str(e) or "signed int32" in str(e):
                 nxt = 2048 if cap <= 0 or cap > 2048 else cap // 2
@@ -8787,13 +9055,16 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                       lm_cap=1024, lm_encoding="auto", text=True, screen_ui_text=False, font_atlas_cap=0, extra_textures=(), profile=None, data=True,
                       part_limit_mb=95, prefabs=True, anim_reduce=True, anim_hermite=False, anim_half=False, allow_il2cpp=False,
                       dummy_assemblies="", bundles=True, allow_missing_bundles=False, dungeon_doors=False,
-                      terrain=True, terrain_tris=TERR_DEFAULT_TRIS, terrain_height_cap=TERR_DEFAULT_HEIGHT_CAP, tex_fmt="dxt"):
+                      terrain=True, terrain_tris=TERR_DEFAULT_TRIS, terrain_height_cap=TERR_DEFAULT_HEIGHT_CAP, tex_fmt="dxt", progress=None):
     """-> (main pack bytes, [part dict(...)], report dict). Read-only on data_dir. Deterministic for the same input + options.
     audio_budget_mb / audio_max_s are kept for call compatibility and never drop a clip: every AudioClip a data object references is exported.
-    IL2CPP: an explicit allow_il2cpp / profile "il2cpp" is required; built-in types export regardless, MonoBehaviours need the Cpp2IL dummy assemblies."""
+    IL2CPP: an explicit allow_il2cpp / profile "il2cpp" is required; built-in types export regardless, MonoBehaviours need the Cpp2IL dummy assemblies.
+    progress (BuildProgress, optional): typetree load -> objects -> meshes -> textures DXT -> audio -> write stage lines / status feed."""
     allow, dummy = il2cpp_options(profile, allow_il2cpp, dummy_assemblies)
     info = check_supported(data_dir, allow_il2cpp=allow)       # IL2CPP: clear early error, no partial pack
     UnityPy = _unitypy()
+    if progress is not None:
+        progress.set("typetree load", 0, 1)
     inv = inventory(data_dir, allow_il2cpp=allow) if scene_file == "auto" else None
     if scene_file == "auto":
         scene_file = pick_scene(inv)
@@ -8819,6 +9090,8 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     if bundle_scene_info is None:
         env = UnityPy.load(os.path.join(data_dir, scene_file))
     sc_names = scene_names(data_dir)
+    if progress is not None:
+        progress.set("typetree load", 1, 1)
     pb = PackBuilder()
     objs = sorted(env.objects, key=lambda o: o.path_id)
     if bundle_scene_info:
@@ -9873,8 +10146,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         node_gids.append(_cur_gid[0])
         return _orig_add_node(*a, **k)
     pb.add_node = _tracked_add_node
-    for gid in sorted(goi):
+    if progress is not None:
+        progress.set("objects", 0, max(1, len(goi)))
+    for _pi, gid in enumerate(sorted(goi)):
         g = goi[gid]
+        if progress is not None and (_pi % 16 == 0 or _pi + 1 == len(goi)):
+            progress.set("objects", _pi + 1, max(1, len(goi)))
         _cur_gid[0] = gid
         if "Transform" not in g or "name" not in g:
             for tname, key in SCENE_RENDERER_KEYS.items():
@@ -10374,6 +10651,8 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 move_with_transform=int(getattr(pd, "moveWithTransform", 0) or 0)))
             rep["particles_exported"] = rep.get("particles_exported", 0) + 1
     # animation: clips referenced by the scene's AnimatorControllers (+ legacy Animation components) and the controllers themselves
+    if progress is not None:
+        progress.set("meshes", 1, 1)
     ctrl_objs, clip_objs = {}, {}
     owner_src = []                                        # (source, prefab index, gid or rel path, kind, component data, controller key, clip key)
 
@@ -10516,6 +10795,8 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         rep["anim_keys"] = anim_keys
     # extra textures: named Texture2Ds of the data folder's asset files that no scene material references (per game: icons the game draws from code,
     # e.g. CloverPit's slot symbols); they only extend the texture table, the world finds them by name (GsvrUnityPack.names / textures)
+    if progress is not None:
+        progress.set("textures DXT", 1, 1)
     if extra_textures:
         want = set(extra_textures)
         for f in list(data_files(data_dir)) + list(bundle_files):
@@ -10685,8 +10966,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     referenced = referenced_clip_keys(recs, clip_keys, externals_by_file)
     selected = [c for c in clip_list if c[2] in referenced] if referenced else list(clip_list)
     selected.sort(key=lambda c: (os.path.basename(c[0]), c[2][1]))
+    if progress is not None:
+        progress.set("audio", 0, max(1, len(selected)))
     failed = []
-    for f, o, key in selected:
+    for _ai, (f, o, key) in enumerate(selected):
+        if progress is not None and (_ai % 4 == 0 or _ai + 1 == len(selected)):
+            progress.set("audio", _ai + 1, max(1, len(selected)))
         try:
             d = o.read()
         except Exception:                                      # noqa: BLE001
@@ -10713,10 +10998,14 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     rep["texture_format"]["dxt5"] = sum(1 for t in pb.texs if t.get("fmt") == 2)
     rep["texture_format"]["rgba32"] = sum(1 for t in pb.texs if not t.get("fmt"))
     _PACKVER.v = PACK_REV_DXT if rep["texture_format"]["dxt1"] + rep["texture_format"]["dxt5"] else PACK_WRITE_REV
+    if progress is not None:
+        progress.set("write", 0, 1)
     try:
         data, parts = pb.build_bundle(meta, part_limit=limit)
     finally:
         _PACKVER.v = PACK_WRITE_REV
+    if progress is not None:
+        progress.set("write", 1, 1)
     validate_pack(data)
     for p in parts:
         validate_part(p["bytes"], read_pack(data))
@@ -11674,6 +11963,183 @@ def cleanup_unused_v1(cache_dir, log=print, days=V1_KEEP_DAYS, now=None):
     return freed
 
 
+MIGRATE_KEEP_S = 1800       # a pack whose game cannot be derived from it is kept this long after the migration first saw it, then deleted
+MIGRATE_MARK = ".unity_game_migrate.json"
+PACK_GAME_RE = re.compile(r"^(unity2?)-(.+)-([0-9a-f]{16})(\..*)?\.gup(?:\.tmp)?$")
+
+
+def _pack_section_json(path, tags=("INDX", "PROF")):
+    """read only the named sections of a .gup file (header + directory, no full pack in memory) -> {tag: parsed JSON or None}."""
+    out = {}
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(HEADER)
+            if len(head) < HEADER or head[:4] != MAGIC:
+                return out
+            _ver, _kind, n, doff = struct.unpack_from("<4i", head, 4)
+            if not 1 <= n <= 64 or doff != HEADER:
+                return out
+            fh.seek(doff)
+            dirb = fh.read(DIR_ENTRY * n)
+            if len(dirb) < DIR_ENTRY * n:
+                return out
+            for i in range(n):
+                tag, off, size, _count = struct.unpack_from("<4s3i", dirb, i * DIR_ENTRY)
+                name = tag.decode("ascii", "replace")
+                if name not in tags or size < 0 or size > 64 * 1024 * 1024:
+                    continue
+                fh.seek(off)
+                try:
+                    out[name] = json.loads(fh.read(size).decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    out[name] = None
+    except OSError:
+        return out
+    return out
+
+
+def _game_from_spec(spec):
+    """'unity.lethal.level3' / 'unity.cloverpit.main@v2' -> 'lethal' / 'cloverpit' (None when it is not a unity spec)."""
+    bits = str(spec or "").lower().split(".", 2)
+    if len(bits) >= 2 and bits[0] == MOD:
+        g = re.sub(r"[^a-z0-9_]", "", bits[1])[:24]
+        return g if g and g != "any" else None
+    return None
+
+
+def pack_game(path):
+    """The game id stored in a pack: INDX "game" -> PROF "game" -> a sidecar .json next to it ("game" or "spec"). None when not derivable."""
+    secs = _pack_section_json(path)
+    for tag in ("INDX", "PROF"):
+        d = secs.get(tag)
+        if isinstance(d, dict):
+            g = re.sub(r"[^a-z0-9_]", "", str(d.get("game") or "").lower())[:24]
+            if g and g != "any":
+                return g
+            g = _game_from_spec(d.get("spec"))
+            if g:
+                return g
+    for side in (path[:-4] + ".json", path + ".json"):
+        try:
+            with open(side, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict):
+            g = re.sub(r"[^a-z0-9_]", "", str(d.get("game") or "").lower())[:24]
+            g = g or _game_from_spec(d.get("spec"))
+            if g and g != "any":
+                return g
+    return None
+
+
+def _marker_load(cache_dir):
+    try:
+        with open(os.path.join(cache_dir, MIGRATE_MARK), "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        return {str(k): float(v) for k, v in d.items() if isinstance(v, (int, float))}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _marker_save(cache_dir, d):
+    try:
+        tmp = os.path.join(cache_dir, MIGRATE_MARK + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, sort_keys=True)
+        os.replace(tmp, os.path.join(cache_dir, MIGRATE_MARK))
+    except OSError:
+        pass
+
+
+def migrate_game_names(cache_dir, log=print, now=None, keep_s=MIGRATE_KEEP_S):
+    """beta.15 cache-name migration: the name scheme changed from unity-<scene>-<key> / unity2-<scene>-<key> to
+    unity-<game>-<scene>-<key> / unity2-<game>-<scene>-<key> (content identical). RENAME the old packs (+ their part files) so a 10 min
+    conversion is not thrown away, instead of deleting them. The game comes from the pack itself (INDX / PROF "game", else a sidecar json);
+    a pack whose game is not derivable is kept `keep_s` seconds after the migration first saw it, then deleted.
+    -> dict(renamed, kept, removed, freed). Never raises (a file in use on Windows stays for the next call)."""
+    now = time.time() if now is None else now
+    renamed, kept, removed, freed = 0, 0, 0, 0
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return dict(renamed=0, kept=0, removed=0, freed=0)
+    marks = _marker_load(cache_dir)
+    seen = set()
+    for n in sorted(names):
+        m = PACK_GAME_RE.match(n)
+        if not m or m.group(4):                                   # part files follow their main pack; never treat one as a main
+            continue
+        old_pfx, rest, key = m.group(1), m.group(2), m.group(3)
+        main = os.path.join(cache_dir, n)
+        game = pack_game(main)
+        stem = "%s-%s-%s" % (old_pfx, rest, key)
+        if game:
+            if stem.startswith("%s-%s-" % (old_pfx, game)):
+                continue                                      # already the game-id name scheme with the right game
+            scene_rest = rest[4:] if rest.startswith("any-") else rest   # packs built without a game id: unity-any-<scene>-...
+            new_pfx = "unity2" if _pack_header_ver(main) >= PACK_REV_DXT else old_pfx
+            new_stem = "%s-%s-%s-%s" % (new_pfx, game, scene_rest, key)
+            target = os.path.join(cache_dir, new_stem + ".gup")
+            if os.path.exists(target):
+                seen.add(n)
+                marks.setdefault(n, now)
+                kept += 1
+                continue
+            did = True
+            for mm in names:
+                if mm == stem + ".gup" or mm == stem + ".gup.tmp" or mm == stem + ".json" or \
+                        (mm.startswith(stem + ".") and mm.endswith((".gup", ".gup.tmp", ".json"))):
+                    dst = os.path.join(cache_dir, new_stem + mm[len(stem):])
+                    try:
+                        if os.path.exists(dst):
+                            did = False
+                            break
+                        os.replace(os.path.join(cache_dir, mm), dst)
+                    except OSError:
+                        did = False
+                        break
+            if did:
+                renamed += 1
+                marks.pop(n, None)
+                log("unitygame: renamed %s -> %s (same content, new cache name scheme)" % (n, new_stem + ".gup"))
+            else:
+                seen.add(n)
+                marks.setdefault(n, now)
+                kept += 1
+            continue
+        seen.add(n)
+        first = marks.setdefault(n, now)
+        if now - first >= keep_s:
+            try:
+                for mm in names:
+                    if mm == stem + ".gup" or mm == stem + ".gup.tmp" or mm == stem + ".json" or \
+                            (mm.startswith(stem + ".") and mm.endswith((".gup", ".gup.tmp", ".json"))):
+                        fp = os.path.join(cache_dir, mm)
+                        sz = os.path.getsize(fp)
+                        os.remove(fp)
+                        freed += sz
+                removed += 1
+                marks.pop(n, None)
+            except OSError:
+                pass
+        else:
+            kept += 1
+    marks = {k: v for k, v in marks.items() if k in seen}
+    if marks:
+        _marker_save(cache_dir, marks)
+    else:
+        try:
+            os.remove(os.path.join(cache_dir, MIGRATE_MARK))
+        except OSError:
+            pass
+    if renamed:
+        log("unitygame: cache migration renamed %d pack(s) to the game-id name scheme" % renamed)
+    if removed:
+        log("unitygame: cache migration removed %d pack(s) of unknown game (%.1f MB)" % (removed, freed / 1048576.0))
+    return dict(renamed=renamed, kept=kept, removed=removed, freed=freed)
+
+
 def _pack_header_ver(path):
     """header version of a .gup file (struct "<4s7i" second int), 0 when unreadable / not a pack."""
     try:
@@ -11718,15 +12184,18 @@ def migrate_v2_prefix(cache_dir, log=print):
     return moved
 
 
-def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, **opts):
+def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, progress=None, on_build=None, **opts):
     """cache key = converter rev + input file contents + options; file names unity[2]-<game>-<scene>-<key>.gup (the game id keeps two games with the
     same levelN apart: stale lookup / cleanup never cross games). `game` (kwarg, not part of the key) defaults to 'any'.
+    `progress` (BuildProgress, optional) gets the stage lines / status.json "build" feed; a reporter is created for the log when absent.
+    on_build() is called only when the cache misses (a cache hit never reaches the scheduler; it is called before the converter starts).
     -> dict(path, size, key, cached, parts, report)."""
     game = re.sub(r"[^a-z0-9_]", "", str(opts.pop("game", "") or "any").lower())[:24] or "any"
     allow, dummy = il2cpp_options(opts.get("profile"), opts.get("allow_il2cpp", False), opts.get("dummy_assemblies", ""))
     opts["allow_il2cpp"], opts["dummy_assemblies"] = allow, dummy
     check_supported(data_dir, allow_il2cpp=allow)              # IL2CPP: detected before cache / conversion work
     os.makedirs(cache_dir, exist_ok=True)
+    migrate_game_names(cache_dir, log)
     migrate_v2_prefix(cache_dir, log)
     migrate_legacy_nogame(cache_dir, log)
     opts.setdefault("part_limit_mb", 95.0)
@@ -11766,24 +12235,37 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, *
                 __import__("threading").Thread(target=_bg, name="unity-rebuild", daemon=True).start()
                 log("unitygame: serving the older pack of %s while the new format builds" % scene)
             return st
-    data, parts, rep = export_bundle(data_dir, scene, log=log, **opts)
-    validate_pack(data)
-    tmp = final + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.replace(tmp, final)
-    out = []
-    for p in parts:
-        dst = part_path(final, key, p["name"])
-        tmp = dst + ".tmp"
+    if on_build is not None:
+        try:
+            on_build()                                     # scheduler begin: only a REAL conversion takes a converter slot
+        except Exception as e:                             # noqa: BLE001 - a scheduler failure must not break the build
+            log("unitygame: scheduler begin failed: %r" % (e,))
+    if progress is None:
+        progress = BuildProgress("unity.%s.%s" % (game, scene), log=log)
+    progress.start()
+    try:
+        data, parts, rep = export_bundle(data_dir, scene, log=log, progress=progress, **opts)
+        validate_pack(data)
+        tmp = final + ".tmp"
         with open(tmp, "wb") as fh:
-            fh.write(p["bytes"])
-        os.replace(tmp, dst)
-        out.append(dict(name=p["name"], kind=p["kind"], size=p["size"], sha=p["sha"], count=p["count"], path=dst))
-    cleanup_stale(cache_dir, scene, key, log, pfx)
-    if v2:
-        cleanup_unused_v1(cache_dir, log)
-    return dict(path=final, size=len(data), key=key, cached=False, parts=out, report=rep)
+            fh.write(data)
+        os.replace(tmp, final)
+        out = []
+        for p in parts:
+            dst = part_path(final, key, p["name"])
+            tmp = dst + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(p["bytes"])
+            os.replace(tmp, dst)
+            out.append(dict(name=p["name"], kind=p["kind"], size=p["size"], sha=p["sha"], count=p["count"], path=dst))
+        cleanup_stale(cache_dir, scene, key, log, pfx)
+        if v2:
+            cleanup_unused_v1(cache_dir, log)
+        progress.finish(True, detail="%d bytes" % len(data))
+        return dict(path=final, size=len(data), key=key, cached=False, parts=out, report=rep)
+    except BaseException as e:
+        progress.finish(False, error=e)
+        raise
 
 
 # ───────────────────────── companion wiring (ownership / index / GAME-FOLDERS row / pack builder; mirrors nfsu2.py) ─────────────────────────
@@ -11920,40 +12402,97 @@ class CompanionBuilder:
 
     def build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
+
+        def fail(msg):
+            log(("unity build %s error after %d s: %s" % (mod, int(time.monotonic() - t0), str(msg)))[:500])
+            return RuntimeError(msg)
+
         spec = parse_spec(mod)
         if spec is None:
-            raise RuntimeError("bad unity pack spec (unity.<game>.<scene>, e.g. unity.cloverpit.main)")
+            raise fail("bad unity pack spec (unity.<game>.<scene>, e.g. unity.cloverpit.main)")
         game, scene = spec
         if game not in GAMES:
-            raise RuntimeError("unknown unity game '%s'" % game)
+            raise fail("unknown unity game '%s'" % game)
         data = find_data_dir(game_root)
         if data is None:
-            raise RuntimeError("no Unity *_Data folder in this install")
+            raise fail("no Unity *_Data folder in this install")
         have = _game_of(game_root, data)
         if have is not None and have != game:             # e.g. unity.lethal.* with the CloverPit folder: never convert the wrong install
-            raise RuntimeError("unity.%s was asked for, but the install given is %s (%s)" % (game, have, os.path.basename(os.path.normpath(game_root))))
+            raise fail("unity.%s was asked for, but the install given is %s (%s)" % (game, have, os.path.basename(os.path.normpath(game_root))))
         prof = load_profile(game)
         if not prof:          # beta.9 staging: profile JSON not bundled -> a pack without lever / grid / HUD; never serve that silently
-            raise RuntimeError("unity profile %s.json missing in %s (broken install)" % (game, PROFILE_DIR))
+            raise fail("unity profile %s.json missing in %s (broken install)" % (game, PROFILE_DIR))
         try:
             import TypeTreeGeneratorAPI                    # noqa: F401  (DATA / TEXT / FONT need the game's MonoBehaviour type trees)
         except ImportError as e:
-            raise RuntimeError("TypeTreeGeneratorAPI missing (broken install): the pack would have no game data: %r" % (e,))
+            raise fail("TypeTreeGeneratorAPI missing (broken install): the pack would have no game data: %r" % (e,))
+        # comp-scheduler: an in-process converter cannot be SIGSTOPed. begin() only happens on a cache MISS (on_build); attach_inproc + the
+        # progress checkpoint make it pausable (world change / newer live request) without losing work. The job also publishes stage + pct to
+        # status.json "build" (the Labs load room shows the real conversion %).
+        S, work = None, [None]
+
+        def begin():
+            nonlocal S
+            try:
+                import buildsched
+            except ImportError:                            # plain CLI / tests without the companion package
+                return
+            if not buildsched.SCHED.enabled:
+                return
+            S = buildsched.SCHED
+            kind, _game = S.label()
+            work[0] = S.begin(mod, game=game, kind=kind)
+            if work[0] is not None:
+                S.attach_inproc(work[0])
+
+        def checkpoint():
+            if S is not None and work[0] is not None:
+                S.checkpoint(work[0])
+
+        def end():
+            if S is not None and work[0] is not None:
+                S.finish(work[0])
+                work[0] = None
+
+        job = None
         try:
-            r = build_cached(data, cache_dir, scene, log=log, game=game, extra_textures=tuple(prof.get("extra_textures", ())), profile=prof,
-                             part_limit_mb=self.part_limit_mb, stale_ok=True, tex_fmt="dxt" if spec_fmt(mod) == 2 else "rgba32")
-        except UnsupportedGameError as e:                  # models.run_job / GUI show this localized line
-            raise RuntimeError(str(e))
-        rep = r.get("report") or {}
-        if rep.get("data_no_typetree_generator"):        # the game's DLLs did not load: never serve / cache a pack without DATA / TEXT / FONT
-            for p in [r["path"]] + [x.get("path") for x in r.get("parts", []) if x.get("path")]:
+            import buildprog                              # status.json "build" row (stage + pct), the same tracker as the subprocess converters
+            job = buildprog.TRACKER.job("models", mod, mod)
+        except ImportError:
+            job = None
+        progress = BuildProgress(mod, log=log, feed=(job.feed if job is not None else None), checkpoint=checkpoint)
+        if job is not None:
+            job.__enter__()
+        err = [None]
+        try:
+            try:
                 try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            raise RuntimeError(("the game's Managed/*.dll type trees could not be loaded (TypeTreeGeneratorAPI) - pack not built" + (": " + _TTG_LAST_ERROR[0] if _TTG_LAST_ERROR[0] else " (no scene objects / no generator error recorded)"))[:400])
-        return dict(path=r["path"], size=r["size"], key=r["key"], cached=r["cached"], parts=r.get("parts", []),
-                    seconds=round(time.monotonic() - t0, 3))
+                    r = build_cached(data, cache_dir, scene, log=log, game=game, extra_textures=tuple(prof.get("extra_textures", ())), profile=prof,
+                                     part_limit_mb=self.part_limit_mb, stale_ok=True, progress=progress, on_build=begin,
+                                     tex_fmt="dxt" if spec_fmt(mod) == 2 else "rgba32")
+                except UnsupportedGameError as e:          # models.run_job / GUI show this localized line
+                    raise RuntimeError(str(e))
+                rep = r.get("report") or {}
+                if rep.get("data_no_typetree_generator"):        # the game's DLLs did not load: never serve / cache a pack without DATA / TEXT / FONT
+                    for p in [r["path"]] + [x.get("path") for x in r.get("parts", []) if x.get("path")]:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                    raise RuntimeError(("the game's Managed/*.dll type trees could not be loaded (TypeTreeGeneratorAPI) - pack not built" + (": " + _TTG_LAST_ERROR[0] if _TTG_LAST_ERROR[0] else " (no scene objects / no generator error recorded)"))[:400])
+                if not progress.finished:
+                    progress.finish(True, detail="cached" if r["cached"] else "")
+                return dict(path=r["path"], size=r["size"], key=r["key"], cached=r["cached"], parts=r.get("parts", []),
+                            seconds=round(time.monotonic() - t0, 3))
+            except BaseException as e:
+                err[0] = e
+                if not progress.finished:
+                    progress.finish(False, error=e)
+                raise
+        finally:
+            end()
+            if job is not None:
+                job.__exit__(type(err[0]) if err[0] else None, err[0], None)
 
 
 def write_tsv(path, columns, rows):

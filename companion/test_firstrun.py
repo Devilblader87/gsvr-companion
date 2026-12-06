@@ -370,7 +370,7 @@ class Worlds(Base):
         for k, (wid, name, _g) in worlds.WORLDS.items():
             if k in plugins.worlds():                        # a plug-in's world row (private builds): not in the public gsvr_worlds.json
                 continue
-            if k in ("war3", "labs"):                        # labs: deliberately not in the public json; W3VR lives in its own unity project; the id is referenced in GsvrWorldStats.cs
+            if k in ("war3", "labs", "ut2004"):                        # labs: deliberately not in the public json; W3VR lives in its own unity project; the id is referenced in GsvrWorldStats.cs
                 continue
             self.assertEqual(ids.get(wid), name, k)
         stats = os.path.join(os.path.dirname(p), "GsvrWorldStats.cs")

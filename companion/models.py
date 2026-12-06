@@ -25,7 +25,7 @@ tools/modelpack_rev.json) plus the old key tails; while the mod's version is sti
 same mod + input hash is validated and renamed to the new key instead of rebuilding. After the first bump of that mod's
 PACK_REV nothing is adopted any more.
 """
-import hashlib, os, shlex, struct, subprocess, sys, time
+import hashlib, os, re, shlex, struct, subprocess, sys, time
 
 import buildprog, plugins, runtime, steam
 
@@ -293,17 +293,25 @@ def prewarm(state, mconv, mod, log):
         return {"state": "error", "error": str(ex)[:300]}
 
 
-def run_job(state, mconv, job, log, cancel=None):
+def run_job(state, mconv, job, log, cancel=None, build_id=None):
     """Worker step for one `models=` request (called from State.worker, outside the state lock).
     cancel (comp-preempt): a buildprog.CancelToken for a WARM request ([GSVR-REQ] models=<mod> req=<id> warm=1): a live request can abort
-    the build; the slot then belongs to the live request (nothing is written for the aborted one)."""
+    the build; the slot then belongs to the live request (nothing is written for the aborted one).
+    build_id (live-progress): ordering of concurrent in-process Unity builds. A build that starts after a newer one is already advertised
+    keeps converting (its cache entry is still useful) but never overwrites the state.json slot of the newer request."""
     mod, req = job
     if cancel is not None and cancel.is_set():
         log(f"models: warm {mod} dropped before it started: a live request goes first")
         return
+    advertise = True
     with state.lock:
-        state.models.update(state="building", mod=mod, req=req, error=None, parts=[])
-        state.seq += 1
+        if build_id is not None and state.models.get("_build", 0) > build_id:
+            advertise = False                              # a newer live request owns the slot: build the cache, do not advertise
+        else:
+            if build_id is not None:
+                state.models["_build"] = build_id
+            state.models.update(state="building", mod=mod, req=req, error=None, parts=[])
+            state.seq += 1
     try:
         mod = (mod or "").lower()
         if "," in mod:                          # nfsu2 box (models=a,b,c): one download with several packs (nfsu2.build_batch, GSB1 head in nfsu2.box_head)
@@ -333,15 +341,19 @@ def run_job(state, mconv, job, log, cancel=None):
             with buildprog.cancel_scope(cancel):
                 r = mconv.build(state.args.cache_dir, mod, root, log=log)
         with state.lock:
-            if cancel is not None and state.models.get("req") != req:      # a live request owns the slot now (same pack, or it overtook): its own job answers it
-                log(f"models: warm {mod} cached ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s), the slot belongs to a live request")
-                return
+            superseded = (not advertise or (build_id is not None and state.models.get("_build", 0) > build_id)
+                          or (state.models.get("state") in ("building", "ready", "error")
+                              and (state.models.get("req") != req or state.models.get("mod") != mod)))
+            if superseded:                      # a newer live request owns the slot now
+                log(f"models: {mod} cached ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s), the slot belongs to a newer request")
+                return r
             state.models.update(state="ready", mod=mod, size=r["size"], key=r["key"], path=r["path"], seconds=r["seconds"],
                                 parts=r.get("parts", []), _parts=None, _head=None, box=0)
             state.seq += 1
             _notify(state)
         log(f"models: ready {mod} {r['size']} bytes ({'cache hit' if r['cached'] else 'built'} in {r['seconds']} s)")
         _gp_failure(state, mod, None)
+        return r
     except buildprog.Cancelled:
         with state.lock:
             if state.models.get("req") == req and state.models.get("state") == "building":
@@ -350,8 +362,11 @@ def run_job(state, mconv, job, log, cancel=None):
         log(f"models: warm {mod} aborted: a live request goes first")
     except Exception as ex:                     # noqa: BLE001 — surface any failure in status
         with state.lock:
-            if cancel is not None and state.models.get("req") != req:
-                log(f"models: warm {mod} failed ({ex}), the slot belongs to a live request")
+            superseded = (not advertise or (build_id is not None and state.models.get("_build", 0) > build_id)
+                          or (state.models.get("state") in ("building", "ready", "error")
+                              and (state.models.get("req") != req or state.models.get("mod") != mod)))
+            if superseded:
+                log(f"models: {mod} failed ({ex}), the slot belongs to a newer request")
                 return
             state.models.update(state="error", error=str(ex)[:300], size=0, key=None, path=None, _parts=None, _head=None, box=0)
             state.seq += 1

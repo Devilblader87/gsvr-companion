@@ -50,7 +50,8 @@ class HalfLife(unittest.TestCase):
         index = {"valve": {"maps": {"a": {}, "b": {}, "c": {}}}}
         history = {"map|valve|a": 10.0, "map|valve|b": 20.0}
         row = gp.hl_progress(index, [], history=history)
-        self.assertEqual(row["eta_s"], 45)                 # 3 left * 15 s average
+        self.assertEqual(row["eta_s"], -1)                 # maps are not queued
+        self.assertTrue(row["on_demand"])
 
     def test_remembered_failures_become_items(self):
         index = {"cstrike": {"maps": {"de_dust2": {}}}}
@@ -89,6 +90,33 @@ class Nfsu2(unittest.TestCase):
         row = gp.nfsu2_progress(index, [], failures=failures)
         self.assertEqual(row["failed"], 1)
         self.assertIn("PHYS", row["failed_items"][0]["reason"])
+
+
+class RealCacheNames(unittest.TestCase):
+    def test_directory_with_version_suffixes_and_all_rooms(self):
+        version = "v-0123456789ab-zfix-abcdef123456"
+        with tempfile.TemporaryDirectory() as cache:
+            names = ["cstrike-de_dust2-0123456789abcdef-" + version + ".bin",
+                     "models-cstrike-0123456789abcdef-v-111111111111.gsm",
+                     "cstrike-de_dust-0123456789abcdef-" + version + ".bin.tmp",
+                     "nfsu2-car-supra-0123456789abcdef-" + version + ".gsn",
+                     "nfsu2-car-supra_extra-0123456789abcdef-" + version + ".gsn",
+                     "nfsu2-car-350z-0123456789abcdef-" + version + ".gsn.prezfix"]
+            names += ["nfsu2-room-%s-0123456789abcdef-%s.gsn" % (r, version) for r in gp.nfsu2.ROOMS]
+            names += ["nfsu2-tile-a1-0123456789abcdef-%s.gsn" % v for v in (version, "v-111111111111")]
+            for name in names:
+                with open(os.path.join(cache, name), "wb") as f:
+                    f.write(b"fake pack")
+            data = gp.build(cache_dir=cache, hl_versions={"": version}, index={
+                "cstrike": {"maps": {"de_dust2": {}, "de_dust": {}}},
+                "nfsu2": {"rooms": list(gp.nfsu2.ROOMS), "cars": ["supra", "350z"], "tracks": []}})
+            hl, nfs = data["games"]["hl"], data["games"]["nfsu2"]
+            self.assertEqual(hl["parts"], {"cstrike": [1, 2]})
+            self.assertTrue(hl["on_demand"])
+            self.assertEqual(nfs["parts"]["rooms"], [8, 8])
+            self.assertEqual(nfs["parts"]["cars"], [1, 2])
+            self.assertEqual(nfs["parts"]["tiles"], [1, 1])
+            self.assertTrue(gp.pack_hit(names, "cstrike-de_dust2-", ".bin", "v-0123456789ab"))
 
 
 class RoseLike(unittest.TestCase):

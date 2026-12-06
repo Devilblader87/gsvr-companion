@@ -18,6 +18,8 @@ POINT_KEEP = 256             # point-filtered textures up to this edge stay RGBA
 def level_bytes(w, h, fmt):
     if fmt == FMT_RGBA32:
         return w * h * 4
+    if fmt == 3:                                  # RGBAHalf (VAT data textures, 8 B per texel)
+        return w * h * 8
     return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * BLOCK_BYTES[fmt]
 
 
