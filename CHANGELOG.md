@@ -2,6 +2,16 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.17 (beta channel test build)
+
+- New status and progress view: one row per game, with real numbers (x of y files prepared). A time estimate shows only while a conversion is actually running — no more guessed times.
+- Games are now pre-converted in the background as soon as they are detected, so worlds open faster. You can set the game order yourself, pause the background work, and a disk-space guard stops it before your drive fills up.
+- Unreal Tournament 2004 (private test world): bots fight in multiplayer rounds, weapons are visibly held in your hands, and bots and weapons play their full original animations. Character and weapon models are exported from your own install with the bundled UE Viewer tool (MIT license). UT2004 conversions are rebuilt once after this update (sounds are now included).
+- Lethal Company: display fixes — grass, plants, water and glowing surfaces now render correctly.
+- CloverPit: charms show their tooltip text when inspected.
+- Need for Speed Underground 2 (private test world): leftover pedestals removed from the lobby, and each race type (Drift, Street X, Drag, URL) uses the original per-mode handling values from your own game — Drift mode with the original extra drift force.
+- Beta only.
+
 ## 0.9.67-beta.8 (beta channel test build)
 
 - Need for Speed Underground 2 (test): sharper track textures; car lights and paint colours fixed.
