@@ -94,7 +94,7 @@ Requests from the world arrive as VRChat log lines:
 import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, buildsched, gameprogress, hubstatus, plugins, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, prewarm, ro, rose, rosebuild, runtime, saveio, steam, unitygame, war3, worlds   # noqa: E402
+import builder, buildprog, buildsched, cachedir, gamereg, gameprogress, preconvert, hubstatus, plugins, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, prewarm, ro, rose, rosebuild, runtime, saveio, steam, unitygame, war3, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
@@ -215,6 +215,12 @@ def default_cache_dir():
     return os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "gsvr")
 
 
+def gameprogress_row_of(gid):
+    """registry game id -> the game_progress row id its pause / hold state is kept under ("cs" shares the HL row)"""
+    g = gamereg.get(gid)
+    return g.progress[0] if g is not None else gid
+
+
 def progress_game_id(spec):
     """map request spec ('cstrike/de_dust2', 'unity.cloverpit.main', ...) -> status.json game_progress game id."""
     base = plugins.mod_of(spec)
@@ -259,8 +265,13 @@ class State:
         self.xg = {}                               # plug-in games (plugins.py): per game id a dict of builders / pre-builders the plug-in keeps
         self.conv_revs = dict({g.MOD: g.conv_rev() for g in plugins.games() if hasattr(g, "conv_rev")}, nfsu2=nfsu2.conv_rev())   # comp-conv: converter revisions a world can require with minrev=
         self.gp_paused = set()                     # gameprogress: games the player paused in the GUI Games overview (background builds wait)
+        self.game_order_path = os.path.join(args.cache_dir, "game_order.json") if getattr(args, "cache_dir", None) else None
+        self.preconv = preconvert.Scheduler(order=self._load_game_order(),
+                                            free_bytes=lambda: (cachedir.free_bytes(args.cache_dir) if getattr(args, "cache_dir", None) else None) or (1 << 60))
+        self.preconv_cur = None                    # preconvert: the job the background worker builds right now
         self.gp_failures = gameprogress.FailureBook(os.path.join(args.cache_dir, "game_failures.json") if getattr(args, "cache_dir", None) else None)
         self._gp_cache = (0.0, None)               # gameprogress.build() result, refreshed every GAMEPROGRESS_S
+        self.unity_levels, self._unity_levels_at = {}, 0.0   # scene request keys (level0..levelN) per installed Unity game: the pre-convert catalogue
         self.unity_scenes = {}                     # unitygame.scene_names() per installed Unity game (background scan, gameprogress)
         self._unity_scan_at = 0.0
         self._unity_scan_running = False
@@ -763,6 +774,7 @@ class State:
                     self.models_warm_job = job                      # never overwrites a pending live job
                 else:
                     self.models_job = job
+                    self.models_flags = {"mphy": 2 if str(cmd.get("mphy", "")) == "2" else str(cmd.get("mphy", "")) == "1"}        # nfsu2pack-16 negotiation (nfsu2.REQUEST): only this live job's builds may carry the MPHY section
                     if self.models_warm_cancel is not None and self.models_warm_mod != job[0]:   # a warm build of ANOTHER pack runs: the live request must not wait behind it
                         self.models_warm_cancel.cancel()                                          # (the same pack: let it finish, the live job is then a cache hit)
                 # answer at once with the new req: the world sees "building" for ITS request (not a stale req of
@@ -1270,21 +1282,126 @@ class State:
     def _unity_scene_scan(self):
         """background (never the status / GUI thread): scene list of every installed Unity game for gameprogress."""
         entry = self.index.get(unitygame.MOD) or {}
-        root = entry.get("game_root")
-        games = entry.get("games") or []
         out = {}
-        if root:
+        for gid in entry.get("games") or []:
+            root = (entry.get("roots") or {}).get(gid) or entry.get("game_root")
             try:
-                data = unitygame.find_data_dir(root)
-                for gid in games:
-                    try:
-                        out[gid] = list(unitygame.scene_names(data) or []) if data else []
-                    except Exception:                       # noqa: BLE001 - UnityPy / a broken install: no scene list
-                        out[gid] = []
-            except Exception:                               # noqa: BLE001
-                out = {gid: [] for gid in games}
+                data = unitygame.find_data_dir(root) if root else None
+                paths = unitygame.cached_build_scene_paths(data, self.args.cache_dir, refresh=True) if data else []
+                out[gid] = [os.path.splitext(os.path.basename(p.replace("\\", "/")))[0] for p in paths]
+            except Exception:                               # noqa: BLE001 - a broken install must not stop other games
+                out[gid] = []
+        self._unity_levels_at = 0.0
         self.unity_scenes = out
         self._unity_scan_at = time.monotonic()
+
+    # ---- pre-convert (preconvert.py): every pack a world can request is built in the background once a game is found ----
+    def _load_game_order(self):
+        try:
+            with open(self.game_order_path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            return [str(g) for g in d] if isinstance(d, list) else []
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def set_game_order(self, order):
+        """POST /game/order: the player's order of the Games list = the queue order of the background pre-conversion (persisted)"""
+        self.preconv.set_order([g for g in order if isinstance(g, str)])
+        if self.game_order_path:
+            try:
+                os.makedirs(os.path.dirname(self.game_order_path), exist_ok=True)
+                tmp = self.game_order_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(self.preconv.order, fh)
+                os.replace(tmp, self.game_order_path)
+            except OSError:
+                pass
+        self._gp_cache = (0.0, None)
+        self.models_wake.set()
+        return {"ok": True, "order": list(self.preconv.order)}
+
+    def preconv_paused_ids(self):
+        """registry game ids whose background conversion the player paused (GUI pause toggles the progress row id: "hl" covers HL + CS)"""
+        out = set()
+        for g in gamereg.games():
+            if g.id in self.gp_paused or any(p in self.gp_paused for p in g.progress) or (g.unity and "unity" in self.gp_paused):
+                out.add(g.id)
+        return out
+
+    def unity_levels_scan(self):
+        """Scene request keys of every installed Unity game, refreshed every 5 min."""
+        if time.monotonic() - self._unity_levels_at < 300 and self.unity_levels:
+            return self.unity_levels
+        with self.lock:
+            entry = dict(self.index.get(unitygame.MOD) or {})
+        out = preconvert.unity_scene_catalogue(entry, self.args.cache_dir)
+        self.unity_levels, self._unity_levels_at = out, time.monotonic()
+        return out
+
+    def preconv_jobs(self):
+        with self.lock:
+            index = dict(self.index)
+        return preconvert.plan(index, models_mods=set(models.PREWARM_MODS) | set(self.prewarm_mods_plugins()),
+                               unity_levels=self.unity_levels_scan() if index.get(unitygame.MOD) else None)
+
+    def prewarm_mods_plugins(self):
+        try:
+            return [m for _g, ms in plugins.each_game("prewarm_mods", self) for m in (ms or ())]
+        except Exception:                                       # noqa: BLE001
+            return []
+
+    def preconvert_worker(self, stop):
+        """one job at a time, lowest priority: a live world request / models request / play=1 / the player's pause / < 10 GB free stop it"""
+        while not stop.is_set():
+            stop.wait(3.0)
+            if stop.is_set():
+                break
+            try:
+                jobs = self.preconv_jobs()
+                if not jobs:
+                    continue
+                present = {j.game for j in jobs}
+                self.preconv.append_new([g for g in gamereg.ids() if g in present])      # a newly detected game goes to the bottom of the order
+                files = sorted(gameprogress.scan_cache(self.args.cache_dir))
+                with self.lock:
+                    live = any(self.jobs.values()) or self.models_job is not None or self.models_warm_job is not None \
+                        or any(d["state"] == "building" for d in self.slots.values())
+                held = {g for g in {j.game for j in jobs} if self.background_hold(gameprogress_row_of(g)) in ("world", "play")}
+                job = self.preconv.next(jobs, files, self.preconv_paused_ids() | held,
+                                        {"": getattr(self.conv, "version", "") or ""}, live_busy=live)
+                if job is None:
+                    self.preconv_cur = None
+                    continue
+                self.preconv_cur = job.key
+                log(f"preconvert: {job.game} {job.key}")
+                try:
+                    with buildsched.SCHED.scope(buildsched.BG, buildsched.game_id(job.mod)):
+                        self._preconvert_run(job)
+                    self.preconv.done_job(job)
+                    self.gp_failures.forget(job.game if job.game != "cs" else "hl", job.mod + "/" + job.name)
+                except Exception as ex:                          # noqa: BLE001 - one bad pack must not stop the queue
+                    self.preconv.failed_job(job)
+                    self.gp_failures.remember(job.game if job.game != "cs" else "hl", job.mod + "/" + job.name, str(ex)[:200])
+                    log(f"preconvert: {job.key} failed: {ex}")
+                self.preconv_cur = None
+                self._gp_cache = (0.0, None)
+            except Exception as ex:                              # noqa: BLE001
+                log(f"preconvert: loop error: {ex}")
+
+    def _preconvert_run(self, job):
+        if job.kind == "map":
+            prewarm._build_map(self, job.mod, job.name, log)
+        elif job.kind == "models":
+            res = models.prewarm(self, self.models_conv(job.mod), job.mod, log)
+            if res.get("state") == "error":
+                raise RuntimeError(res.get("error") or "models prewarm failed")
+        else:
+            with self.lock:
+                e = dict(self.index.get(job.mod) or {})
+            root = (e.get("roots") or {}).get(job.game.split(".", 1)[-1]) or e.get("game_root")
+            if not root:
+                raise RuntimeError("no install root for " + job.spec)
+            self.models_conv(job.spec).build(self.args.cache_dir, job.spec, root, log=log)
 
     def game_progress(self, d=None, rb=None, rob=None, npub=None, tpub=None):
         """status.json "game_progress": cached 5 s. Never raises (a progress model error must not break status.json)."""
@@ -1314,6 +1431,19 @@ class State:
                     plugin_entries.update(r)
             with self.lock:
                 index = dict(self.index)
+            holds = {}
+            free = cachedir.free_bytes(self.args.cache_dir)
+            for gid in list(gamereg.ids()) + ["hl", "rose", "ro", "nfsu2"]:
+                row = gameprogress_row_of(gid)
+                try:
+                    hold = self.background_hold(row)
+                except Exception:                                # noqa: BLE001 - a hold lookup must never break status.json
+                    hold = ""
+                holds[row] = hold or holds.get(row, "")
+            if free is not None and free < preconvert.MIN_FREE_BYTES:                # nearly full drive: everything pauses with a clear message
+                for k in list(holds) + [g.progress[0] for g in gamereg.games()]:
+                    if holds.get(k) != "user":
+                        holds[k] = "disk"
             out = gameprogress.build(
                 index=index, cache_dir=self.args.cache_dir,
                 hl_versions={"": getattr(self.conv, "version", "") or ""},
@@ -1328,7 +1458,19 @@ class State:
                 unity_games=(index.get(unitygame.MOD) or {}).get("games") or [],
                 unity_scenes=self.unity_scenes,
                 unity_names={gid: spec.get("name") or gid for gid, spec in unitygame.GAMES.items()},
-                failures=failures, paused=self.gp_paused, plugin_entries=plugin_entries)
+                failures=failures, paused=self.gp_paused, plugin_entries=plugin_entries, holds=holds,
+                unity_levels=self.unity_levels_scan() if index.get(unitygame.MOD) else None)
+            try:
+                jobs = preconvert.plan(index, models_mods=(), unity_levels=self.unity_levels_scan() if index.get(unitygame.MOD) else None)
+                sizes = gameprogress.scan_cache(self.args.cache_dir)
+                files = sorted(sizes)
+                for g in gamereg.games():
+                    row = out["games"].get(g.progress[0])
+                    if row is not None and g.parts is None:
+                        c, tot = preconvert.expected_bytes(g.id, jobs, files, sizes)
+                        row["expected_bytes"] = max(tot, row.get("bytes", 0))
+            except Exception as e:                              # noqa: BLE001
+                log(f"preconvert info failed: {e}")
             self._gp_cache = (time.monotonic(), out)
             return out
         except Exception as e:                              # noqa: BLE001
@@ -1564,6 +1706,7 @@ class State:
             self.models_wake.clear()
             with self.lock:
                 mjob, self.models_job = self.models_job, None
+                mflags, self.models_flags = (getattr(self, "models_flags", None) or {}), None
                 wjob = None
                 if mjob is None and not self.playing():  # comp-preempt: a warm request only when no live one waits (lowest priority); comp-throttle: not while playing
                     wjob, self.models_warm_job = self.models_warm_job, None
@@ -1620,7 +1763,11 @@ class State:
                 continue
             if mjob and self.mconv is not None:
                 with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0])):     # P1: what the world needs now
-                    models.run_job(self, self.models_conv(mjob[0]), mjob, log)
+                    nfsu2.REQUEST.clear(); nfsu2.REQUEST.update(mflags or {})
+                    try:
+                        models.run_job(self, self.models_conv(mjob[0]), mjob, log)
+                    finally:
+                        nfsu2.REQUEST.clear()
                 with self.lock:
                     self._models_queue_job_done_locked(mjob[0], mjob[1], "live")
             elif wjob and self.mconv is not None:
@@ -2096,6 +2243,11 @@ def make_handler(state):
                 body = state.set_game_paused(gid, paused, log_fn=log)
                 body["game_progress"] = (state.status_json() or {}).get("game_progress")
                 return self._send(200 if body.get("ok") else 400, json.dumps(body, separators=(",", ":")), "application/json")
+            if q.path == "/game/order" and self.headers.get(GUI_HEADER) == "1":
+                qs = urllib.parse.parse_qs(q.query)
+                order = [x for x in (qs.get("order") or [""])[0].split(",") if x and len(x) < 40]
+                body = state.set_game_order(order)
+                return self._send(200, json.dumps(body, separators=(",", ":")), "application/json")
             if q.path != "/ask" or self.headers.get("X-GSVR-Ask") != "1":
                 return self._reject()
             qs = urllib.parse.parse_qs(q.query)
@@ -2383,6 +2535,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="GSVR companion v0")
     ap.add_argument("--game-root", help="manual override: GoldSrc game dir containing valve/, cstrike/ … (skips Steam ownership check)")
     ap.add_argument("--prebuilt-dir", help="serve pre-built packs <mod>__<map>.bin from this dir (no game files, no converter)")
+    ap.add_argument("--no-preconvert", action="store_true", help="don't pre-convert every pack of the found games in the background (only on request)")
     ap.add_argument("--no-prewarm", action="store_true", help="don't build the model packs of installed mods in the background at start")
     ap.add_argument("--prebuilt-mod", help="with --prebuilt-dir: treat bare <map>.bin files as this mod (e.g. cstrike)")
     ap.add_argument("--mods", help="with --game-root: comma list of mods to allow (default: all present)")
@@ -2565,6 +2718,8 @@ def main(argv=None):
     if st.nfstracks is not None:
         threading.Thread(target=st.nfstracks.run, args=(stop,), daemon=True).start()
     threading.Thread(target=st.warm_worker, args=(stop,), daemon=True).start()
+    if not a.prebuilt_dir and not getattr(a, "no_prewarm", False) and not getattr(a, "no_preconvert", False):
+        threading.Thread(target=st.preconvert_worker, args=(stop,), daemon=True).start()     # pre-convert every pack of the found games (preconvert.py)
     threading.Thread(target=st.log_loop, args=(stop,), daemon=True).start()
     threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop, None, lambda m: st.hub_pause("rose" if m is st.rosebuild else "ro")), daemon=True).start()
     srv.RequestHandlerClass = make_handler(st)

@@ -4,7 +4,9 @@ no companion process is started.
 
   GSVR_UI_DEMO=advanced [GSVR_UI_TAB=worlds|status|games|log|settings] [GSVR_LANG=ja] [GSVR_UI_SHOT=x.png]  python3 -I companion/ui_demo.py
 """
+import os
 import queue
+import tempfile
 import threading
 import time
 
@@ -28,6 +30,12 @@ def sim_games():
 
 
 def sim_status():
+    import json
+    import os
+    alt = os.environ.get("GSVR_SIM_STATUS")                       # a status.json captured / built from a fixture (gui_fixture.py, GUI model render)
+    if alt:
+        with open(alt, encoding="utf-8") as fh:
+            return json.load(fh)
     return {"app": "gsvr-companion", "companion": gui.VERSION, "state": "idle", "port": 27080, "world": worlds.WORLDS["rose"][0],
             "world_ok": True, "build": [], "rose_build": {"conv": True, "install": ROSE_ROOT, "install_ok": True,
                                                                               "packs": {"z1": {"state": "fresh"}}, "queue": []},
@@ -119,7 +127,12 @@ class SimController(gui.Controller):
         return None
 
     def cache_dir(self):
-        return "C:\\Users\\Player\\AppData\\Local\\GSVR\\cache"
+        # The GUI persists last_requests.json here. A literal Windows path is just a display value, so use a real temp dir:
+        # writing "C:\\Users\\...\\cache" on macOS/Linux created a stray directory that was committed once. A fixed name (not
+        # mkdtemp) keeps the simulator from leaving one new directory per child process (the screenshot tests exit via os._exit).
+        if getattr(self, "_sim_cache_dir", None) is None:
+            self._sim_cache_dir = os.path.join(tempfile.gettempdir(), "gsvr-sim-cache")
+        return self._sim_cache_dir
 
     def games_view(self, st):
         return sim_games(), True

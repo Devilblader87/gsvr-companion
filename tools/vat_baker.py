@@ -204,18 +204,22 @@ def _bake_stats(P):
 
 
 def _plan_clips(rig, step):
-    """-> [(name, fps, loop, [frame lists])] after decimation by `step` (last frame kept for non-looping clips)"""
+    """Uniform frame selection at roughly `step`, retaining one-shot endpoints and duration."""
     out = []
     for name, c in rig["clips"].items():
         fr = c["frames"]
-        keep = fr[::max(1, int(step))]
-        if not c.get("loop", True) and keep[-1] is not fr[-1]:
-            keep = keep + [fr[-1]]
-        out.append((name, float(c.get("fps", 30.0)) / max(1, int(step)), bool(c.get("loop", True)), keep))
+        loop = bool(c.get("loop", True))
+        count = max(1, math.ceil(len(fr) / max(1, int(step))))
+        if not loop and len(fr) > 1: count = max(2, count)
+        span = len(fr) if loop else len(fr) - 1
+        intervals = count if loop else max(1, count - 1)
+        keep = [fr[round(i * span / intervals)] for i in range(count)]
+        fps = float(c.get("fps", 30.0)) * intervals / max(1, span)
+        out.append((name, fps, loop, keep))
     return out
 
 
-def bake_rig(rig, fmt="packed", step=1, max_width=2048, max_bones=4):
+def bake_rig(rig, fmt="packed", step=1, max_width=2048, max_bones=4, max_height=None, max_bytes=None):
     """neutral rig -> bake dict(meta, textures {name: dict(w, h, kind 'rgba32'|'rgbahalf', data bytes)}, mesh)"""
     if fmt not in FORMATS:
         raise ValueError("format must be one of %s" % (FORMATS,))
@@ -225,7 +229,19 @@ def bake_rig(rig, fmt="packed", step=1, max_width=2048, max_bones=4):
     nv = len(mesh["v"])
     inf = _influences(rig["weights"], max_bones)
     inv_bind, _ = bind_inverse(rig)
-    plan = _plan_clips(rig, step)
+    # Plan before skinning/allocating; keep every clip, decimate only within clips.
+    step = max(1, int(step))
+    rows = 1 if fmt == "bone" else -(-nv // int(max_width))
+    width = 3 * len(rig["skeleton"]) if fmt == "bone" else -(-nv // rows)
+    bpp = 12 if fmt == "half" else 8
+    while True:
+        plan = _plan_clips(rig, step)
+        height = sum(len(p[3]) for p in plan) * rows
+        if (max_height is None or height <= max_height) and (max_bytes is None or width * height * bpp <= max_bytes):
+            break
+        if step >= max(len(c["frames"]) for c in rig["clips"].values()):
+            raise ValueError("VAT budget cannot fit all clips and their endpoints")
+        step += 1
     total = sum(len(p[3]) for p in plan)
     clips, g = [], 0
     for name, fps, loop, frs in plan:

@@ -287,6 +287,49 @@ class TestConvert(Base):
         self.assertGreaterEqual(rep2["cache_hits"].get("tex", 0), 3)
         self.assertTrue(any(f.startswith("tex-") for f in os.listdir(cache))); self.assertTrue(os.path.isdir(os.path.join(cache, "meshes")))
 
+    def test_pickup_viewmodel_fallback_without_umodel(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(dir=self.tmp) as d:
+            root = os.path.join(d, "UT2004")
+            make_install(root)
+            # A real, readable static mesh; no exported PSK or umodel cache.
+            w = PkgWriter()
+            w.exp(w.imp("Engine", "Class", "Model"), "Model1", model_export([], []))
+            w.exp(w.imp("Engine", "Class", "StaticMesh"), "Pickup",
+                  staticmesh_export(w, [((0, 0, 0), (0, 0, 1)),
+                                        ((100, 0, 0), (0, 0, 1)),
+                                        ((0, 100, 0), (0, 0, 1))],
+                                    [(0, 0), (1, 0), (0, 1)], [[(0, 1, 2)]]))
+            Path(root, "Maps", "DM-Fallback.ut2").write_bytes(w.build())
+            rules = Path(d, "rules.json")
+            rules.write_text(json.dumps(dict(visual=dict(weapons=dict(ShockRifle=dict(
+                weapon=dict(Mesh="Missing.FirstPerson"), attach=dict(Mesh="Missing.Attachment"),
+                pickup=dict(StaticMesh="DM-Fallback.Pickup")))))))
+            out = Path(d, "fallback.gup")
+            with patch.object(ua, "find_umodel", return_value=None) as discover, \
+                    patch("subprocess.run", side_effect=AssertionError("umodel must not run")):
+                up.build("dm-fallback", root, str(out), os.path.join(d, "cache"),
+                         rules=str(rules), log=lambda _: None)
+            discover.assert_called_once_with()
+            sections = ug.validate_pack(out.read_bytes())
+            models = json.loads(bytes(sections["UTGP"][0]))["models"]
+            weapon = models["weapons"]["ShockRifle"]
+            self.assertNotIn("w1", weapon)
+            self.assertNotIn("w3", weapon)
+            self.assertIn("umodel", models["degraded"])
+            self.assertEqual(weapon["pk"], "ut2/pk/ShockRifle")
+            names = bytes(sections["STRS"][0]).decode().split("\n")
+            prefabs = list(struct.iter_unpack("<8i", sections["PREF"][0]))
+            fallback = [p for p in prefabs if names[p[0]] == weapon["pk"]]
+            self.assertEqual(len(fallback), 1)
+            first, count = fallback[0][1:3]
+            self.assertGreater(count, 0)
+            meshes = [struct.unpack_from("<i", sections["PNOD"][0], i * ug.PNOD_W * 4)[0]
+                      for i in range(first, first + count)]
+            self.assertTrue(any(0 <= m < sections["MESH"][1] for m in meshes))
+
     def test_unit_scale_and_node_transform(self):
         out = os.path.join(self.tmp, "n.gup")
         up.build("dm-test", self.root, out, os.path.join(self.tmp, "c2"), self.umodel)

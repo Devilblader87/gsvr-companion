@@ -28,7 +28,7 @@ import ut2004_assets as ua                               # noqa: E402
 import ut2004_light as lt                                # noqa: E402
 import ut2004_sm                                         # noqa: E402
 
-VERSION = "ut2004pack-7"
+VERSION = "ut2004pack-10"
 LIGHT_EDGE_M = 1.0                                         # static meshes: faces with longer edges are split before the vertex-light bake
 UU = 0.02                                                # metres per Unreal unit (pawn 44 uu radius ~ 0.88 m x 2 = 1.76 m; +-5 %)
 MAX_MESH_VERTS = 60000
@@ -819,6 +819,8 @@ class Converter:
                 g["models"] = ut2004_models.ModelLib(self, self.game_root, self.umodel, self.log).run(self.rules["visual"])
             except (RuntimeError, OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as ex:
                 self.log("ut2004 models skipped: %s" % ex)
+        import ut2004_ui
+        g["ui"] = ut2004_ui.Exporter(self.inst, self.pb).run()
         self.pb.env = self.env_record(g)
         self.pb.extra.append(("UTGP", json.dumps(g, separators=(",", ":"), sort_keys=True).encode("utf-8"), 1))
         self.gp = g

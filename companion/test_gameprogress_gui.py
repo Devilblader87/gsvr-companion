@@ -48,39 +48,21 @@ def find_button(w, text):
 
 
 class Rows(unittest.TestCase):
-    def test_rows_sorted_with_parts_eta_and_failures(self):
+    def test_queue_rows_follow_the_order_with_real_states(self):
         i18n.set_lang("en")
-        data = {"rev": 1, "games": {
-            "rose": {"name": "ROSE Online", "ready": 1, "total": 2, "failed": 0, "eta_s": -1, "paused": True,
-                     "parts": {"zones": [1, 2]}},
-            "hl": {"name": "Half-Life / GoldSrc", "ready": 3, "total": 7, "failed": 1, "eta_s": 120, "paused": False,
-                   "parts": {"valve": [3, 5], "cstrike": [0, 2]},
-                   "failed_items": [{"name": "cstrike/de_dust2", "reason": "converter exit 2"}]},
-        }}
-        rows = gui.game_progress_rows(data)
-        self.assertEqual([r[1] for r in rows], ["Half-Life / GoldSrc", "ROSE Online"])
-        hl = rows[0]
-        self.assertEqual((hl[2], hl[3], hl[4], hl[5]), (3, 7, 43, 1))
-        self.assertEqual(hl[6], "about 2 min left")
-        self.assertEqual(hl[7], "Half-Life 3/5 · Counter-Strike 1.6 0/2")
-        self.assertFalse(hl[8])
-        self.assertEqual(hl[9][0]["name"], "cstrike/de_dust2")
-        rose = rows[1]
-        self.assertTrue(rose[8])
-        self.assertEqual(rose[7], "zones 1/2")
-
-    def test_on_demand_has_cached_parts_and_no_eta(self):
-        try:
-            i18n.set_lang("de")
-            row, = gui.game_progress_rows({"games": {"hl": {
-                "ready": 37, "total": 422, "on_demand": True, "eta_s": 123,
-                "parts": {"cstrike": [37, 37]}}}})
-            self.assertEqual(row[6], "")
-            self.assertIn("37 gecacht", row[7])
-            self.assertNotIn("/", row[7])
-            self.assertEqual(i18n.tr("gp.on_demand", ready=37), "bei Bedarf · 37 gecacht")
-        finally:
-            i18n.set_lang("en")
+        st = {"games": [{"id": "valve", "found": True, "root": "/hl"}, {"id": "cstrike", "found": True, "root": "/hl"}], "build": [],
+              "game_progress": {"rev": 1, "games": {
+                  "hl": {"id": "hl", "name": "Half-Life / GoldSrc", "ready": 3, "total": 7, "failed": 1, "eta_s": -1, "paused": False,
+                         "state": "waiting", "bytes": 5000, "parts": {"valve": [3, 5], "cstrike": [0, 2]},
+                         "failed_items": [{"name": "cstrike/de_dust2", "reason": "converter exit 2"}]}}}}
+        rows = {r["id"]: r for r in gui.queue_rows(st, gui.queue_order(None, ["cs", "hl"]), None, {}, True)}
+        self.assertEqual(list(gui.queue_order(None, ["cs", "hl"]))[:2], ["cs", "hl"])
+        self.assertEqual((rows["hl"]["ready"], rows["hl"]["total"], rows["hl"]["pct"]), (3, 5, 60))
+        self.assertEqual((rows["cs"]["ready"], rows["cs"]["total"], rows["cs"]["failed_n"]), (0, 2, 1))
+        self.assertEqual(rows["hl"]["parts_text"], "Half-Life 3/5")
+        self.assertEqual(rows["cs"]["failed_items"][0]["name"], "cstrike/de_dust2")
+        self.assertEqual(rows["hl"]["state_text"], "queued")
+        self.assertFalse(rows["rose"]["found"])
 
     def test_part_labels_are_localized(self):
         try:
@@ -147,14 +129,15 @@ class Render(unittest.TestCase):
 
     def test_overview_renders(self):
         out = self.child()
-        self.assertIn("Half-Life / GoldSrc", out["texts"])
-        self.assertIn("ROSE Online", out["texts"])
-        self.assertIn("3/7 ready", out["texts"])
+        self.assertIn("\u2630 Half-Life / GoldSrc", out["texts"])
+        self.assertIn("\u2630 ROSE Online", out["texts"])
+        self.assertIn("3/5 ready", out["texts"])               # the HL family row; Counter-Strike has its own row (0/2)
+        self.assertIn("0/2 ready", out["texts"])
         self.assertIn("1/2 ready", out["texts"])
         self.assertIn("1 failed", out["texts"])
         self.assertTrue(out["failed_button"])
         self.assertTrue(out["convert"] and out["pause"])   # one paused game offers Convert now, the other Pause
-        self.assertIn(43, out["bars"])
+        self.assertIn(60, out["bars"])               # HL 3/5
         self.assertIn(50, out["bars"])
         self.assertTrue(out.get("dialog"), out)            # the failed link shows the item and its reason
         self.assertIn("de_dust2", out["dialog"][0])

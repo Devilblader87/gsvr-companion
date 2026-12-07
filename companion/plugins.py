@@ -13,6 +13,8 @@ module.json: {"name": "demo", "api": 1, "tools": ["x_pack.py"], "hidden_imports"
   hidden_imports = extra modules the PyInstaller build must analyse
 
 register(api) may call (all optional):
+  api.add_registry_game(descriptor, world=None, progress=None, preconvert_mods=(), before=None)
+                                 descriptors for Games / Status, fallback Worlds, map progress and pre-conversion
   api.register_game(game)          a game object with the optional members below (duck typed, see GAME PROTOCOL)
   api.add_strings({key: (en, de, ja)})   texts for the catalogue (i18n)
   api.add_world(key, world_id, name, game_ids)   one more world row (worlds.py)
@@ -83,6 +85,31 @@ class PluginAPI:
         w = getattr(game, "WORLD", None)
         if w:
             self.add_world(*w)
+
+    def add_registry_game(self, descriptor, world=None, progress=None, preconvert_mods=(), before=None):
+        """Register a gamereg.Game and optional fallback world / map progress / scheduler mods.
+
+        world: (key, world_id, name, game_ids, private); an installed world covering
+        these games supersedes this fallback. progress: (id, name, mod, extension,
+        compiled_cache_regex, prefix_function), consumed by gameprogress. `before`
+        optionally preserves a legacy display position. Registrations follow the
+        loader's normal rollback/reset lifecycle because they are stored as hooks.
+        """
+        def add_game(rows):
+            if any(g.id == descriptor.id for g in rows):
+                raise ValueError("duplicate registry game " + descriptor.id)
+            pos = next((i for i, g in enumerate(rows) if g.id == before), len(rows))
+            return rows[:pos] + [descriptor] + rows[pos:]
+
+        self.hook("registry.games", add_game)
+        if world is not None:
+            key, wid, name, gids, private = world
+            self.hook("registry.worlds", lambda rows: {**rows, key: (wid, name, tuple(gids), private)})
+        if progress is not None:
+            self.hook("registry.progress", lambda rows: rows + [tuple(progress)])
+        mods = tuple(preconvert_mods)
+        if mods:
+            self.hook("registry.preconvert", lambda rows: rows + list(mods))
 
     def add_strings(self, catalog):
         _strings.update(catalog)

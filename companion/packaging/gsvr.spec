@@ -27,7 +27,8 @@ if _miss:
 JVM_FILES = sorted(f for f in os.listdir(os.path.join(TOOLS, "jvm")) if f.endswith(".py") and not f.startswith("test_"))
 COMPANION_MODULES = ["companion", "gui", "updater", "runtime", "version", "builder", "models", "prebuilt", "games", "steam",
                      "vdf", "logwatch", "selftest_update", "war3", "mapshare", "csshare", "plugins", "cachedir", "buildsched", "gamekeys", "rose", "rosefind", "rosebuild", "ro", "rofind",
-                     "rose_conv_stub", "ro_conv_stub", "modules", "ed25519", "hostinfo", "i18n", "i18n_catalog", "i18n_catalog_worlds", "firstrun", "firstrun_ui", "ui_theme", "gui_sim", "tray", "updsched", "worlds", "saveio", "hl_sav"]    # --selftest runs one stub ROSE build in a child (gsvr-cli --run-rose-build)
+                     "rose_conv_stub", "ro_conv_stub", "modules", "ed25519", "hostinfo", "i18n", "i18n_catalog", "i18n_catalog_worlds", "firstrun", "firstrun_ui", "ui_theme", "gui_sim", "tray", "updsched", "worlds", "saveio", "hl_sav",
+                     "vendor", "vendor.pack_sdk", "vendor.pack_sdk.layouts", "vendor.pack_sdk.nfs", "vendor.pack_sdk.unitytex"]    # --selftest runs one stub ROSE build in a child (gsvr-cli --run-rose-build)
 # w3pack.py decodes BLP (JPEG inside) with Pillow; the tools run via runpy, so PyInstaller must be told
 PILLOW_MODULES = ["PIL", "PIL.Image", "PIL.ImageChops", "PIL.JpegImagePlugin", "PIL.BlpImagePlugin",
                   "PIL.ImageFont", "PIL.ImageDraw", "PIL.TgaImagePlugin", "PIL.PngImagePlugin"]   # HUD / menu fonts, previews
@@ -91,6 +92,13 @@ if os.path.isdir(_pm):
                     continue
                 _src = os.path.join(_dp, _f)
                 PLUGIN_DATAS.append((_src, os.path.join("private_modules", os.path.relpath(_dp, _pm))))
+# UE Viewer (umodel, MIT) for the UT2004 skeletal meshes (weapon viewmodels, bot characters): _internal/tools/umodel/{umodel.exe,SDL2.dll,LICENSE.txt}.
+# Staged by companion/packaging/stage_umodel.sh into <repo>/tools/umodel (git-ignored). A Windows build without it made the 2026-12-06 UT2004 packs fall back
+# to placeholders (54 prefabs, no bots / viewmodels) - so a Windows build fails here unless GSVR_ALLOW_NO_UMODEL=1.
+UMODEL_DIR = os.path.join(TOOLS, "umodel")
+UMODEL_DATAS = [(os.path.join(UMODEL_DIR, f), "tools/umodel") for f in ("umodel.exe", "SDL2.dll", "LICENSE.txt") if os.path.isfile(os.path.join(UMODEL_DIR, f))]
+if sys.platform == "win32" and not any(os.path.basename(d[0]) == "umodel.exe" for d in UMODEL_DATAS) and not os.environ.get("GSVR_ALLOW_NO_UMODEL"):
+    raise SystemExit("gsvr.spec: tools/umodel/umodel.exe missing (run companion/packaging/stage_umodel.sh) - UT2004 packs would have no weapon / bot models")
 ICON = os.path.join(SPEC_DIR, "gsvr.ico")                # optional: drop a gsvr.ico here
 icon = ICON if os.path.isfile(ICON) else None
 
@@ -101,7 +109,7 @@ a = Analysis(
     datas=[(os.path.join(TOOLS, f), "tools") for f in TOOL_FILES] + [(os.path.join(TOOLS, "jvm", f), "tools/jvm")
                                                                     for f in JVM_FILES]
           + [(os.path.join(TOOLS, f), "tools") for f in ("nfsu2_SOURCE.txt",) if os.path.isfile(os.path.join(TOOLS, f))]   # cache key of the nfsu2 packs (nfsu2.source_version)
-          + PLUGIN_DATAS
+          + PLUGIN_DATAS + UMODEL_DATAS
           + [(os.path.join(COMP, "README.md"), ".")] + ROSE_DATA + UNITY_DATAS + UNITY_PROFILES + ([(ICON, ".")] if icon else []),   # gsvr.ico: tray + window icon at runtime (ui_theme.icon_path)
     hiddenimports=COMPANION_MODULES + [os.path.splitext(f)[0] for f in TOOL_FILES]
                   + ["jvm"] + ["jvm." + os.path.splitext(f)[0] for f in JVM_FILES if f != "__init__.py"] + ["tkinter", "tkinter.ttk",

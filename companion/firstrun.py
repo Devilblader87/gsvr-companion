@@ -17,6 +17,7 @@ import rofind
 import rosefind
 import plugins
 import steam
+import gamereg
 import worlds
 from i18n import tr
 
@@ -429,21 +430,34 @@ def _int(st, key, default=-1):
         return default
 
 
-def world_rows(entries, st, running):
-    """-> [row] one per world in WORLD_ORDER. row = {key, world_id, name, light (green|yellow|red|grey), state, hint, help (catalog key
-    or ""), can_open, url}. entries = detect() result, st = status.json or None, running = companion process alive."""
+def world_rows(entries, st, running, local_games=None):
+    """-> [row] one per world of gamereg.worlds_of() (every world the app knows, so a game can not be missing here). row = {key, world_id,
+    name, light (green|yellow|red|grey), state, hint, help (catalog key or ""), can_open, url, private}. entries = detect() result,
+    st = status.json or None, running = companion process alive. A game counts as found when its detect() entry OR its registry install
+    (gamereg.install_of: Unity games, NFSU2, UT2004, plug-in games) is found."""
     rb = (st or {}).get("rose_build") if st else None
     build = [j for j in ((st or {}).get("build") or ()) if isinstance(j, dict)]
     out = []
-    for key in worlds.WORLD_ORDER:
-        wid, _n, gids = worlds.WORLDS[key]
+    for key, wid, wname, gids, private in gamereg.worlds_of():
+        rg = gamereg.games_of_world(key)
         es = [e for e in entries if e["id"] in gids]
         found = [e for e in es if e.get("found")]
-        row = {"key": key, "world_id": wid, "name": tr("w.name." + key), "light": "grey", "state": "", "hint": "", "help": "",
-               "can_open": False, "url": worlds.launch_url(wid), "can_rebuild": False, "rebuild": ""}
-        if not found:
+        reg_found = [g for g in rg if gamereg.install_of(g, st, local_games)[0]]
+        name = tr("w.name." + key)
+        if name == "w.name." + key:
+            name = wname
+        row = {"key": key, "world_id": wid, "name": name, "light": "grey", "state": "", "hint": "", "help": "",
+               "can_open": False, "url": worlds.launch_url(wid) if wid else "", "can_rebuild": False, "rebuild": "", "private": private}
+        gids_all = list(gids) + [g.id for g in rg]
+        if not found and not reg_found:
             gid = gids[0]
-            row.update(light="red", state=tr("ws.notfound"), hint=not_found_text(gid), help=help_key_not_found(gid))
+            if key in ("rose", "ro", "war3", "hl", "cs") or any(plugins.game(i) is not None for i in gids):
+                hint, help_k = not_found_text(gid), help_key_not_found(gid)
+            else:
+                hint, help_k = tr("wh.notfound_game", game=(rg[0].name if rg else gid)), ""
+            row.update(light="red", state=tr("ws.notfound"), hint=hint, help=help_k)
+        elif not wid:
+            row.update(light="grey", state=tr("ws.noworld"), hint=tr("wh.noworld"))
         elif not running or st is None:
             row.update(light="grey", state=tr("ws.stopped"), hint=tr("wh.stopped"), help="help.stopped", can_open=True)
         elif key in ("rose", "ro"):                      # ROSE / Ragnarok Online: the world needs its built packs (rose_build / ro_build)
@@ -463,7 +477,7 @@ def world_rows(entries, st, running):
             else:
                 row.update(light="green", state=tr("ws.ready"), hint=tr("wh.ready"), can_open=True)
         else:
-            mine = [j for j in build if j.get("mod") in gids]
+            mine = [j for j in build if j.get("mod") in gids_all or gamereg.game_of_spec(j.get("mod")) in [g.id for g in rg]]
             if mine:
                 try:
                     pct = int(min(int(j.get("pct", 0)) for j in mine))
@@ -477,6 +491,13 @@ def world_rows(entries, st, running):
                         hint = g.progress_hint(st)
                         if hint:
                             row.update(hint=hint)
+        if row["can_open"] and row["hint"] in (tr("wh.ready"), tr("wh.building")) and found + reg_found:     # pre-converted: say how much is prepared
+            vs = [v for v in gamereg.view(st, local_games, None, running) if v["id"] in {g.id for g in rg} and v["found"]]
+            tot, rdy = sum(v["total"] for v in vs), sum(v["ready"] for v in vs)
+            if tot:
+                row["hint"] = tr("wh.all_prepared", total=tot) if rdy >= tot else tr("wh.prepared", ready=rdy, total=tot)
+        if private and row["can_open"] and not row["hint"].startswith(tr("wh.private")):
+            row["hint"] = tr("wh.private") + "  " + row["hint"]
         out.append(row)
     return out
 

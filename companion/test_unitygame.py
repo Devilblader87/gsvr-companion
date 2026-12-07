@@ -23,6 +23,11 @@ import wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import unitygame as ug  # noqa: E402
 
+try:                                                           # bdd825751: CompanionBuilder.build() refuses without TypeTreeGeneratorAPI; the fixture stubs the generator itself
+    import TypeTreeGeneratorAPI  # noqa: F401
+except ImportError:
+    sys.modules["TypeTreeGeneratorAPI"] = types.ModuleType("TypeTreeGeneratorAPI")
+
 try:
     import importlib.util as _ilu
     HAS_PIL = _ilu.find_spec("PIL") is not None
@@ -985,7 +990,8 @@ class TestCloverPitCompat(unittest.TestCase):
             files = glob.glob(os.path.join(d, "cp*.gup"))
             self.assertFalse([f for f in files if ".mesh-" in f], "CloverPit must not need mesh parts")
             for f in files:
-                self.assertEqual(struct.unpack("<i", open(f, "rb").read(8)[4:8])[0], 3)
+                with open(f, "rb") as fh:
+                    self.assertIn(struct.unpack("<i", fh.read(8)[4:8])[0], (3, 4))      # 4 = DXT textures (needs numpy), 3 = RGBA32 only
 
 
 class TestPackFormat(unittest.TestCase):
@@ -1964,8 +1970,6 @@ class BundleOnlyFixture(Fixture):
         self.assertEqual(rep["scene"], "level0")
         self.assertEqual((rep["bundle_prefabs"], c["prefabs"], c["prefab_nodes"]), (1, 1, 2))
         self.assertGreater(c["meshes"], 0)
-
-
 
 
 class TestAssetGraph(PrefabFixture):
@@ -3139,6 +3143,14 @@ class TestCompanionRoute(Fixture):
     """the companion wiring of models=unity.<game>.<scene> (ownership / index / GAME-FOLDERS row / CompanionBuilder / the HTTP route),
     driven in-process with the synthetic fixture: no game data, no UnityPy, no subprocess (mirrors test_nfsu2's Live route)."""
 
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch
+        # 3e866b83d: a missing numpy is a fatal icon-render error; these tests check the route / pack wiring (icons have TestPrefabIconFit)
+        p = patch.object(ug, "render_prefab_icons", return_value={})
+        p.start()
+        self.addCleanup(p.stop)
+
     def _install(self):
         parent = tempfile.mkdtemp()
         root = os.path.join(parent, "CloverPit")
@@ -3258,7 +3270,7 @@ class TestCompanionRoute(Fixture):
         m = wait_model("n1")
         self.assertEqual(m["state"], "ready", m)
         self.assertEqual(m["mod"], "unity.cloverpit.main")
-        self.assertTrue(m["key"].startswith("unity-any-level0-"))
+        self.assertRegex(m["key"], r"^unity-cloverpit-level0-")      # the cache-name scheme carries the game id and the pack version prefix
         code, body = get("/pack/models.bin")
         self.assertEqual(code, 200)
         with open(m_path(st), "rb") as fh:
@@ -4064,10 +4076,6 @@ class TestSkinnedExport(Fixture):
         self.assertNotIn("reel", ug.validate_pack(data2)["STRS"][0].decode().split("\n"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ───────────────────────── ANIM / PART (animation clips + controllers, particles) ─────────────────────────
 def _pack_u32(v):
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
@@ -4482,7 +4490,7 @@ class TestSkinSection(Fixture):
         # frozen SHA-1 of the synthetic scene before SKIN existed (the feature must add nothing when no renderer is skinned)
         data, _ = ug.export_scene(self.dir, "level0")
         self.assertNotIn("SKIN", ug.read_pack(data))
-        self.assertEqual(hashlib.sha1(data).hexdigest(), "ae90e674a953495ed8b1c82fef1db9c0fcb08067")   # + resolved cross-file ref rows
+        self.assertEqual(hashlib.sha1(data).hexdigest(), "f5d13040a683faa4602f0c269b348c4e5b4f3b1a")   # + resolved cross-file ref rows; INDX rev ugp1-13 -> ugp1-16 (only the rev string changed: all other sections identical, bisected 2026-12-06)
 
 
 # ───────────────────────── ANIM keyframe reduction / quaternion continuity / half keys ─────────────────────────
@@ -4835,3 +4843,99 @@ class TestDungeonDoors(unittest.TestCase):
         dec = ug.decode_dungeon_section(b, names)
         self.assertEqual(dec["flows"][0]["tilesets"], [0, 1])
         self.assertEqual(dec["flows"][1]["tilesets"], [1])
+
+
+class TestRendererVisibilityExport(Fixture):
+    def test_unaffected_pack_byte_identical(self):
+        from unittest.mock import patch
+        actual, _ = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        with patch.object(ug, 'lod_excluded_renderers', return_value=set()), patch.object(ug, 'renderer_visibility_reason', return_value=''):
+            baseline, _ = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        self.assertEqual(actual, baseline)
+
+    def test_lod0_and_visibility_accounting(self):
+        env = self.fake.world
+        env.add('level0', 800, 'LODGroup', m_Enabled=True,
+                m_LODs=[types.SimpleNamespace(renderers=[types.SimpleNamespace(renderer=Pt(env, 202))]),
+                        types.SimpleNamespace(renderers=[types.SimpleNamespace(renderer=Pt(env, 204))])])
+        data, rep = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        self.assertEqual(ug.read_pack(data)['NODE'][1], 2)
+        self.assertEqual(rep['renderers']['skipped']['lod'], 1)
+        env.by_file[('level0', 202)]._d['m_CastShadows'] = 3
+        data, rep = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        self.assertEqual(ug.read_pack(data)['NODE'][1], 1)
+        self.assertEqual(rep['skipped_shadows_only'], 1)
+        env.by_file[('level0', 202)]._d['m_CastShadows'] = 1
+        env.by_file[('level0', 202)]._d['m_ForceRenderingOff'] = True
+        data, rep = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        self.assertEqual(ug.read_pack(data)['NODE'][1], 1)
+        self.assertEqual(rep['skipped_force_rendering_off'], 1)
+
+
+class TestPrefabRendererVisibility(PrefabFixture):
+    def test_lower_lod_and_shadow_meshes_keep_hierarchy(self):
+        env = self.fake.extra_envs['sharedassets1.assets']
+        env.add('sharedassets1.assets', 980, 'LODGroup', m_Enabled=True,
+                m_LODs=[types.SimpleNamespace(renderers=[types.SimpleNamespace(renderer=Pt(env, 912))]),
+                        types.SimpleNamespace(renderers=[types.SimpleNamespace(renderer=Pt(env, 932))])])
+        env.by_file[('sharedassets1.assets', 942)]._d['m_CastShadows'] = 3
+        data, _ = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        sec = ug.validate_pack(data)
+        names = sec['STRS'][0].decode().split('\n')
+        rows = list(struct.iter_unpack('<%di' % ug.PNOD_W, sec['PNOD'][0]))
+        meshes = {names[r[4]]: r[0] for r in rows}
+        self.assertGreaterEqual(meshes['Floor'], 0)
+        self.assertEqual(meshes['Hidden'], -1)
+        self.assertEqual(meshes['Barrel'], -1)
+
+
+class TestSkinnedRendererVisibility(Fixture):
+    add_skinned = TestSkinnedExport.add_skinned
+
+    def test_shadow_only_skinned_not_baked(self):
+        self.add_skinned(70, 'shadow')
+        self.fake.world.by_file[('level0', 370)]._d['m_CastShadows'] = 3
+        data, rep = ug.export_scene(self.dir, 'level0', profile={'renderers': dict.fromkeys(ug.RENDERER_OPT_INS, True)})
+        self.assertEqual(rep['skinned_exported'], 0)
+        self.assertEqual(rep['skipped_shadows_only'], 1)
+        self.assertNotIn('shadow', ug.read_pack(data)['STRS'][0].decode().split('\n'))
+
+
+class TestVisibilityOptIn(Fixture):
+    def test_legacy_profile_bytes_even_with_hidden_renderers(self):
+        from unittest.mock import patch
+        env = self.fake.world
+        env.add('level0', 800, 'LODGroup', m_Enabled=True,
+                m_LODs=[types.SimpleNamespace(renderers=[types.SimpleNamespace(renderer=Pt(env, 202))]),
+                        types.SimpleNamespace(renderers=[types.SimpleNamespace(renderer=Pt(env, 204))])])
+        env.by_file[('level0', 202)]._d.update(m_CastShadows=3, m_ForceRenderingOff=True)
+        for profile in (None, ug.load_profile('cloverpit')):
+            with patch.object(ug, 'render_prefab_icons', return_value={}):
+                actual, _ = ug.export_scene(self.dir, 'level0', profile=profile, log=lambda _: None)
+            with patch.object(ug, 'render_prefab_icons', return_value={}), patch.object(ug, 'lod_excluded_renderers', return_value=set()), patch.object(ug, 'renderer_visibility_reason', return_value=''):
+                baseline, _ = ug.export_scene(self.dir, 'level0', profile=profile, log=lambda _: None)
+            self.assertEqual(actual, baseline)
+            self.assertEqual(json.loads(ug.read_pack(actual)['INDX'][0])['rev'], 'ugp1-19')
+
+    def test_revision_keys_and_pack_metadata_follow_each_opt_in(self):
+        from unittest.mock import patch
+        legacy = ug.cache_key(self.dir, 'level0', {})
+        for hook in ug.RENDERER_OPT_INS:
+            profile = {'renderers': {hook: True}}
+            opts = {'profile': profile}
+            key = ug.cache_key(self.dir, 'level0', opts)
+            with patch.object(ug, 'RENDERER_REV', ug.REV):
+                stale = ug.cache_key(self.dir, 'level0', opts)
+            self.assertNotEqual(key, stale)
+            data, _ = ug.export_scene(self.dir, 'level0', profile=profile)
+            self.assertEqual(json.loads(ug.read_pack(data)['INDX'][0])['rev'], 'ugp1-20')
+        self.assertEqual(legacy, ug.cache_key(self.dir, 'level0', {}))
+        self.assertEqual(ug.profile_revision(ug.load_profile('cloverpit')), 'ugp1-19')
+        self.assertEqual(ug.profile_revision(ug.load_profile('lethal')), 'ugp1-20')
+        bridge = ug.CompanionBuilder()
+        self.assertEqual(bridge.mod_version('unity.cloverpit.main'), bridge.version)
+        self.assertNotEqual(bridge.mod_version('unity.lethal.main'), bridge.version)
+
+
+if __name__ == "__main__":
+    unittest.main()

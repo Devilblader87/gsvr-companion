@@ -11,6 +11,7 @@ K_SUN = 2.2
 AMBIENT_MIN = 0.14       # never pitch black
 LE_NONINCIDENCE = 13
 LE_SUNLIGHT = 19
+SUN_SHADOW_EPSILON_UU = 1.0  # fixed fallback bias; exact UnrealEd ray tolerance is not documented here
 RANGE_UU = 25.0          # LightRadius -> uu
 
 
@@ -45,9 +46,17 @@ class Occluder:
                     for iz in range(int(math.floor(lo[2] / c)), int(math.floor(hi[2] / c)) + 1):
                         self.grid.setdefault((ix, iy, iz), []).append(ti)
 
-    def blocked(self, p, q):
+    def blocked(self, p, q, epsilon_uu=None):
+        """Optional endpoint tolerance in uu; default retains legacy point-light bias."""
         c = self.cell
         dx, dy, dz = q[0] - p[0], q[1] - p[1], q[2] - p[2]
+        t_min, t_max = 0.002, 0.998
+        if epsilon_uu is not None:
+            length = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if length <= 2.0 * epsilon_uu:
+                return False
+            t_min = epsilon_uu / length
+            t_max = 1.0 - t_min
         grid, tris = self.grid, self.tris
         ix, iy, iz = int(math.floor(p[0] / c)), int(math.floor(p[1] / c)), int(math.floor(p[2] / c))
         ex, ey, ez = int(math.floor(q[0] / c)), int(math.floor(q[1] / c)), int(math.floor(q[2] / c))
@@ -81,7 +90,7 @@ class Occluder:
                     if v < 0.0 or u + v > 1.0:
                         continue
                     t = (e2x * qx + e2y * qy + e2z * qz) * inv
-                    if 0.002 < t < 0.998:
+                    if t_min < t < t_max:
                         return True
             if ix == ex and iy == ey and iz == ez:
                 return False
@@ -187,7 +196,7 @@ class Lighter:
             w = (n[0] * s["to"][0] + n[1] * s["to"][1] + n[2] * s["to"][2]) if n else 0.5
             if w > 0.0:
                 far = (o[0] + s["to"][0] * 40000.0, o[1] + s["to"][1] * 40000.0, o[2] + s["to"][2] * 40000.0)
-                if not (occ is not None and occ.blocked(o, far)):
+                if not (occ is not None and occ.blocked(o, far, epsilon_uu=SUN_SHADOW_EPSILON_UU)):
                     e = s["k"] * w
                     c = s["rgb"]
                     r += c[0] * e; g += c[1] * e; b += c[2] * e

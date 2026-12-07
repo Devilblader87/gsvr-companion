@@ -79,15 +79,19 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
  TMNT  tune pack only: f32 x 8: [0..2] spoiler mount (Unity, car-model local, the origin of the car pack's body), [3] the car's stock tyre radius (m),
        [4..7] 0 (HEURISTIC mount: rear edge of the body, top of the trunk lid there; the game's per-car attach points are not decoded yet)
  PHYS  car only, f32 x PHYS_COUNT (indices P_* below; values from GLOBALB.BUN chunk 0x34600, docs/formats.md)
+ MPHY  v2 (nfsu2pack-17): --mphy-v2 / mphy=2 adds the 269-float version with Drift curves; v1 output below is unchanged.
+ MPHY  car only, ADDITIVE + NEGOTIATED (nfsu2pack-16, nfsu2-mode-physics; only with `build car <id> --mphy`, which the companion passes when the request line carries mphy=1; older loaders skip the tag): f32 x nfsu2_physics.MPHY_COUNT = the race-type handling adjustments of
+       the player's own SPEED2.EXE (Drift / Street X / Drag tables, bank thresholds, shift reward, wheel-force caps) + the car's drive selector; see nfsu2_physics.py.
+       Absent when the install's SPEED2.EXE is not the supported build: the world then keeps its shared handling.
  PATH  track only, nodes x f32 4: x, y, z (Unity, recentred), cumulative distance (m)       count = nodes
  TRAK  track only, f32 16: [0..2] start xyz [3] start yaw (rad, Unity: 0 = +z, + = right) [4] lap length [5] start line distance along PATH
        [6..8] recentre offset (NFS world x, y, z) [9] node count [10] quads used [11] objects used [12..15] 0
 """
 import array, hashlib, json, math, os, struct, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls    # noqa: E402
+import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls, nfsu2_physics    # noqa: E402
 
-VERSION = "nfsu2pack-14"       # 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
+VERSION = "nfsu2pack-17"       # 17: negotiated MPHY v2 Drift curves (--mphy-v2); v1 and plain packs unchanged. 16: car packs carry the additive MPHY section (per-race-type handling adjustments extracted from the player's own SPEED2.EXE, nfsu2-mode-physics; no change to any existing section); 15: room: the rims (PLATFORMBASE) of the unused DISC02 / DISC03 are not emitted (stray collidable pedestals beside the turntable); 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
@@ -779,11 +783,16 @@ def ride_lift(body_parts_, mounts):
     return max(0.0, sum(m['radius'] - m['pos'][2] for m in mounts) / len(mounts))
 
 
-def build_car(root, cid, paint=(200, 20, 30), vinyl=None):
+def build_car(root, cid, paint=(200, 20, 30), vinyl=None, mphy=False):
     car = cid.upper()
     items, _m = carparts.build(root, car, paint)
     rec = carparts.phys_record(root, car)
     P, order = phys_values(rec)
+    mphy_vals = None      # nfsu2pack-16: per-race-type handling from the player's own SPEED2.EXE, ONLY when the request negotiates it (--mphy; default off = the pack of every older request is byte-identical)
+    if mphy:
+        try:
+            with open(find_dir(root, 'SPEED2.EXE'), 'rb') as fh: mphy_vals = nfsu2_physics.mphy_values(fh.read(), struct.unpack_from('<f', rec, 0x2D0)[0], version=2 if mphy == 2 else 1)
+        except (OSError, FileNotFoundError, struct.error): mphy_vals = None
     lift = ride_lift([p for p, r in items if r == 'body'], order)       # carfix4: body (not wheels / brakes) rides this high above the tyre ground plane
     for i, m in enumerate(order): P[P_WHEEL + i * 4 + 1] = m['radius'] - lift       # y slot = hub height in the BODY frame (the world lifts cockpit / cut box by radius - y)
     g = Geo()
@@ -854,7 +863,7 @@ def build_car(root, cid, paint=(200, 20, 30), vinyl=None):
     except (OSError, FileNotFoundError, KeyError, struct.error, IndexError):
         pl = None; pm = None
     dec = sum(m[3] for m in g.meshes if m[4] == ROLE_DECAL) // 3
-    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'name': name, 'hud': hud, 'paints': pl, 'pntm': pm, 'catl': catl, 'shdw': shd,
+    return {'kind': KIND_CAR, 'geo': g, 'phys': P, 'mphy': mphy_vals, 'name': name, 'hud': hud, 'paints': pl, 'pntm': pm, 'catl': catl, 'shdw': shd,
             'stats': {'tris': len(g.idx) // 3, 'wheels': len(order), 'hud': len(hud[3]) if hud else 0, 'paints': len(pl[0]) if pl else 0,
                       'car_textures': len(texs), 'car_atlas': ('%dx%d' % catl[:2]) if catl else None, 'decal_tris': dec,
                       'skin': cartex.SKIN in texs, 'plate': pl_item is not None, 'shadow': ('%dx%d' % (shd['w'], shd['h'])) if shd else None,
@@ -1300,6 +1309,39 @@ def texture_set(packs, keys, max_px, stage, classes=None):
     return out, skip
 
 
+def room_only_disc01_rim(p, parts):
+    """nfs-lobby-polish: the room BIN holds three turntable discs (DISC01..03, 120 deg apart) and ONE PLATFORMBASE part with a rim (dark ring, 0.2 m high)
+    round each of them. Only DISC01 is emitted (the car stands there), so the rims of DISC02 / DISC03 stayed behind as stray collidable curved strips
+    left and right of the turntable. Triangles of PLATFORMBASE nearer to another disc than to DISC01 are dropped (every other part is returned as is)."""
+    if p['name'] != 'PLATFORMBASE': return p
+    cen = {}
+    for q in parts:
+        if q['name'].startswith('DISC') and q['verts']:
+            xs = [v[0] for v in q['verts']]; ys = [v[1] for v in q['verts']]
+            cen[q['name']] = ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0)
+    if 'DISC01' not in cen or len(cen) < 2: return p
+    V, ix = p['verts'], p['idx']
+    keep = [True] * len(ix)
+    for t in range(0, len(ix) - 2, 3):
+        tri = [V[k] for k in ix[t:t + 3] if k < len(V)]
+        if len(tri) < 3: continue
+        cx = sum(v[0] for v in tri) / 3.0; cy = sum(v[1] for v in tri) / 3.0
+        near = min(cen, key=lambda n: (cx - cen[n][0]) ** 2 + (cy - cen[n][1]) ** 2)
+        if near != 'DISC01': keep[t] = keep[t + 1] = keep[t + 2] = False
+    if all(keep): return p
+    newix = []; pos = {}
+    for t in range(len(ix)):
+        pos[t] = len(newix)
+        if keep[t]: newix.append(ix[t])
+    pos[len(ix)] = len(newix)
+    subs = []
+    for cnt, texi, mat, start in p['subs']:
+        end = min(start + cnt, len(ix)); st = pos.get(start, len(newix))
+        subs.append((pos[end] - st, texi, mat, st))
+    q = dict(p); q['idx'] = newix; q['subs'] = subs
+    return q
+
+
 def build_room(root, rid, max_px=256):
     fn = next((f for f in os.listdir(find_dir(root, 'FRONTEND', 'PLATFORMS')) if f.lower() == rid + '.bin'), None)
     if fn is None: raise FileNotFoundError(rid)
@@ -1313,6 +1355,7 @@ def build_room(root, rid, max_px=256):
     g = Geo()
     disc = [p for p in parts if p['name'] == 'DISC01']
     rest = [p for p in parts if not p['name'].startswith('DISC')]
+    rest = [room_only_disc01_rim(p, parts) for p in rest]
     emit_world_parts(g, rest, rects, skip, ROLE_WORLD, classes=cls)
     emit_world_parts(g, disc, rects, skip, ROLE_TURNTABLE, classes=cls)
     emit_world_parts(g, rest + disc, rects, skip, ROLE_ADD, classes=cls)
@@ -2469,6 +2512,7 @@ def encode(pk, spec):
         d = pk['shdw']
         sec.append((b'SHDW', struct.pack('<2i4f', d['w'], d['h'], d['hx'], d['hz'], d['cx'], d['cz']) + d['a'], 1))
     if 'phys' in pk: sec.append((b'PHYS', array.array('f', pk['phys']).tobytes(), len(pk['phys'])))
+    if pk.get('mphy'): sec.append((b'MPHY', array.array('f', pk['mphy']).tobytes(), len(pk['mphy'])))
     if 'path' in pk: sec.append((b'PATH', pk['path'].tobytes(), len(pk['path']) // 4))
     if 'trak' in pk: sec.append((b'TRAK', array.array('f', pk['trak']).tobytes(), 16))
     if pk.get('rspn'): sec.append((b'RSPN', pk['rspn'].tobytes(), len(pk['rspn']) // 5))
@@ -2546,6 +2590,9 @@ def decode(b):
         w, h, hx, hz, cx, cz = struct.unpack_from('<2i4f', b, o)
         if not (8 <= w <= 512 and 8 <= h <= 512) or sz != 24 + w * h or not (0.2 <= hx <= 6 and 0.2 <= hz <= 10) or abs(cx) > 3 or abs(cz) > 3: raise ValueError("SHDW size")
     if kind == KIND_CAR and secs.get('PHYS', (0, 0, 0))[2] != PHYS_COUNT: raise ValueError("car without PHYS")
+    if 'MPHY' in secs:
+        o, sz, c = secs['MPHY']; mv = struct.unpack_from('<%df' % min(c, 16), b, o) if c >= 1 else ()
+        if kind != KIND_CAR or (c, mv[0] if mv else 0) not in ((nfsu2_physics.MPHY_COUNT, 1), (nfsu2_physics.MPHY_V2_COUNT, 2)) or sz != c * 4 or any(x != x for x in struct.unpack_from('<%df' % c, b, o)): raise ValueError("MPHY size")
     for t, extra in (('MAPT', 32), ('HUDA', 0)):
         if t in secs:
             o, sz, _c = secs[t]; w, h = struct.unpack_from('<2i', b, o)
@@ -2568,6 +2615,24 @@ def decode(b):
     if kind == KIND_TRACK:
         if 'PATH' not in secs or 'TRAK' not in secs or secs['PATH'][2] < 4 or secs['PATH'][1] != secs['PATH'][2] * 16: raise ValueError("track without PATH/TRAK")
     return {'kind': kind, 'sections': secs, 'vertices': V, 'indices': I, 'meshes': M, 'size': len(b)}
+
+
+def add_mphy(b, vals):
+    """nfsu2pack-16: a plain car pack + the MPHY section (inserted after PHYS in the directory, data appended) - cheap serve-time derivation of the negotiated pack,
+    so the pre-built plain pack is never rebuilt. vals None / pack already has MPHY = the pack unchanged."""
+    d = decode(b)
+    if not vals or 'MPHY' in d['sections'] or d['kind'] != KIND_CAR: return b
+    ver, kind, n, doff = struct.unpack_from('<4i', b, 4)
+    ents = [list(struct.unpack_from('<4s3i', b, doff + 16 * i)) for i in range(n)]
+    data = array.array('f', vals).tobytes()
+    at = next((i + 1 for i, e in enumerate(ents) if e[0] == b'PHYS'), n)
+    old_end = max(e[1] + e[2] + (-e[2]) % 4 for e in ents)
+    for e in ents: e[1] += 16
+    ents.insert(at, [b'MPHY', old_end + 16, len(data), len(vals)])
+    head = bytearray(b[:32]); struct.pack_into('<i', head, 12, n + 1)
+    out = bytes(head) + b''.join(struct.pack('<4s3i', *e) for e in ents) + b[doff + 16 * n:old_end] + data + b'\0' * ((-len(data)) % 4)
+    decode(out)
+    return out
 
 
 def secs_count(b, tag):
@@ -2690,7 +2755,7 @@ def _init_caches():
     tpk.BLOB_CACHE_DIR = os.path.join(base, 'blobs') if base else None
 
 
-def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None):
+def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None, mphy=False):
     global REC
     if kind not in SPEC_KINDS or not valid_id(kind, ident): raise ValueError("bad pack spec %s.%s" % (kind, ident))
     if record and kind not in ('track', 'tile'): raise ValueError("--record-recipe supports track and tile packs only")
@@ -2728,7 +2793,7 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
         progress('write', 1, 1); print(json.dumps(st)); return st
     if vinyl and kind != 'car': raise ValueError("--vinyl applies to car packs only")
     _use_recorder(_rec)
-    if kind == 'car': pk = build_car(root, ident, paint, vinyl)
+    if kind == 'car': pk = build_car(root, ident, paint, vinyl, mphy)
     elif kind == 'tune': pk = build_tune(root, ident, paint)
     elif kind == 'room': pk = build_room(root, ident, max_px)
     else: pk = build_track(root, ident, max_px, margin)
@@ -2747,6 +2812,21 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
 def main(argv):
     if argv[:1] == ['--version']:
         print("%s-r%d" % (VERSION, PACK_REV)); return 0
+    if argv[:1] == ['mphy-add'] and len(argv) >= 3:       # mphy-add <plain.gsn> <car> --game-root <install> --out <file>: serve-time MPHY for a pre-built plain car pack
+        import argparse
+        ap = argparse.ArgumentParser(); ap.add_argument('cmd'); ap.add_argument('plain'); ap.add_argument('ident')
+        ap.add_argument('--game-root', required=True); ap.add_argument('--out', required=True)
+        ap.add_argument('--mphy-v2', action='store_true', help='include version 2 Drift assist curves (mphy=2)')
+        a = ap.parse_args(argv)
+        vals = None
+        try:
+            rec = carparts.phys_record(a.game_root, a.ident.upper())
+            with open(find_dir(a.game_root, 'SPEED2.EXE'), 'rb') as fh: vals = nfsu2_physics.mphy_values(fh.read(), struct.unpack_from('<f', rec, 0x2D0)[0], version=2 if a.mphy_v2 else 1)
+        except (OSError, FileNotFoundError, struct.error, KeyError, ValueError): vals = None
+        out = add_mphy(open(a.plain, 'rb').read(), vals)
+        tmp = a.out + '.part'
+        with open(tmp, 'wb') as fh: fh.write(out)
+        os.replace(tmp, a.out); print(json.dumps({'mphy': bool(vals), 'bytes': len(out)})); return 0
     if argv[:1] == ['check']:
         b = open(argv[1], 'rb').read()
         if b[:4] == b'GSC1':
@@ -2765,12 +2845,14 @@ def main(argv):
         ap.add_argument('--vinyl-group', type=int, default=None, help='part group to disambiguate a repeated vinyl name (USA is in 110 and 111)')
         ap.add_argument('--vinyl-colour', action='append', default=[], metavar='R,G,B', help='VINYL_COLOUR0_0 .. _3 slot (repeat up to 4x; missing slots repeat the last)')
         ap.add_argument('--record-recipe', default=None, metavar='FILE', help='T2: record the analysis decisions of this track/tile build into a GRC1 recipe')
+        ap.add_argument('--mphy-v2', action='store_true', help='include version 2 Drift assist curves (requires mphy=2 negotiation)')
+        ap.add_argument('--mphy', action='store_true', help='car pack only: add the additive MPHY section (race-type handling from the install\'s SPEED2.EXE; negotiated by the world, default off)')
         a = ap.parse_args(argv)
         vin = None
         if a.vinyl:
             try: vin = {'id': a.vinyl, 'group': a.vinyl_group, 'colours': vinyls.parse_colours(a.vinyl_colour)}
             except ValueError as e: ap.error(str(e))
-        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe)
+        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe, 2 if a.mphy_v2 else a.mphy)
         return 0
     print(__doc__); return 2
 

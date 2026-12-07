@@ -276,6 +276,31 @@ class Installs(unittest.TestCase):
         self.assertFalse(nfsu2.ownership([root])[nfsu2.MOD]["allowed"])
 
 
+class RoomRims(unittest.TestCase):
+    """nfs-lobby-polish: the rims of the unused discs DISC02 / DISC03 are not in the room pack (stray collidable strips beside the turntable)"""
+
+    def test_only_disc01_rim_kept(self):
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+
+        def disc(name, cx, cy):
+            return {"name": name, "verts": [(cx - 3, cy - 3, 0.1), (cx + 3, cy + 3, 0.1)], "idx": [0, 1, 0], "subs": [(3, 0, 0, 0)]}
+        # one PLATFORMBASE part, 3 triangles per rim: near DISC01 (0, 5), DISC02 (5, -3), DISC03 (-5, -3); a ring triangle sits 3 m from its centre
+        vs, ix = [], []
+        for cx, cy in ((0, 5), (5, -3), (-5, -3)):
+            b = len(vs)
+            vs += [(cx + 3, cy, 0.2), (cx, cy + 3, 0.2), (cx - 3, cy, 0.2)]
+            ix += [b, b + 1, b + 2]
+        base = {"name": "PLATFORMBASE", "verts": vs, "idx": ix, "subs": [(9, 0, 0, 0)]}
+        parts = [disc("DISC01", 0, 5), disc("DISC02", 5, -3), disc("DISC03", -5, -3), base]
+        out = N.room_only_disc01_rim(base, parts)
+        self.assertEqual(out["idx"], [0, 1, 2])
+        self.assertEqual(out["subs"], [(3, 0, 0, 0)])
+        wall = {"name": "BACKDROP", "verts": vs, "idx": ix, "subs": [(9, 0, 0, 0)]}
+        self.assertIs(N.room_only_disc01_rim(wall, parts), wall)                       # other parts untouched
+        self.assertIs(N.room_only_disc01_rim(base, [disc("DISC01", 0, 5), base]), base)  # a room with one disc keeps its base
+
+
 class Packs(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="nfsu2conv")
@@ -477,6 +502,52 @@ class Packs(unittest.TestCase):
         self.assertTrue(b.build(os.path.join(self.d, "cache"), "nfsu2.car.test", root, log=NOLOG)["cached"])
         with self.assertRaises(RuntimeError):            # not in this install: refused before the converter
             b.build(os.path.join(self.d, "cache"), "nfsu2.car.rx7", root, log=NOLOG)
+
+    def test_mphy_negotiation(self):
+        """nfsu2pack-16: the MPHY section only for a request that negotiated it (mphy=1); every other request builds the old pack with the old cache key"""
+        root = synth_install(os.path.join(self.d, "NFSU2"))
+        src = os.path.join(self.d, "p.gsn")
+        with open(src, "wb") as fh:
+            fh.write(tiny_pack())
+        conv = os.path.join(self.d, "fake.py")
+        with open(conv, "w") as fh:
+            fh.write("import shutil, sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[-1])\n"
+                     % (os.path.join(self.d, "argv.log"), src))
+        b = nfsu2.PackBuilder(converter=conv, frozen=False, python=sys.executable)
+        cache = os.path.join(self.d, "cache")
+        old = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
+        nfsu2.REQUEST.update({"mphy": True})
+        try:
+            new = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
+            nfsu2.REQUEST.update({"mphy": 2})
+            v2 = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
+        finally:
+            nfsu2.REQUEST.clear()
+        self.assertNotEqual(old["key"], new["key"])
+        self.assertTrue(new["key"].endswith("-m") and not old["key"].endswith("-m"))
+        lines = open(os.path.join(self.d, "argv.log")).read().splitlines()
+        self.assertEqual(len(lines), 3)  # one plain build, two cheap derivations
+        self.assertTrue(v2["key"].endswith("-m2"))
+        self.assertNotEqual(v2["key"], new["key"])
+        self.assertNotIn("mphy-add", lines[0])
+        self.assertIn("mphy-add", lines[1])
+        self.assertIn("mphy-add", lines[2])
+        self.assertNotIn("--mphy-v2", lines[1])
+        self.assertIn("--mphy-v2", lines[2])
+        for version, expected in ((1, new), (2, v2)):
+            nfsu2.REQUEST.update({"mphy": version})
+            try:
+                hit = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
+                self.assertTrue(hit["cached"])
+                self.assertEqual(hit["path"], expected["path"])
+            finally:
+                nfsu2.REQUEST.clear()
+        self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 3)
+        self.assertTrue(b.build(cache, "nfsu2.car.test", root, log=NOLOG)["cached"])        # the old request is still its own (cached) pack
+        self.assertEqual(old["path"], b.build(cache, "nfsu2.car.test", root, log=NOLOG)["path"])
+        self.assertEqual([r for r, _s, _m in nfsu2.input_files(root, "car", "test")].count("SPEED2.EXE"), 0)
+        self.assertEqual([r for r, _s, _m in nfsu2.input_files(root, "car", "test", True)].count("SPEED2.EXE"), 1)
+        self.assertEqual([r for r, _s, _m in nfsu2.input_files(root, "tune", "test", True)].count("SPEED2.EXE"), 0)
 
     def test_cache_and_prune(self):
         root = synth_install(os.path.join(self.d, "NFSU2"))

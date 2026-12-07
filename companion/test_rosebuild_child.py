@@ -385,8 +385,8 @@ class GuiPoll(unittest.TestCase):
         base = {"app": "gsvr-companion", "port": 1, "ownership": {}}
         st = dict(base, rose_build=rb, rose={"state": "idle", "all_ready": True}, _rose_state={"install": "/Users/x/ROSE"})
         rows = dict(gui.status_rows(st))
-        self.assertEqual(rows["ROSE Online"], "found: /Users/x/ROSE — all zones ready")
-        self.assertEqual([r[0] for r in gui.status_rows(st)][:4], ["Companion", "Port", "Games found", "ROSE Online"])
+        self.assertIn("ROSE Online: found: /Users/x/ROSE — all zones ready", rows["ROSE Online"])     # one uniform block per game (gamereg); the ROSE build line stays in it
+        self.assertEqual([r[0] for r in gui.status_rows(st)][:4], ["Companion", "Port", "VRChat world", "Note"])
         rb2 = dict(rb, current={"name": "luxemtower", "progress": 0.22, "eta_s": 40}, queue=["zant"],
                    packs=dict(packs, luxemtower={"state": "stale"}))
         t = gui.rose_status_text(dict(base, rose_build=rb2, rose={"state": "idle", "all_ready": False}))
@@ -400,7 +400,7 @@ class GuiPoll(unittest.TestCase):
         self.assertEqual(t, "folder not found - set it in the Games tab")
         t = gui.rose_status_text(dict(base, rose_build=dict(rb, install_ok=False, install_reason="no data.idx"), rose={}))
         self.assertTrue(t.startswith("folder not usable: <home>/ROSE (no data.idx)"), t)
-        self.assertNotIn("ROSE Online", dict(gui.status_rows(base)))   # an old companion without ROSE: no line
+        self.assertEqual(dict(gui.status_rows(base))["ROSE Online"], "Installation: not found")   # an old companion without ROSE: listed, but no ROSE build line
 
 
 def _live_companion(work, extra_env):

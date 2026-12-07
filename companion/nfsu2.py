@@ -35,7 +35,7 @@ An install is found, in this order:
   1. explicit roots (--nfsu2-root, also a folder the player chose), source "manual"
   2. the Windows registry keys of the EA installer (HKLM [WOW6432Node\\]EA GAMES\\Need for Speed Underground 2: "Install Dir"), source "registry"
   3. the default folder <Program Files (x86)>\\EA GAMES\\Need for Speed Underground 2 (and Program Files), source "default"
-Nothing is copied or executed: the converter reads the files in place (never SPEED2.EXE), the packs go to the companion cache.
+Nothing is copied or executed: the converter reads the files in place (SPEED2.EXE only for the negotiated MPHY numbers, nfsu2pack-16), the packs go to the companion cache.
 """
 import array, hashlib, json, os, re, shlex, struct, subprocess, sys, threading, time
 
@@ -56,9 +56,9 @@ DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
 SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile|events|art|music|career)\.([a-z0-9_]{1,16})$")
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
-PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.gsn$")
+PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?\.gsn$")
 # prune sees the music .gsm packs too (PACK_FILE is the .gsn catalogue / converter check)
-CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*)\.(?:gsn|gsm)$")
+CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?\.(?:gsn|gsm)$")
 CACHE_FILE_LOOSE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-.*\.(?:gsn|gsm)$")
 BATCH_MAX = 90 * 1024 * 1024               # one GSB1 box (models=a,b,c) stays under VRChat's ~100 MB string download
 BATCH_PARTS = 24
@@ -346,6 +346,25 @@ def build_index(own):
     return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "rooms": rooms_in(root), "tracks": tracks_in(root), "sounds": sounds_in(root), "art": arts_in(root), "music": music_in(root)}}
 
 
+# per-request negotiation flags of the models job being built (set by companion.State.models_worker around run_job, one job at a time; nothing else sets them)
+class _RequestFlags(threading.local):
+    """thread-local: the live models worker sets them around its job; a pre-build / warm thread never sees them (it builds the plain pack)."""
+    def __init__(self):
+        self.d = {}
+
+    def get(self, k, default=None):
+        return self.d.get(k, default)
+
+    def update(self, other):
+        self.d.update(other)
+
+    def clear(self):
+        self.d.clear()
+
+
+REQUEST = _RequestFlags()
+
+
 def parse_spec(mod):
     """'nfsu2.car.350z' -> ('car', '350z'); anything else -> RuntimeError (the request text is untrusted)."""
     m = SPEC.match((mod or "").lower())
@@ -579,7 +598,7 @@ class TilePrebuild:
                 "queued": len(self.queue), "current": self.current or "", "cap": self.max_tiles}
 
 
-def input_files(root, kind, ident):
+def input_files(root, kind, ident, mphy=False):
     """files the converter reads for one pack (cache key) -> [(rel, size, mtime)]; RuntimeError when the pack's own file is missing."""
     if kind == "sound":                                  # whole SOUND/<folder>s of the set: size + mtime of every .abk in them (cheap, no GLOBALB needed)
         sd = ci_path(root, "SOUND")
@@ -613,6 +632,8 @@ def input_files(root, kind, ident):
     elif kind == "car":
         main = ("CARS", ident, "GEOMETRY.BIN")
         want += [("GLOBAL", "InGameRace.bun"), ("GLOBAL", "InGameCommon.bun"), ("GLOBAL", "HUD_CustomTextures_00.bin")]   # HUD atlas (optional)
+        if mphy:
+            want += [("SPEED2.EXE",)]                     # nfsu2pack-16: the negotiated MPHY section (race-type handling) is read from the player's own executable
     elif kind == "room":
         main = ("FRONTEND", "PLATFORMS", ident + ".bin")
     elif kind == "career":                                           # career tables: GLOBALB only (names, prices, rules)
@@ -905,10 +926,11 @@ class PackBuilder:
         """(key, final path) of a pack spec for the CURRENT input files + converter version (the same key build() uses); a cheap stat-only
         check, so a background pre-build can skip packs that are already cached without running the converter."""
         kind, ident = parse_spec(mod)
+        mphy = kind == "car" and REQUEST.get("mphy", False)      # nfsu2pack-16 negotiation: only a request line with mphy=1 gets the MPHY section; every other request = the old pack, byte for byte
         h = hashlib.sha1()
-        for rel, size, mtime in input_files(game_root, kind, ident):
+        for rel, size, mtime in input_files(game_root, kind, ident, mphy):
             h.update(f"{rel}\0{size}\0{mtime}\n".encode())
-        key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}"
+        key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}" + ("-m2" if mphy == 2 else "-m" if mphy else "")
         return key, os.path.join(cache_dir, key + (".gsm" if kind == "music" and ident != "index" else ".gsn"))
 
     def cache_path(self, cache_dir, mod, game_root):
@@ -933,10 +955,43 @@ class PackBuilder:
                 failed[mod] = (time.monotonic(), str(e))
             raise
 
+    def _build_mphy(self, cache_dir, mod, game_root, ident, log, t0):
+        saved = dict(REQUEST.d); REQUEST.clear()
+        try:
+            base = self._build(cache_dir, mod, game_root, log)
+        finally:
+            REQUEST.update(saved)
+        key, final = self.cache_key(cache_dir, mod, game_root)
+        if os.path.isfile(final):
+            try:
+                size = validate_pack(final)
+                os.utime(final, None)
+                return dict(path=final, size=size, key=key, cached=True, seconds=round(time.monotonic() - t0, 3))
+            except RuntimeError as e:
+                log(f"nfsu2: cached mphy pack rejected ({e}), rebuilding")
+                os.remove(final)
+        tmp = os.path.join(cache_dir, key + ".tmp")
+        argv = [tok.format(python=self.python, converter=self.converter, plain=base["path"], ident=ident, game_root=game_root, out=tmp)
+                for tok in shlex.split(runtime.script_prefix(self.frozen) + " mphy-add {plain} {ident} --game-root {game_root} --out {out}", posix=True)]
+        if REQUEST.get("mphy") == 2:
+            argv.insert(argv.index("--out"), "--mphy-v2")
+        if argv and argv[0] == self.python and "-X" not in argv[1:3] and not self.frozen:
+            argv[1:1] = ["-X", "utf8"]
+        r = buildprog.run(argv, self.timeout, **runtime.low_priority_kwargs(), cwd=cache_dir, stdin=subprocess.DEVNULL)
+        if r.returncode != 0 or not os.path.isfile(tmp):
+            raise RuntimeError("nfsu2 mphy-add failed: " + ((r.stderr or r.stdout).strip().splitlines() or ["?"])[-1][:200])
+        size = validate_pack(tmp)
+        os.replace(tmp, final)
+        self.prune(cache_dir, final, log)
+        return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))
+
     def _build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
         os.makedirs(cache_dir, exist_ok=True)
         kind, ident = parse_spec(mod)
+        mphy = kind == "car" and REQUEST.get("mphy", False)      # mphy=1 preserves v1; mphy=2 adds Drift curves; absent = plain pack
+        if mphy:                                    # serve-time derivation: the PLAIN pack (cache hit of the background pre-build, else built once) + the MPHY section; no rebuild per request
+            return self._build_mphy(cache_dir, mod, game_root, ident, log, t0)
         key, final = self.cache_key(cache_dir, mod, game_root)
         if os.path.isfile(final):
             try:

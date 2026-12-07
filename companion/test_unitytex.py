@@ -225,11 +225,18 @@ class V1V2Coexist(unittest.TestCase):
 class CompanionFmtRoute(unittest.TestCase):
     def _handle(self, cmd):
         import threading
-        import types
         import companion
-        st = types.SimpleNamespace(lock=threading.Lock(), world_ok=True, models_warm_cancel=None, models_warm_mod=None, models_job=None,
-                                   models_warm_job=None, models={"state": "idle", "req": None}, seq=0, models_wake=threading.Event(),
-                                   nfspre=None, boost_same=lambda m: None, index={}, world=None, minrev_reject=lambda *a, **k: False)
+
+        class _StubState(companion.State):
+            """State with only the fields handle() touches for models= (no __init__): the real State methods (models queue) stay usable."""
+
+            def __init__(self, **fields):
+                self.__dict__.update(fields)
+
+        st = _StubState(lock=threading.Lock(), world_ok=True, models_warm_cancel=None, models_warm_mod=None, models_job=None,
+                        models_warm_job=None, models={"state": "idle", "req": None}, seq=0, models_wake=threading.Event(),
+                        models_queue=[], nfspre=None, boost_same=lambda m: None, index={}, world=None,
+                        minrev_reject=lambda *a, **k: False)
         orig = companion.log
         companion.log = lambda *_a: None
         try:

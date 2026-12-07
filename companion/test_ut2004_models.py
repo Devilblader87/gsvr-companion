@@ -91,5 +91,46 @@ class T(unittest.TestCase):
         self.assertEqual(r, [dict(name="Ann", mesh="HumanFemaleA.MercFemaleC", body="PlayerSkins.A", face="PlayerSkins.B", botuse="1")])
 
 
+class TestModelLibraryGuard(unittest.TestCase):
+    """2026-12-06: the Windows companion had no umodel -> packs with 0 bot characters / 0 weapon viewmodels, silently. These checks fail on such a pack."""
+
+    def test_pack_check(self):
+        import ut2004_pack_check as pc
+        good = dict(weapons={"AssaultRifle": dict(w1="ut2/w1/AssaultRifle", vat=["draw", "holster", "idle", "fire0", "fire1"])}, chars=[dict(name="A", vat=["idle", "run", "fire", "death"])])
+        self.assertEqual(pc.problems(good), [])
+        bad = dict(weapons={"AssaultRifle": dict(pk="ut2/pk/AssaultRifle")}, chars=[])
+        pr = pc.problems(bad)
+        self.assertTrue(any("bot characters" in x for x in pr) and any("weapon viewmodels" in x for x in pr), pr)
+        self.assertTrue(pc.problems(dict(good, degraded="x")))
+        self.assertTrue(pc.problems(None))
+        blob = b"junk" + __import__("json").dumps(dict(models=bad)).encode() + b"tail"
+        self.assertEqual(pc.models_table(blob)["chars"], [])
+
+    def test_degraded_without_umodel(self):
+        lib = um.ModelLib.__new__(um.ModelLib)
+        lib.umodel = None; lib.meta = dict(weapons={}, chars=[])
+        self.assertIn("umodel", lib.degraded())
+        lib.umodel = "/x/umodel"
+        self.assertIn("no bot characters", lib.degraded())
+        lib.meta = dict(weapons={"A": dict(w1="p")}, chars=[dict(name="c")])
+        self.assertEqual(lib.degraded(), "")
+
+    def test_bundled_umodel_is_found(self):
+        import tempfile, ut2004_assets as ua, ut2004
+        d = tempfile.mkdtemp()
+        self.assertIsNone(ua.find_umodel(os.path.join(d, "none")) if not os.environ.get("UMODEL") and not __import__("shutil").which("umodel") and not ua.bundled_umodel() else None)
+        old = ua.__file__
+        try:
+            os.makedirs(os.path.join(d, "umodel")); open(os.path.join(d, "umodel", "umodel"), "w").close()
+            ua.__file__ = os.path.join(d, "ut2004_assets.py")
+            self.assertEqual(ua.bundled_umodel(), os.path.join(d, "umodel", "umodel"))
+        finally:
+            ua.__file__ = old
+
+    def test_spec_requires_umodel_on_windows(self):
+        spec = open(os.path.join(HERE, "packaging", "gsvr.spec"), encoding="utf-8").read()
+        self.assertIn("tools/umodel", spec); self.assertIn("umodel.exe missing", spec)
+
+
 if __name__ == "__main__":
     unittest.main()

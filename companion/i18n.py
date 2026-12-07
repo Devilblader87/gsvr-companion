@@ -12,8 +12,9 @@ import sys
 
 from i18n_catalog import CATALOG, CATALOG_EXTRA
 from i18n_catalog_worlds import CATALOG_WORLDS
+from i18n_catalog_gamereg import CATALOG_GAMEREG
 
-CATALOG = dict(CATALOG, **CATALOG_WORLDS)
+CATALOG = dict(CATALOG, **CATALOG_WORLDS, **CATALOG_GAMEREG)
 
 import plugins                       # noqa: E402  optional plug-in modules add catalogue texts (none in a public build)
 plugins.load_all()

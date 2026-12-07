@@ -50,8 +50,10 @@ class HalfLife(unittest.TestCase):
         index = {"valve": {"maps": {"a": {}, "b": {}, "c": {}}}}
         history = {"map|valve|a": 10.0, "map|valve|b": 20.0}
         row = gp.hl_progress(index, [], history=history)
-        self.assertEqual(row["eta_s"], -1)                 # maps are not queued
-        self.assertTrue(row["on_demand"])
+        self.assertEqual(row["eta_s"], -1)                 # nothing builds right now: no remaining time
+        self.assertEqual(row["state"], "waiting")          # pre-converted, not "on demand": 3 maps are queued
+        row = gp.hl_progress(index, [], history=history, building=1)
+        self.assertEqual(row["eta_s"], 45)                 # 3 maps * the 15 s average, only while one is building
 
     def test_remembered_failures_become_items(self):
         index = {"cstrike": {"maps": {"de_dust2": {}}}}
@@ -66,6 +68,7 @@ class Nfsu2(unittest.TestCase):
         index = {"nfsu2": {"game_root": "/fake", "cars": ["350z", "supra"], "rooms": ["crib01"],
                            "tracks": ["c4301", "a4011"]}}
         files = ["nfsu2-car-350z-0123456789abcdef-v-111111111111.gsn",
+                 "nfsu2-tune-350z-0123456789abcdef-v-111111111111.gsn",
                  "nfsu2-track-c4301-0123456789abcdef-v-111111111111.gsn",
                  "nfsu2-tile-a1-0123456789abcdef-v-111111111111.gsn",
                  "nfsu2-tile-a2-0123456789abcdef-v-111111111111.gsn"]
@@ -79,9 +82,9 @@ class Nfsu2(unittest.TestCase):
         self.assertEqual(row["failed"], 1)                 # the tile pre-build failure (no per item name)
 
     def test_eta_per_kind(self):
-        index = {"nfsu2": {"game_root": "/fake", "cars": ["a", "b"], "rooms": [], "tracks": ["c4301"]}}
-        history = {"models|nfsu2|car a": 10.0, "models|nfsu2|track c4301": 30.0}
-        row = gp.nfsu2_progress(index, [], tile_state={"total": 0}, history=history)
+        index = {"nfsu2": {"game_root": "/fake", "cars": ["350z", "supra"], "rooms": [], "tracks": ["c4301"]}}
+        history = {"models|nfsu2|car 350z": 10.0, "models|nfsu2|track c4301": 30.0}
+        row = gp.nfsu2_progress(index, [], tile_state={"total": 0}, history=history, building=1)
         self.assertEqual(row["eta_s"], 50)                 # 2 cars * 10 + 1 track * 30
 
     def test_prebuild_failure_memory(self):
@@ -100,6 +103,7 @@ class RealCacheNames(unittest.TestCase):
                      "models-cstrike-0123456789abcdef-v-111111111111.gsm",
                      "cstrike-de_dust-0123456789abcdef-" + version + ".bin.tmp",
                      "nfsu2-car-supra-0123456789abcdef-" + version + ".gsn",
+                     "nfsu2-tune-supra-0123456789abcdef-" + version + ".gsn",
                      "nfsu2-car-supra_extra-0123456789abcdef-" + version + ".gsn",
                      "nfsu2-car-350z-0123456789abcdef-" + version + ".gsn.prezfix"]
             names += ["nfsu2-room-%s-0123456789abcdef-%s.gsn" % (r, version) for r in gp.nfsu2.ROOMS]
@@ -112,7 +116,6 @@ class RealCacheNames(unittest.TestCase):
                 "nfsu2": {"rooms": list(gp.nfsu2.ROOMS), "cars": ["supra", "350z"], "tracks": []}})
             hl, nfs = data["games"]["hl"], data["games"]["nfsu2"]
             self.assertEqual(hl["parts"], {"cstrike": [1, 2]})
-            self.assertTrue(hl["on_demand"])
             self.assertEqual(nfs["parts"]["rooms"], [8, 8])
             self.assertEqual(nfs["parts"]["cars"], [1, 2])
             self.assertEqual(nfs["parts"]["tiles"], [1, 1])
@@ -127,7 +130,7 @@ class RoseLike(unittest.TestCase):
     def test_rose_counts_zones_only(self):
         state = {"packs": {"z1": {"state": "fresh", "seconds": 20}, "z2": {"state": "missing"},
                            "login": {"state": "fresh"}, "avatar": {"state": "fresh"}}}
-        row = gp.rose_progress(self.Conv(), state, [])
+        row = gp.rose_progress(self.Conv(), state, [], building=1)
         self.assertEqual(row["parts"], {"zones": [1, 2]})
         self.assertEqual(row["eta_s"], 20)                 # one zone left * 20 s
 
@@ -146,15 +149,14 @@ class RoseLike(unittest.TestCase):
 
 class Unity(unittest.TestCase):
     def test_scenes_per_game(self):
-        files = ["unity-cloverpit-level0-0123456789abcdef-v-1.gup"]
-        rows = gp.unity_progress({"cloverpit": {}}, {"cloverpit": ["level0", "level1"]}, files,
-                                 history={"models|unity.cloverpit.main|unity.cloverpit.main": 12.0},
-                                 names={"cloverpit": "Example Game"})
+        files = ["unity-cloverpit-level0-0123456789abcdef.gup"]
+        rows = gp.unity_progress({"cloverpit": {}}, {"cloverpit": ["Menu", "Game"]}, files,
+                                 requested={"cloverpit": ["level1"]}, names={"cloverpit": "Example Game"})
         self.assertIn("unity.cloverpit", rows)
         row = rows["unity.cloverpit"]
         self.assertEqual(row["name"], "Example Game")
         self.assertEqual(row["parts"], {"scenes": [1, 2]})
-        self.assertEqual(row["eta_s"], 12)                # one scene left * the last unity pack build
+        self.assertEqual(row["eta_s"], -1)                # nothing builds: no remaining time (display names "Menu"/"Game" never match pack keys)
 
 
 class BuildAll(unittest.TestCase):

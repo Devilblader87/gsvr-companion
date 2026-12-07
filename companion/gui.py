@@ -23,7 +23,7 @@ import collections, json, os, queue, shutil, socket, subprocess, sys, threading,
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                                            # -I drops the script dir from sys.path
-import cachedir, companion, firstrun, firstrun_ui, games, plugins, tray as tray_mod, i18n, ui_theme, logwatch, modules, rofind, rosefind, runtime, steam, updater, updsched, worlds                                 # noqa: E402  (PORT_CANDIDATES, APP, default cache)
+import cachedir, companion, gamereg, firstrun, firstrun_ui, games, plugins, tray as tray_mod, i18n, ui_theme, logwatch, modules, rofind, rosefind, runtime, steam, updater, updsched, worlds                                 # noqa: E402  (PORT_CANDIDATES, APP, default cache)
 from i18n import tr                                                                   # noqa: E402
 import worlds as worlds_mod                                                          # noqa: E402  (argv: the local name worlds is the settings string)
 from version import DEFAULT_UPDATE_BASE, REPO_NAME, REPO_OWNER, VERSION                    # noqa: E402
@@ -34,7 +34,7 @@ NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0          # CREATE_NO_WI
 STATUS_TIMEOUT_S = 3.0      # status.json poll timeout (was 1 s: a busy companion flipped the headline to "Starting")
 GIL_SWITCH_S = 0.001        # GUI process: hand the GIL back to the Tk thread quickly (see run_gui)
 STATUS_MISSES_MAX = 3       # this many failed polls in a row before the last good status is dropped ("Starting")
-DEFAULT_SETTINGS = {"worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "",
+DEFAULT_SETTINGS = {"game_order": [], "worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "",
                     "relay_url": "https://w3relay.heimserver.me", "map_autodownload": "on",
                     "update_base": DEFAULT_UPDATE_BASE, "update_token": "",
                     "auto_update_check": True, "tray_hint_shown": False, "channel": "stable", "auto_start": True,
@@ -533,6 +533,23 @@ class Controller:
         except (OSError, ValueError):
             return None
 
+    def game_order(self, order):
+        """Games list order = pre-conversion order: stored in gui.json and sent to the companion (POST /game/order, GUI header)"""
+        self.settings["game_order"] = list(order)
+        try:
+            self.save_settings()
+        except Exception:                                  # noqa: BLE001
+            pass
+        if self.active_port is None:
+            return None
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/game/order?%s" % (self.active_port, urllib.parse.urlencode({"order": ",".join(order)})),
+                                         data=b"", method="POST", headers={"Host": "127.0.0.1", companion.GUI_HEADER: "1"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read(1 << 16).decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            return None
+
     def save_import(self, path, slot):
         """GET /save/import?file=..&slot=.. (GUI header = no CSRF from a page): the companion converts the file and keeps it as the pending
         import the world pulls. -> (ok, parsed json | error text)."""
@@ -707,41 +724,51 @@ def part_label(key):
     return key
 
 
-def part_summary(parts, on_demand=False):
-    """'tracks 3/8 · cars 4/29' (localized labels, catalogue order as the companion sent it)."""
+def part_summary(parts):
+    """'tracks 3/8 - cars 4/29' (localized labels, catalogue order as the companion sent it)"""
     out = []
     for k, v in (parts or {}).items():
         try:
-            out.append(("%s: %s" % (part_label(k), tr("gp.cached", ready=int(v[0])))) if on_demand
-                       else "%s %d/%d" % (part_label(k), int(v[0]), int(v[1])))
+            out.append("%s %d/%d" % (part_label(k), int(v[0]), int(v[1])))
         except (TypeError, ValueError, IndexError):
             continue
-    return " · ".join(out)
+    return " \u00b7 ".join(out)
 
 
-def game_progress_rows(gp):
-    """status.json "game_progress" -> [(gid, name, ready, total, pct, failed, eta_text, parts_text, paused, failed_items)]."""
-    rows = []
-    games = (gp or {}).get("games") if isinstance(gp, dict) else None
-    for gid, g in (games or {}).items():
-        if not isinstance(g, dict):
+def queue_order(st, settings_order=()):
+    """the Games list order: gui.json (the GUI sends it to the companion, which also keeps <cache>/game_order.json), new games at the bottom"""
+    base = list(settings_order or [])
+    return base + [g for g in gamereg.ids() if g not in base]
+
+
+def move_game(order, gid, delta):
+    """-> the order with `gid` moved by delta places (clamped); drag & drop and the up / down buttons both use it"""
+    order = list(order)
+    if gid not in order:
+        return order
+    i = order.index(gid)
+    j = max(0, min(len(order) - 1, i + delta))
+    order.insert(j, order.pop(i))
+    return order
+
+
+def queue_rows(st, order, local_games=None, memory=None, running=True):
+    """registry views in the player's order -> [dict] for the Games tab queue (every registry game has a row, found or not)"""
+    views = {v["id"]: v for v in gamereg.view(st, local_games, memory, running)}
+    gp = ((st or {}).get("game_progress") or {}).get("games") or {}
+    out = []
+    for gid in order:
+        v = views.get(gid)
+        if v is None:
             continue
-        try:
-            ready, total = int(g.get("ready") or 0), int(g.get("total") or 0)
-        except (TypeError, ValueError):
-            ready, total = 0, 0
-        pct = int(round(100.0 * ready / total)) if total else 0
-        eta = g.get("eta_s")
-        eta_text = fmt_eta(eta if isinstance(eta, (int, float)) else None) if ready < total else ""
-        if not eta_text:
-            eta_text = tr("gp.eta_none") if ready < total else tr("gp.ready", ready=ready, total=total)
-        if g.get("on_demand"):
-            eta_text = ""
-        failed_items = [f for f in (g.get("failed_items") or ()) if isinstance(f, dict)]
-        rows.append((str(gid), g.get("name") or str(gid), ready, total, pct, int(g.get("failed") or len(failed_items)),
-                     eta_text, part_summary(g.get("parts"), g.get("on_demand")), bool(g.get("paused")), failed_items))
-    rows.sort(key=lambda r: r[1].lower())
-    return rows
+        pct = int(round(100.0 * v["ready"] / v["total"])) if v["total"] else 0
+        reg = gamereg.get(gid)
+        row = gp.get(reg.progress[0]) or {}
+        exp = int(row.get("expected_bytes") or 0) if reg.parts is None else 0
+        v = dict(v, pct=pct, paused=v["state"] == "paused", row_id=reg.progress[0], expected=exp,
+                 state_text=game_state_text(v), parts_text=part_summary(v["parts"]))
+        out.append(v)
+    return out
 
 
 def rose_status_text(st):
@@ -785,27 +812,69 @@ def rose_status_text(st):
     return where + (" — " + prog if prog else "")
 
 
-def status_rows(st, foreign=()):
-    """status.json → [(label, value)] for the Status tab (foreign = candidate ports used by other programs)."""
+def game_state_text(v):
+    """the one-line state of a registry view ("converting - 45 % - about 2 min left" only while a job really runs)"""
+    s = tr("gr.state." + v["state"])
+    if v["state"] == "building":
+        eta = fmt_eta(v["eta_s"] if v["eta_s"] >= 0 else None)
+        if eta:
+            s += " - " + eta
+    return s
+
+
+def game_lines(v):
+    """one registry view -> the uniform Status-tab lines: install, cache (real counts), converting now, last request, last error"""
+    if v["found"]:
+        inst = tr("gr.found", p=v["root"]) if v["root"] else tr("gr.found_nop")
+    else:
+        inst = tr("gr.notfound")
+    lines = [(tr("gr.row.install"), inst)]
+    if not v["found"]:
+        return lines
+    if v["total"]:
+        cache = tr("gr.cache_line", ready=v["ready"], total=v["total"], size=cachedir.fmt_bytes(v["bytes"]))
+    elif v["bytes"]:
+        cache = cachedir.fmt_bytes(v["bytes"])
+    else:
+        cache = tr("gr.cache_none")
+    lines.append((tr("gr.row.cache"), cache))
+    if v["state"] == "building" and v["building"]:
+        now = []
+        for b in v["building"][:3]:
+            now.append(tr("gr.now_line", item=tr(b["label"]), name=b["name"], pct=b["pct"]))
+        lines.append((tr("gr.row.now"), "; ".join(now)))
+    else:
+        lines.append((tr("gr.row.now"), game_state_text(v)))
+    last = v.get("last")
+    if last:
+        lines.append((tr("gr.row.last"), tr("gr.req_line", item=tr(last["label"]), name=last["name"], state=last["state"])
+                      + (("  " + str(last["error"])) if last.get("error") else "")))
+    else:
+        lines.append((tr("gr.row.last"), tr("gr.no_request")))
+    lines.append((tr("gr.row.error"), v["error"] or tr("gr.none")))
+    return lines
+
+
+def status_rows(st, foreign=(), memory=None, local_games=None, running=True):
+    """status.json -> [(label, value)] for the Status tab: a common header (version, port, VRChat world, Untrusted URLs hint), then ONE uniform
+    block per registry game (gamereg.view): install, cache x of y (real size), converting now, last request, last error."""
     notes = [(tr("row.note"), tr("v.foreign_port", p=p)) for p in sorted(foreign)]
     if st is None:
         return [(tr("row.companion"), tr("v.unreachable", ports=", ".join(map(str, companion.PORT_CANDIDATES))))] + notes
-    own = st.get("ownership") if isinstance(st.get("ownership"), dict) else {}
-    owned = [m for m, ok in sorted(own.items()) if ok]
-    rows = [(tr("row.companion"), "%s — %s" % (st.get("companion", "?"), st.get("state"))),
+    rows = [(tr("row.companion"), "%s - %s" % (st.get("companion", "?"), st.get("state"))),
             (tr("row.port"), "127.0.0.1:%s" % st.get("port", "?")),
-            (tr("row.games"), ", ".join(owned) if owned else tr("v.no_games")),
-            (tr("row.world"), "%s %s" % (st.get("world") or tr("v.no_world"),
-                                         (tr("v.allowed") if st.get("world_ok") else tr("v.not_allowed")) if st.get("world") else "")),
-            (tr("row.lastreq"), _slot({"map": st.get("map"), "state": st.get("state"), "size": st.get("size"),
-                                        "seconds": st.get("seconds"), "error": st.get("error")})
-             + (("   req %s" % st["req"]) if st.get("req") else "")),
-            (tr("row.prefetch"), _slot(st.get("next"))),
-            (tr("row.models"), _slot(st.get("models"), "mod")),
-            (tr("row.holo"), _slot(st.get("holo"), "mod"))]
-    rose_txt = rose_status_text(st)
-    if rose_txt:
-        rows.insert(3, (tr("row.rose"), rose_txt))
+            (tr("gr.hdr.world"), "%s %s" % (st.get("world") or tr("v.no_world"),
+                                              (tr("v.allowed") if st.get("world_ok") else tr("v.not_allowed")) if st.get("world") else "")),
+            (tr("row.note"), tr("m.vrc_hint"))]
+    if memory is not None:
+        gamereg.note_requests(memory, st, time.time())
+    for v in gamereg.view(st, local_games, memory, running):
+        lines = game_lines(v)
+        if v["id"] == "rose" and v["found"]:
+            rt = rose_status_text(st)                      # the ROSE build detail (folder check, zone being built, queue) stays visible
+            if rt:
+                lines.append((tr("row.rose"), rt))
+        rows.append((v["name"], "\n".join("%s: %s" % kv for kv in lines)))
     rows.extend(firstrun.plugin_progress_lines(st))                 # plug-in games: their background-build lines
     if st.get("log") is False:
         rows.append((tr("row.note"), tr("v.no_log")))
@@ -1055,6 +1124,8 @@ def run_gui(sim=None):
     rows_frame = ttk.Frame(st_tab)
     rows_frame.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(6, 0))
     row_widgets = []
+    req_memory = gamereg.load_memory(c.cache_dir())            # gamereg.note_requests: the world's latest request per game (kept across restarts)
+    mem_saved = {"sig": None}
     ttk.Label(st_tab, text=tr("m.vrc_hint"),
               foreground=MUTED).grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
     st_upd = ttk.Frame(st_tab)                               # always visible (the Settings tab can be taller than the window)
@@ -1097,12 +1168,12 @@ def run_gui(sim=None):
     gp_box = ttk.LabelFrame(gm_tab, text=tr("gp.title"), padding=PX(10))
     gp_box.grid(row=0, column=0, sticky="ew", pady=(0, PX(10)))
     gp_box.columnconfigure(0, weight=1)
-    ttk.Label(gp_box, text=tr("gp.help"), foreground=MUTED, wraplength=700, justify="left").grid(
+    ttk.Label(gp_box, text=tr("gp.help") + "  " + tr("gr.order_help"), foreground=MUTED, wraplength=700, justify="left").grid(
         row=0, column=0, columnspan=6, sticky="w")
     gp_rows_frame = ttk.Frame(gp_box)
     gp_rows_frame.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(PX(6), 0))
     gp_rows_frame.columnconfigure(1, weight=1)
-    gp_state = {"sig": None}
+    gp_state = {"sig": None, "order": None}
 
     def gp_failed_dialog(name, items):
         win = tk.Toplevel(root)
@@ -1122,48 +1193,77 @@ def run_gui(sim=None):
             ui_q.put(("game_pause", (game_id, r)))
         bg(work)
 
+    def gp_order_now(st):
+        return queue_order(st, c.settings.get("game_order") or ())
+
+    def gp_set_order(order):
+        def work():
+            c.game_order(order)
+        gp_state["sig"] = None
+        gp_state["order"] = list(order)
+        show_game_progress()
+        bg(work)
+
     def show_game_progress(st=None):
         st = st if st is not None else last_status.get("st")
-        gp = (st or {}).get("game_progress")
-        if not isinstance(gp, dict):
-            gp_box.grid_remove()                           # companion without the model: no empty box
-            return
+        if st is not None and not gp_state.get("sent") and c.settings.get("game_order"):
+            gp_state["sent"] = True                              # the companion follows the player's saved order from its first status on
+            bg(lambda: c.game_order(list(c.settings.get("game_order") or [])))
+        gs = (gm_state.get("val") or ([], False))[0]
+        order = gp_state.get("order") or gp_order_now(st)
+        rows = queue_rows(st, order, gs, req_memory, c.running() and st is not None)
         gp_box.grid()
-        rows = game_progress_rows(gp)
-        sig = [(r[0], r[2], r[3], r[5], r[6], r[7], r[8], tuple((f.get("name"), f.get("reason")) for f in r[9]))
-               for r in rows]
-        if sig == gp_state["sig"]:
+        sig = [(r["id"], r["found"], r["ready"], r["total"], r["state"], r["eta_s"], r["bytes"], r["expected"], r["failed_n"], r["parts_text"]) for r in rows]
+        if sig == gp_state["sig"] and not gp_state.get("drag"):
             return
         gp_state["sig"] = sig
+        gp_state["rows"] = [r["id"] for r in rows]
         for w in gp_rows_frame.winfo_children():
             w.destroy()
-        if not rows:
-            ttk.Label(gp_rows_frame, text=tr("gp.empty"), foreground=MUTED).grid(row=0, column=0, sticky="w")
-            return
-        for i, (gid, name, ready, total, pct, failed, eta_text, parts_text, paused, failed_items) in enumerate(rows):
-            ttk.Label(gp_rows_frame, text=name, font=(UIF, 10, "bold")).grid(row=i * 2, column=0, sticky="nw", padx=(0, PX(10)), pady=(PX(3), 0))
-            on_demand = bool(gp["games"][gid].get("on_demand"))
-            bar = ttk.Progressbar(gp_rows_frame, orient="horizontal", mode="determinate", maximum=100, value=pct, length=220)
-            if not on_demand:
+        names = []
+        for i, r in enumerate(rows):
+            gid = r["id"]
+            nm = ttk.Label(gp_rows_frame, text="\u2630 " + r["name"], font=(UIF, 10, "bold"), cursor="fleur")
+            nm.grid(row=i * 2, column=0, sticky="nw", padx=(0, PX(10)), pady=(PX(3), 0))
+            names.append(nm)
+            nm.bind("<ButtonPress-1>", lambda e, g=gid: gp_state.update(drag=g))
+            nm.bind("<ButtonRelease-1>", lambda e, g=gid: gp_drop(g, e))
+            if r["found"]:
+                bar = ttk.Progressbar(gp_rows_frame, orient="horizontal", mode="determinate", maximum=100, value=r["pct"], length=200)
                 bar.grid(row=i * 2, column=1, sticky="we", padx=(0, PX(8)), pady=(PX(3), 0))
-            ttk.Label(gp_rows_frame, text=tr("gp.on_demand", ready=ready) if on_demand else tr("gp.ready", ready=ready, total=total)).grid(row=i * 2, column=2, sticky="w", padx=(0, PX(8)))
-            if failed:
-                ttk.Button(gp_rows_frame, text=tr("gp.failed", n=failed), style="Link.TButton",
-                           command=lambda n=name, f=failed_items: gp_failed_dialog(n, f)).grid(
-                    row=i * 2, column=3, sticky="w", padx=(0, PX(8)))
-            else:
-                ttk.Label(gp_rows_frame, text=tr("gp.no_failed"), foreground=MUTED).grid(row=i * 2, column=3, sticky="w", padx=(0, PX(8)))
-            ttk.Label(gp_rows_frame, text=eta_text, foreground=MUTED).grid(row=i * 2, column=4, sticky="w", padx=(0, PX(8)))
-            if not on_demand:
-                ttk.Button(gp_rows_frame, text=tr("gp.convert") if paused else tr("gp.pause"),
-                           command=lambda g=gid, p=paused: gp_toggle(g, p)).grid(row=i * 2, column=5, sticky="e")
-            sub = parts_text or ""
-            if paused:
-                sub = (sub + "   " if sub else "") + tr("gp.paused")
-            if sub:
-                ttk.Label(gp_rows_frame, text=sub, foreground=MUTED, wraplength=620, justify="left").grid(
-                    row=i * 2 + 1, column=0, columnspan=6, sticky="w", pady=(0, PX(3)))
+                ttk.Label(gp_rows_frame, text=tr("gp.ready", ready=r["ready"], total=r["total"]) if r["total"] else "").grid(
+                    row=i * 2, column=2, sticky="w", padx=(0, PX(8)))
+                if r["failed_n"]:
+                    ttk.Button(gp_rows_frame, text=tr("gp.failed", n=r["failed_n"]), style="Link.TButton",
+                               command=lambda n=r["name"], f=r["failed_items"]: gp_failed_dialog(n, f)).grid(
+                        row=i * 2, column=3, sticky="w", padx=(0, PX(8)))
+                ttk.Button(gp_rows_frame, text=tr("gp.convert") if r["paused"] else tr("gp.pause"),
+                           command=lambda g=r["row_id"], p=r["paused"]: gp_toggle(g, p)).grid(row=i * 2, column=5, sticky="e")
+            ttk.Button(gp_rows_frame, text="\u25b2", width=3, command=lambda g=gid: gp_set_order(move_game([x["id"] for x in rows], g, -1))
+                       ).grid(row=i * 2, column=6, padx=(PX(6), 0))
+            ttk.Button(gp_rows_frame, text="\u25bc", width=3, command=lambda g=gid: gp_set_order(move_game([x["id"] for x in rows], g, 1))
+                       ).grid(row=i * 2, column=7)
+            sub = r["state_text"]
+            if r["found"] and r["parts_text"]:
+                sub = r["parts_text"] + "   " + sub
+            if r["found"] and r["expected"]:
+                sub += "   " + tr("gr.cache_expected", size=cachedir.fmt_bytes(r["expected"]))
+            ttk.Label(gp_rows_frame, text=sub, foreground=MUTED, wraplength=620, justify="left").grid(
+                row=i * 2 + 1, column=0, columnspan=6, sticky="w", pady=(0, PX(3)))
+        gp_state["names"] = names
         gp_rows_frame.columnconfigure(1, weight=1)
+
+    def gp_drop(gid, e):
+        """drag & drop: release over another row's name -> the dragged game takes that place"""
+        gp_state["drag"] = None
+        names, ids = gp_state.get("names") or [], gp_state.get("rows") or []
+        y = e.widget.winfo_pointery() - gp_rows_frame.winfo_rooty()
+        target = None
+        for i, w in enumerate(names):
+            if w.winfo_y() <= y < w.winfo_y() + max(w.winfo_height(), PX(24)) + PX(12):
+                target = i
+        if target is not None and gid in ids and ids[target] != gid:
+            gp_set_order(move_game(ids, gid, target - ids.index(gid)))
 
     # ---- save backup / import (saveio.py, docs/save_import_export.md of the world repo) ----
     sv_box = ttk.LabelFrame(gm_tab, text=tr("sv.box"), padding=PX(10))
@@ -2058,7 +2158,12 @@ def run_gui(sim=None):
         lamp.configure(fg=ui_theme.LIGHTS.get(colour, colour))
         head_lbl.configure(text=text)
         fatal_lbl.configure(text=(tr("m.fatal") + c.fatal) if (c.fatal and not c.running()) else "")
-        show_rows(status_rows(st, c.foreign))
+        gamereg.note_requests(req_memory, st or {}, time.time())
+        sig = json.dumps({g: [r.get("name"), r.get("state"), r.get("error")] for g, r in req_memory.items()}, sort_keys=True)
+        if sig != mem_saved["sig"]:
+            mem_saved["sig"] = sig
+            gamereg.save_memory(c.cache_dir(), req_memory)
+        show_rows(status_rows(st, c.foreign, req_memory, gm_state.get("val", ([], False))[0] if gm_state.get("val") else None, c.running()))
         show_build(build_rows(st))
         show_game_progress(st)
         worlds_draw(st)

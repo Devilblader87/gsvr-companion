@@ -51,6 +51,60 @@ class PluginHook(unittest.TestCase):
         plugins.reset()
         shutil.rmtree(self.t, ignore_errors=True)
 
+    def test_registry_hooks_load_reload_and_rollback(self):
+        import gamereg
+        import gameprogress
+        import preconvert
+        import worlds
+        from unittest.mock import patch
+
+        code = '''
+import re
+import gamereg
+
+def register(api):
+    api.add_registry_game(
+        gamereg.Game("plugdemo", "Demo", mods=("demomod",), installs=("demomod",), world="demo"),
+        world=("demo", "", "Demo world", ("demomod",), True),
+        progress=("plugdemo", "Demo", "demomod", ".bin",
+                  re.compile(r"^demomod-([a-z0-9_]+)-[0-9a-f]{16}-.*\\.bin$"), None),
+        preconvert_mods=("demomod",), before="nfsu2")
+'''
+        make_module(self.t, "demo", plugin=code)
+        index = {"demomod": {"maps": {"one": {}, "two": {}}}}
+        files = ["demomod-one-0123456789abcdef-v1.bin", "demomod-extra-0123456789abcdef-v1.bin"]
+        for _ in range(2):
+            self.assertEqual(plugins.load_all(dirs=[self.t], force=True), ["demo"])
+            self.assertEqual(gamereg.ids().count("plugdemo"), 1)
+            self.assertEqual(gamereg.ids().index("plugdemo") + 1, gamereg.ids().index("nfsu2"))
+            self.assertEqual(gamereg.game_of_spec("demomod/one"), "plugdemo")
+            self.assertIn(("demo", "", "Demo world", ("demomod",), True), gamereg.worlds_of())
+            with patch.dict(worlds.WORLDS, {"installed_demo": ("", "Installed", ("demomod",))}):
+                self.assertNotIn("demo", [w[0] for w in gamereg.worlds_of()])
+                self.assertEqual(gamereg.world_key(gamereg.get("plugdemo")), "installed_demo")
+                self.assertIn("cloverpit", [w[0] for w in gamereg.worlds_of()])
+            jobs = preconvert.plan(index)
+            self.assertEqual([(j.game, j.mod, j.name) for j in jobs],
+                             [("plugdemo", "demomod", "one"), ("plugdemo", "demomod", "two")])
+            row = gameprogress.build(index=index, cache_files=files)["games"]["plugdemo"]
+            self.assertEqual((row["ready"], row["total"]), (2, 3))
+            self.assertTrue(preconvert.job_cached(jobs[0], files))
+            self.assertFalse(preconvert.job_cached(jobs[1], files))
+        plugins.reset()
+        plugins.load_all(dirs=[])
+        self.assertNotIn("plugdemo", gamereg.ids())
+        self.assertNotIn("demo", [w[0] for w in gamereg.worlds_of()])
+        self.assertNotIn("plugdemo", gameprogress.build(index=index, cache_files=files)["games"])
+        self.assertEqual(preconvert.plan(index), [])
+        with open(os.path.join(self.t, "demo", "gsvr_plugin.py"), "w") as fh:
+            fh.write(code + "\n    raise RuntimeError('broken registration')\n")
+        self.assertEqual(plugins.load_all(dirs=[self.t], force=True), [])
+        self.assertEqual(len(plugins.SKIPPED), 1)
+        self.assertNotIn("plugdemo", gamereg.ids())
+        self.assertFalse(plugins.has_hook("registry.progress"))
+        self.assertFalse(plugins.has_hook("registry.worlds"))
+        self.assertFalse(plugins.has_hook("registry.preconvert"))
+
     def test_no_modules_is_inert(self):
         self.assertEqual(plugins.load_all(dirs=[self.t], force=True), [])
         self.assertEqual((plugins.games(), plugins.strings(), plugins.worlds(), plugins.converters()), ([], {}, {}, ()))

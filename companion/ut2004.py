@@ -19,7 +19,7 @@ import buildprog, runtime, ut2004_ucc
 MOD = "ut2004"
 NAME = "Unreal Tournament 2004"
 CONVERTER = "ut2004_pack.py"
-CONVERTER_FILES = ("ut2004_pack.py", "ut2004_pkg.py", "ut2004_level.py", "ut2004_assets.py", "ut2004_light.py", "ut2004_sm.py", "ut2004_models.py", "ut2004_skel.py", "ut2004_sound.py")
+CONVERTER_FILES = ("ut2004_pack.py", "ut2004_pkg.py", "ut2004_level.py", "ut2004_assets.py", "ut2004_light.py", "ut2004_sm.py", "ut2004_models.py", "ut2004_skel.py", "ut2004_sound.py", "ut2004_ui.py", "ut2004_ui_layout.py")
 STEAM_APPID = 13230
 SETTING = "ut2004_root"
 V2_SUFFIX = "@v2"
@@ -172,7 +172,7 @@ def conv_rev(tools=None):
 def input_files(root, mapname):
     """(rel path, size, mtime) of the files a map pack depends on: the map and the package files of the install the converter may read"""
     out = []
-    for d in ("Maps", "Textures", "StaticMeshes"):
+    for d in ("Maps", "Textures", "StaticMeshes", "System", "Sounds"):
         base = os.path.join(root, d)
         try:
             names = sorted(os.listdir(base))
@@ -182,7 +182,7 @@ def input_files(root, mapname):
             low = f.lower()
             if d == "Maps" and low != mapname + ".ut2":
                 continue
-            if low.endswith((".ut2", ".utx", ".usx")):
+            if low.endswith((".ut2", ".utx", ".usx", ".u", ".uax", ".int")):
                 try:
                     st = os.stat(os.path.join(base, f))
                 except OSError:
@@ -200,9 +200,17 @@ class PackBuilder:
         self.python = python or sys.executable
         self.frozen = runtime.FROZEN if frozen is None else frozen
         self.timeout = timeout
-        self.umodel = umodel or os.environ.get("UMODEL") or ""
+        self.umodel = umodel or os.environ.get("UMODEL") or self.bundled_umodel() or ""      # skeletal weapon / bot meshes need UE Viewer: the build bundles it (tools/umodel)
         self.template = runtime.script_prefix(self.frozen) + " build {map} --game-root {game_root} --out {out} --cache {cache} --fmt {fmt}"
         self.version = "v-" + hashlib.sha1((source_version(os.path.dirname(self.converter)) + "|" + self.template).encode()).hexdigest()[:12]
+
+    @staticmethod
+    def bundled_umodel():
+        for n in ("umodel.exe", "umodel"):
+            f = os.path.join(runtime.tools_dir(), "umodel", n)
+            if os.path.isfile(f):
+                return f
+        return None
 
     def mod_version(self, mod):
         return self.version
@@ -266,6 +274,9 @@ class PackBuilder:
             raise RuntimeError("ut2004 converter failed to start: %s" % e)
         for line in [x for x in (r.stdout + r.stderr).strip().splitlines() if not x.startswith("@")][-3:]:
             log("  ut2004_pack: " + line[:300])
+        warnings = [x.split("DEGRADED:", 1)[1].strip() for x in (r.stdout + r.stderr).splitlines() if "DEGRADED:" in x]
+        for w in warnings:
+            log("ut2004 WARNING: model library degraded - world shows placeholders for weapons / bots: " + w)
         if r.returncode != 0:
             tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
             raise RuntimeError("ut2004 converter exit %d: %s" % (r.returncode, tail[0][:200]))
@@ -279,7 +290,7 @@ class PackBuilder:
         parts = _adopt_parts(tmp, final)
         os.replace(tmp, final)
         _prune(cache_dir, final, name, log)
-        return dict(path=final, size=size, key=key, cached=False, parts=parts, seconds=round(time.monotonic() - t0, 3))
+        return dict(path=final, size=size, key=key, cached=False, parts=parts, seconds=round(time.monotonic() - t0, 3), warnings=warnings)
 
 
 def validate_pack(path):

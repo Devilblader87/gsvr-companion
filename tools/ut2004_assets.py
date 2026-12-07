@@ -128,7 +128,7 @@ def _rgba_of(t, data, w, h):
     return None
 
 
-def convert_texture(t, cap=1024):
+def convert_texture(t, cap=1024, rgba_cap=512):
     """read_texture dict -> pack texture dict(w, h, mips, fmt, flags, data, name) or None.
     cap: largest edge kept (leading mips are dropped). DXT1 / DXT5 pass through untouched; DXT3 becomes DXT5 (or DXT1 when no alpha)."""
     if t["fmt"] in (TEXF_NODATA, TEXF_G16, TEXF_RRRGGGBBB, TEXF_RGBA7) or not t["mips"]:
@@ -166,8 +166,8 @@ def convert_texture(t, cap=1024):
         chain = complete_chain(chain, w0, h0, 8 if fmt == FMT_DXT1 else 16)
         data = b"".join(chain)
         return dict(name=t["name"], w=w0, h=h0, mips=len(chain), fmt=fmt, flags=flags, data=data)
-    # uncompressed -> RGBA32 (kept small: at most 512 px)
-    while len(mips) > 1 and max(mips[0][0], mips[0][1]) > 512:
+    # Map textures default to 512; glyph/UI atlases retain their pixel coordinates.
+    while len(mips) > 1 and max(mips[0][0], mips[0][1]) > rgba_cap:
         mips.pop(0)
     w0, h0 = mips[0][0], mips[0][1]
     w, h = w0, h0; alpha = False
@@ -248,6 +248,20 @@ def resolve_material(inst, pkg, idx, _depth=0, _mat=None, key=None):
     def ref(name):
         v = d.get(name)
         return v[1] if isinstance(v, tuple) and v[1] else 0
+    if cls == "Cubemap":
+        # The pack uses a 2D base texture. Preserve an original cube face for
+        # env-map materials instead of silently emitting an untextured surface.
+        # UE2 tagged arrays may omit Faces[0]; choose the first stored face.
+        faces = d.get("Faces", {})
+        if isinstance(faces, tuple):
+            faces = {0: faces}
+        for _, face in sorted(faces.items()):
+            if isinstance(face, tuple) and face[1]:
+                resolve_material(inst, P, face[1], _depth + 1, m)
+                if m.tex:
+                    break
+        m.notes.append("cubemap face approximation")
+        return m
     if cls == "Shader":
         ob = d.get("OutputBlending", OB_NORMAL)
         m.two_sided = m.two_sided or bool(d.get("TwoSided"))
@@ -357,9 +371,19 @@ def read_psk(path):
 def find_umodel(hint=None):
     """path of the UE Viewer binary: explicit hint, env UMODEL, tools/UEViewer/umodel next to the work dir, PATH"""
     import shutil
-    for c in (hint, os.environ.get("UMODEL"), shutil.which("umodel"), shutil.which("umodel.exe")):
+    for c in (hint, os.environ.get("UMODEL"), bundled_umodel(), shutil.which("umodel"), shutil.which("umodel.exe")):
         if c and os.path.isfile(c):
             return c
+    return None
+
+
+def bundled_umodel():
+    """umodel shipped next to the converter scripts (companion build: _internal/tools/umodel/umodel[.exe] + SDL2.dll on Windows); None when absent"""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "umodel")
+    for n in ("umodel.exe", "umodel"):
+        f = os.path.join(d, n)
+        if os.path.isfile(f):
+            return f
     return None
 
 

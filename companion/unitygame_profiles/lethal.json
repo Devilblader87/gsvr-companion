@@ -1,4 +1,19 @@
 {
+ "renderers": {"lod0_only": true, "skip_shadows_only": true, "skip_force_rendering_off": true},
  "_doc": "Lethal Company profile for companion/unitygame.py (format: docs/unity_game_converter_MODULE.md). Deliberately minimal: the converter's auto-detected facts (camera, spawn, scale, environment) are used unchanged, exactly as in the ClientSim runs of the Labs LC module (2026-12-04). Gameplay numbers come from the Labs module (lc_core_1_0.md), not from this file. The file must exist and be non-empty: an empty profile makes the companion refuse the build as a broken install.",
- "game": "lethal"
+ "game": "lethal",
+ "cull_by_camera_mask": true,
+ "hide_materials": [
+  "testTrigger",
+  "testTriggerRed"
+ ],
+ "_render_fix": "2026-12-06: cull_by_camera_mask hides layers the MainCamera (mask 0x233b17ff) never draws (Triggers 13, Colliders 11, MapRadar 14, ScanNode 22); hide_materials = the editor debug volumes (testTrigger*, magenta/red translucent boxes) that stay visible on layer 9.",
+ "shader_families": {
+  "overrides": {
+   "Shader Graphs/FurShader": "lit",
+   "Shader Graphs/BlobShader": "transparent",
+   "AirhornTex": "lit"
+  },
+  "_doc": "hand-checked 2026-12-06: Fur = lit + emission (ground fur card), Blob = translucent slime, AirhornTex = a material whose shader is missing in the install (the 'shader name' is the material's own name); read by tools/unity_pack_lint.py"
+ }
 }

@@ -1,0 +1,10 @@
+{
+  "source": "gsvr-frameworks common/pack-sdk/pack_sdk",
+  "revision": "69272cf5a395d55bd87d82385ec93aabf5c9937e",
+  "sha256": {
+    "__init__.py": "90cc3f607e82c10bcd188cafed3118598100b80ef24e50646c6d96d85530fced",
+    "layouts.py": "dfec9aca3a164d9e69ee7dc27e6253fedbd023480f1ae17bade1eb64dee40370",
+    "nfs.py": "67e3e9d7d683104601c085ef98cada078a014df65f55345c2581dd05b6b768be",
+    "unitytex.py": "b5bc6961387682c97429807709305e7e60fb90f90741f2075927e02ee5d13a57"
+  }
+}

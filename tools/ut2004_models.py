@@ -1,7 +1,7 @@
 """UT2004 deathmatch model + sound library for the pack (M5.2): original weapon / pickup / projectile / character meshes and weapon sounds as PREFABS (PREF / PNOD, the world instantiates
 them by name) + AUDI clips, driven by rules["visual"] (tools/ut2004_uc.py visual_rules; asset NAMES + numbers from the user's own UnrealScript export).
-Skeletal meshes (.ukx) go through UE Viewer (psk / psa, MIT; the converter already uses it as a fallback) and are BAKED to pose snapshots (ut2004_skel.py): Udon has no BoneWeight[],
-so every pose (weapon idle / fire / altfire, character idle / run frames / death) is a separate static mesh = one child node of the prefab (first pose active, the rest inactive).
+Skeletal meshes (.ukx) go through UE Viewer (psk / psa, MIT) and bake every original sequence to budgeted VAT clips.
+Udon has no BoneWeight[]; pose snapshots remain the fallback when VAT is unavailable.
 Static meshes (pickups, projectiles) use the own reader. Sounds: ut2004_sound.py. Without rules["visual"] or without umodel the library is skipped (the runtime keeps its placeholders).
 Prefab names: ut2/w1/<Weapon> (first person poses), ut2/w3/<Weapon> (attachment), ut2/pk/<Class> (pickup), ut2/pj/<Class> (projectile), ut2/ch/<n> (character poses).
 Meta (UTGP "models"): per weapon / projectile / pickup / character: prefab names, pose names, view offset / scale in Unity metres, clip names."""
@@ -19,6 +19,62 @@ UU = 0.02
 VAT_TOOLS = os.environ.get("GSVR_VAT_TOOLS", os.path.dirname(os.path.abspath(__file__)))   # vat_baker.py + vat_adapters.py are vendored next to this file (copy of gsvr-frameworks common/vat-animation/tools); missing = pose snapshots as before
 VAT_ON = os.environ.get("GSVR_UT2_VAT", "1") != "0"
 FX_ON = os.environ.get("GSVR_UT2_PEFX", "1") != "0"
+
+
+# Per asset: two RGBA32 textures, at most 2048 x 4096 and 16 MiB combined.
+VAT_MAX_BYTES = 16 * 1024 * 1024
+VAT_MAX_HEIGHT = 4096
+
+
+def animation_role(name, character=False):
+    n = name.lower()
+    if character:
+        if 'taunt' in n or n.startswith('gesture') or n in ('asssmack', 'pthrust', 'throatcut', 'specific_1'):
+            return 'taunt'
+        if 'land' in n: return 'land'
+        if 'jump' in n or 'dodge' in n: return 'jump'
+        if n.startswith('crouch'): return 'crouch'
+        if n.startswith('hit'): return 'hit'
+        if n.startswith('death'): return 'death'
+        if n == 'runb': return 'back_run'
+        if n == 'runl': return 'strafe_l'
+        if n == 'runr': return 'strafe_r'
+        if n.startswith('run'): return 'run'
+        if n.startswith('walk'): return 'walk'
+        if 'burst' in n or n == 'fire': return 'fire'
+        if n.startswith('idle') or 'aimed' in n: return 'idle'
+        return 'loop'
+    if n in ('select', 'pickup'): return 'draw'
+    if n in ('putdown', 'putaway'): return 'holster'
+    if n in ('load', 'reload'): return 'reload'
+    if n in ('charge', 'charged', 'hold'): return 'charge'
+    if n in ('altfire', 'shield'): return 'altfire'
+    if n.endswith('fireend'): return 'loop_end'
+    if n.endswith('fireloop'): return 'loop'
+    if n.endswith('firestart'): return 'loop_start'
+    if n == 'fire': return 'fire'
+    if n in ('run', 'spin', 'spinner'): return 'loop'
+    return 'idle'
+
+
+def animation_clips(anim, preferred, character=False, weapon=''):
+    """One bake per source sequence; retain legacy clip aliases and explicit roles."""
+    cm = {}
+    for alias, seq in preferred.items():
+        if seq and seq not in cm.values(): cm[alias] = seq
+    for seq in (anim or {}).get('seqs', {}):
+        if seq not in cm.values(): cm[seq] = seq
+    records, loops = [], {}
+    for clip, seq in cm.items():
+        role = animation_role(seq, character)
+        roles = [role]
+        if weapon == 'Minigun' and seq.lower() == 'fire': roles += ['loop_start', 'altfire']
+        if weapon == 'Minigun' and role in ('loop', 'loop_end'): roles += ['altfire']
+        lp = role in ('idle', 'run', 'walk', 'strafe_l', 'strafe_r', 'back_run', 'loop')
+        lp = lp or seq.lower() in ('charged', 'hold', 'shield', 'crouch', 'crouchf', 'crouchb', 'crouchl', 'crouchr')
+        loops[clip] = lp
+        records.append(dict(clip=clip, sequence=seq, role=role, roles=roles, loop=lp))
+    return cm, loops, records
 
 
 def _vat_mods():
@@ -139,7 +195,8 @@ class ModelLib:
             return None
         psk = sk.read_psk(f)
         anim = None
-        cand = [os.path.join(d, "MeshAnimation", name + ".psa")] + sorted(glob.glob(os.path.join(d, "MeshAnimation", "*.psa")), key=lambda p: -os.path.getsize(p))
+        anim_name = {"FatLinkGun": "LinkGun"}.get(name, name)
+        cand = [os.path.join(d, "MeshAnimation", anim_name + ".psa")] + sorted(glob.glob(os.path.join(d, "MeshAnimation", "*.psa")), key=lambda p: -os.path.getsize(p))
         names = {b[0] for b in psk["bones"]}
         for c in cand:
             if not os.path.isfile(c):
@@ -150,7 +207,10 @@ class ModelLib:
                 except (ValueError, OSError):
                     self.psa[c] = None
             a = self.psa[c]
-            if a is not None and names <= set(a["bones"]):
+            # FatLinkGun adds Dummy02, an unanimated helper absent from LinkGun.psa.
+            # Only this known association may omit it; the adapter keeps bind locals.
+            required = names - {"Dummy02"} if name == "FatLinkGun" and os.path.basename(c) == "LinkGun.psa" else names
+            if a is not None and required <= set(a["bones"]):
                 anim = a; break
         texs, scale = [], 1.0
         r = us.lookup_cls(self.inst, path, "SkeletalMesh")
@@ -197,7 +257,7 @@ class ModelLib:
         vb, ad = self.vatm
         try:
             rig = ad.ut2004_rig(sk, psk, anim, clipmap, conv=CONV, uu=UU, scale=scale, loop=loops)
-            bk = vb.bake_rig(rig, "packed", step=step)
+            bk = vb.bake_rig(rig, "packed", step=step, max_height=VAT_MAX_HEIGHT, max_bytes=VAT_MAX_BYTES)
         except (ValueError, KeyError, IndexError) as ex:
             self.log("ut2004 vat %s skipped: %s" % (pname, ex)); return None
         mats = [self.mat(skins.get(s) or (texs[s] if s < len(texs) else None), "%s_%d" % (matkey, k)) for k, s in enumerate(rig["slots"])]   # one material per submesh even when two slots share a texture
@@ -211,6 +271,8 @@ class ModelLib:
         self.add_prefab(pname, [(-1, [], "root", -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0), 0),
                                 (mid, mats, "vat", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0), node_flags)])
         self.stat["vat"] += 1; self.stat["vat_bytes"] += bk["meta"]["bytes"]
+        self.vat_budget = {k: bk["meta"][k] for k in ("width", "height", "bytes", "total_frames", "step")}
+        self.vat_budget["clips"] = len(bk["meta"]["clips"])
         return [c["name"] for c in bk["meta"]["clips"]]
 
     def pick_anim(self, anim, *names):
@@ -277,9 +339,11 @@ class ModelLib:
                     poses.append(("fire%d" % k, sq, int((anim["seqs"][sq]["frames"] if sq else 0) * FIRE_FRAC)))
                     if sq and sq not in cm.values():
                         cm["fire%d" % k] = sq
-                vclips = self.vat_prefab("ut2/w1/" + w, ("w1", mesh), psk, anim, cm, {n: n == "idle" for n in cm}, ds, self.skins_of(wp), texs, "wpnvat:" + w, step=2) if "idle" in cm else None
+                cm, loops, animations = animation_clips(anim, cm, weapon=w)
+                vclips = self.vat_prefab("ut2/w1/" + w, ("w1", mesh), psk, anim, cm, loops, ds, self.skins_of(wp), texs, "wpnvat:" + w, step=2) if cm else None
                 if vclips:
                     meta["w1"] = "ut2/w1/" + w; meta["poses"] = []; meta["vat"] = vclips
+                    meta["animations"] = animations; meta["vat_budget"] = self.vat_budget
                 else:
                     nodes = [(-1, [], "root", -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0), 0)]
                     for pn, sq, fr in poses:
@@ -400,9 +464,10 @@ class ModelLib:
             idle_q, run_q = self.pick_anim(anim, "Idle_Rest", "Idle_Rifle"), self.pick_anim(anim, "RunF", "WalkF")
             death_q, fire_q = self.pick_anim(anim, "DeathF", "DeathB"), self.pick_anim(anim, "Biggun_Burst", "Rifle_Burst", "Fire")
             cm = {k: q for k, q in (("idle", idle_q), ("run", run_q), ("fire", fire_q), ("death", death_q)) if q}
-            vclips = self.vat_prefab("ut2/ch/%d" % out, ("ch", c["mesh"]), psk, anim, cm, {"idle": True, "run": True, "fire": False, "death": False}, msc, skins, texs, "chvat%d" % out) if run_q and idle_q else None
+            cm, loops, animations = animation_clips(anim, cm, character=True)
+            vclips = self.vat_prefab("ut2/ch/%d" % out, ("ch", c["mesh"]), psk, anim, cm, loops, msc, skins, texs, "chvat%d" % out) if cm else None
             if vclips:
-                self.meta["chars"].append(dict(name=c["name"], prefab="ut2/ch/%d" % out, poses=[], run=0, vat=vclips))
+                self.meta["chars"].append(dict(name=c["name"], prefab="ut2/ch/%d" % out, poses=[], run=0, vat=vclips, animations=animations, vat_budget=self.vat_budget))
                 out += 1
                 continue
             pose_spec = [("idle", self.pick_anim(anim, "Idle_Rest", "Idle_Rifle"), 0, 0)]
@@ -421,6 +486,17 @@ class ModelLib:
             self.meta["chars"].append(dict(name=c["name"], prefab="ut2/ch/%d" % out, poses=[p[0] for p in pose_spec], run=RUN_FRAMES))
             out += 1
 
+    def degraded(self):
+        """'' = full library; else why the skeletal part (first-person weapon models, bot characters) is missing"""
+        if not self.umodel:
+            return "UE Viewer (umodel) not found: no skeletal meshes (weapon viewmodels, bot characters); install umodel / set UMODEL / bundle tools/umodel"
+        miss = []
+        if not self.meta.get("chars"):
+            miss.append("no bot characters")
+        if not any(w.get("w1") for w in self.meta.get("weapons", {}).values()):
+            miss.append("no weapon viewmodels")
+        return ("skeletal export produced nothing: " + ", ".join(miss)) if miss else ""
+
     def run(self, visual):
         cap = self.cv.tex_cap
         self.cv.tex_cap = min(cap, TEX_CAP)                # weapon / character skins are small on screen: 512 px keeps the pack well under the size guard
@@ -437,5 +513,9 @@ class ModelLib:
         for n, v in (visual.get("pickups") or {}).items():
             self.pickup(n, v)
         self.characters()
+        dg = self.degraded()
+        if dg:
+            self.meta["degraded"] = dg
+            self.log("ut2004 models: DEGRADED: " + dg)      # never silent: the companion log (and the world's [UT2004] GFX DEGRADED line) say it
         self.log("ut2004 models: %d prefabs, %d baked poses, %d clips, skipped %s" % (self.stat["prefabs"], self.stat["skel_poses"], self.stat["clips"], self.stat["skipped"][:6]))
         return self.meta
