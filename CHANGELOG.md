@@ -2,6 +2,14 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.21 (beta channel test build)
+
+- Local-only: listens on 127.0.0.1 only, checks the Host header, no export of converted packs; building checks that your own install is present. Personal-use notice (EN/DE/JA).
+- New setting Conversion speed (Eco / Balanced / Max); default unchanged.
+- Faster Unity game builds; live requests are served before warm-up requests.
+- Unreal Tournament 2004: single-layer terrain maps (DM-1on1-Irondust) convert. Need for Speed Underground 2: tuning jobs skipped for cars without tuning parts.
+- Fixed a Settings tab layout crash; every tab is now opened by an automatic test.
+
 ## 0.9.67-beta.1 (beta channel test build)
 
 **Update channel Stable / Beta** - Settings -> Update channel. Beta gets the test builds for new games first (tags `beta/<version>`; companions up to 0.9.66 never see them). Stable is the default; a beta build (GSVR-Setup-beta.exe) starts on Beta.

@@ -83,6 +83,14 @@ Test builds for new games (right now Need for Speed Underground 2) are published
 
 **Deutsch:** Testversionen für neue Spiele (derzeit Need for Speed Underground 2) erscheinen ab 0.9.67-beta.1 als Vorabversionen mit dem Tag `beta/<Version>`. Du bekommst sie, indem du einmal `GSVR-Setup-beta.exe` aus der neuesten Beta-Version installierst (startet im Beta-Kanal) oder in einem Companion ab 0.9.67 **Einstellungen -> Update-Kanal -> Beta** wählst (erweiterte Ansicht); der Companion aktualisiert sich dann selbst auf die neueste Testversion. **Stabil** bleibt der Standard und bekommt nur reguläre Versionen. Beta-Versionen können unfertig sein; du kannst jederzeit zurück auf Stabil wechseln (die installierte Version bleibt, bis eine neuere stabile Version erscheint).
 
+Latest beta: **0.9.67-beta.21** - the companion now listens on 127.0.0.1 only and has no export of converted packs, a new Conversion speed setting (Eco / Balanced / Max), faster Unity builds, UT2004 and NFSU2 fixes. See the [changelog](CHANGELOG.md).
+
+**Personal use:** Converted files are meant for personal use with your own copy of the game. Do not share, upload or serve them to others. Save exports (.gsvrsave) remain allowed.
+
+**Persönlicher Gebrauch:** Konvertierte Dateien sind für den persönlichen Gebrauch mit deiner eigenen Kopie des Spiels bestimmt. Teile sie nicht, lade sie nicht hoch und stelle sie anderen nicht bereit. Spielstandexporte (.gsvrsave) bleiben erlaubt.
+
+**個人利用:** 変換したファイルは、ご自身が所有するゲームのコピーとともに個人で利用するためのものです。他の人との共有、アップロード、他の人への配信はしないでください。セーブデータ（.gsvrsave）のエクスポートは引き続き利用できます。
+
 ## Save backup / import (experimental)
 
 Worlds can export a save slot: the world writes the data into the VRChat log, the companion collects it and writes a plain `.gsvrsave` file (JSON) to `Documents/GSVR/Saves/<game>/` (`--save-dir` changes the folder). To bring a file back, start the companion with `--import-save FILE` (or use "Import a save file" on the Games tab); the world then pulls it from `http://127.0.0.1:<port>/save/inbox.txt` when you press IMPORT. Nothing is uploaded; the files stay on your PC. Every save that came from outside the world (an imported file, a re-imported export, a hand-edited file) carries a provenance mark that can only get stricter and is shown as an "IMPORTED" badge in the world. The companion cannot prove a file was not edited. A Half-Life / Opposing Force / Blue Shift `.sav` can be imported too (level grain: map, skill, health, armor, suit, weapons with clips, ammo; `companion/hl_sav.py`, converted on your PC, the file is hashed into the IMPORTED mark). Code: `companion/saveio.py`, tests: `python3 -I companion/test_saveio.py`.
