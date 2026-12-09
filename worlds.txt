@@ -23,3 +23,5 @@ wrld_c5be4e6c-6b75-4bba-a516-2e43b738d4ab
 wrld_b2a53dbe-e895-4ea4-a837-8f0c9c3cd89e
 # Unreal Tournament 2004 (test, private)
 wrld_475a4416-9b10-49da-95c8-25defa2123b0
+# GTA Vice City (alpha, private)
+wrld_64700693-3a93-4964-84c4-4c43b4f29945
