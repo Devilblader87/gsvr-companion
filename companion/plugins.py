@@ -62,7 +62,7 @@ ENV = "GSVR_PRIVATE_MODULES"
 DIRNAME = "private_modules"
 MANIFEST = "module.json"
 ENTRY = "gsvr_plugin.py"
-BUILTIN_GAMES = ("ut2004",)        # companion modules of the public build that follow the game protocol (BYOG); registered only by the default search (dirs=None)
+BUILTIN_GAMES = ("ut2004", "gtavc")        # companion modules of the public build that follow the game protocol (BYOG); registered only by the default search (dirs=None)
 
 _games, _strings, _worlds, _menu, _hooks, _converters, _conv_dirs = [], {}, {}, [], {}, [], []
 LOADED, SKIPPED, SEARCHED = [], [], []

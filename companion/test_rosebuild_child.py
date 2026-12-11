@@ -342,7 +342,7 @@ class GuiPoll(unittest.TestCase):
         self.assertEqual(gui.STATUS_TIMEOUT_S, 3.0)
         ok = {"app": "gsvr-companion", "port": 27015}
         # good, slow, slow, slow: the first two misses keep the last status (headline "Running"), the third gives up
-        c = self.ctl([("gsvr", ok), ("slow", None), ("slow", None), ("slow", None), (None, None)])
+        c = self.ctl([("gsvr", ok), ("slow", None), ("slow", None), ("slow", None), (None, None), (None, None), (None, None), (None, None), (None, None), (None, None)])
         self.assertEqual(c.status(), ok)
         for i in (1, 2):
             st = c.status()
@@ -351,7 +351,16 @@ class GuiPoll(unittest.TestCase):
             self.assertEqual(st["_stale"], i)
             self.assertEqual(c.active_port, 27015)
             self.assertNotIn(27015, c.foreign)                         # busy is not "another program"
-        self.assertIsNone(c.status())
+        st = c.status()                                               # a SLOW (busy) service is never dropped: "Busy", data kept
+        self.assertIsNotNone(st)
+        self.assertEqual(st["_stale"], 3)
+        self.assertTrue(gui.headline(st, True, None)[1].startswith("Busy"))
+        self.assertEqual(st["port"], 27015)
+        for _ in range(gui.STATUS_MISSES_MAX + 1):                    # a port that stops answering at all is given up (misses cap)
+            st = c.status()
+            if st is None:
+                break
+        self.assertIsNone(st)
         self.assertEqual(gui.headline(None, True, None)[1], "Starting…")
 
     def test_good_poll_resets_misses(self):

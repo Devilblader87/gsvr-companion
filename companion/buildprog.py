@@ -15,9 +15,13 @@ import contextlib, json, os, signal, subprocess, threading, time
 
 import buildsched, runtime
 
-MAX_JOBS = 4
+MAX_JOBS = 24                  # rows of status.json "build" (was 4: with 12 workers the GUI / progress model saw at most 4 of them)
 DEFAULT_WEIGHT = 10
 KINDS = ("map", "models", "hologram", "war3")
+
+
+class NotApplicable(Exception):
+    """Converter exit 3: skip permanently for this input/converter version."""
 
 
 class Job:
@@ -30,6 +34,7 @@ class Job:
         self.order = []
         self.current = ""              # stage of the last @progress line (status.json "build"[].stage)
         self.best = 0.0                # pct never goes down
+        self.work = None               # buildsched.Work once the run asked the scheduler for a slot (state waiting / running / paused)
 
     def feed(self, line):
         """One stdout line of the converter -> True when it was a progress line (@plan / @progress)."""
@@ -71,8 +76,19 @@ class Job:
                 got += self.plan.get(s, DEFAULT_WEIGHT) * d / t
         return 100.0 * got / tot if tot else None
 
+    def elapsed(self, now=None):
+        """seconds the converter really ran: without the time the job waited for a slot and without the time it was paused for a better job
+        (build_times.json used to store 6000 s for a 11 s UT2004 map that sat paused for hours: every ETA derived from it was nonsense)"""
+        now = time.monotonic() if now is None else now
+        w = self.work
+        ts = getattr(w, "t_start", None) if w is not None else None
+        if ts is None:
+            return now - self.t0
+        paused = getattr(w, "paused_total", 0.0) + ((now - w.paused_at) if getattr(w, "paused_at", None) is not None else 0.0)
+        return max(0.0, now - ts - paused)
+
     def snapshot(self, now=None):
-        el = (now if now is not None else time.monotonic()) - self.t0
+        el = self.elapsed(now)
         pct = self._pct_stages()
         eta = -1.0
         hist_eta = max(0.0, self.hist_s - el) if self.hist_s else None
@@ -90,8 +106,16 @@ class Job:
             eta = hist_eta
         pct = max(self.best, min(pct, 99.0))                 # 100 is never shown: the job disappears when the converter exits
         self.best = pct
+        state = "building"
+        w = self.work
+        if w is not None:                                    # the scheduler holds this job (waiting for a slot / paused for a better one): NOT converting
+            st = getattr(w, "state", None)
+            if st == buildsched.WAITING:
+                state, eta = "waiting", -1.0
+            elif st == buildsched.PAUSED:
+                state, eta = "paused", -1.0
         return {"kind": self.kind, "mod": self.mod, "name": self.name, "pct": int(pct),
-                "eta_s": int(round(eta)) if eta >= 0 else -1, "state": "building", "stage": self.current}
+                "eta_s": int(round(eta)) if eta >= 0 else -1, "state": state, "stage": self.current}
 
     def __enter__(self):
         return self
@@ -136,7 +160,7 @@ class Tracker:
             if job in self.jobs:
                 self.jobs.remove(job)
             if ok:
-                self.history[self.hkey(job.kind, job.mod, job.name)] = max(1.0, time.monotonic() - job.t0)
+                self.history[self.hkey(job.kind, job.mod, job.name)] = max(1.0, job.elapsed())
                 if len(self.history) > 200:
                     for k in list(self.history)[:50]:
                         del self.history[k]
@@ -242,6 +266,8 @@ def run(argv, timeout, on_line=None, **popen_kw):
                        cancel_check=token.is_set if token is not None else None)
         if work is None:
             raise Cancelled()
+        if isinstance(j, Job):
+            j.work = work
     try:
         return _run_child(argv, timeout, on_line, token, work, popen_kw)
     finally:
@@ -255,6 +281,11 @@ def _run_child(argv, timeout, on_line, token, work, popen_kw):
     if work is not None and os.name == "posix" and "start_new_session" not in popen_kw:
         popen_kw = dict(popen_kw, start_new_session=True)       # its own process group: pausing / killing reaches the bake pool too
         group = True
+    if work is not None and S.env is not None and S.env.speed is not None and S.env.speed() == "max":
+        popen_kw = dict(popen_kw)
+        if popen_kw.get("preexec_fn") is runtime._nice:
+            popen_kw.pop("preexec_fn")
+        popen_kw["creationflags"] = popen_kw.get("creationflags", 0) & ~runtime.BELOW_NORMAL_PRIORITY_CLASS
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                          errors="replace", **popen_kw)
     runtime.limit_child_memory(p)                          # Windows: job memory cap (GSVR_CONV_MEM_MB, default 8 GB)

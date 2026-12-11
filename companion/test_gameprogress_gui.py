@@ -48,6 +48,17 @@ def find_button(w, text):
 
 
 class Rows(unittest.TestCase):
+    def test_not_applicable_is_visible_without_counting_as_failure(self):
+        import gameprogress
+        row = gameprogress.entry('nfsu2', 'Need for Speed Underground 2', {'cars_more': [15, 15]},
+                                 extra={'not_applicable': [{'name': 'nfsu2.car.audio', 'reason': 'no PHYS'}]})
+        st = {'games': [{'id': 'nfsu2', 'found': True, 'root': '/nfs'}],
+              'game_progress': {'games': {'nfsu2': row}}}
+        view = next(r for r in gui.queue_rows(st, ['nfsu2']) if r['id'] == 'nfsu2')
+        self.assertIn('not applicable 1', view['parts_text'])
+        self.assertEqual(view['total'], 15)
+        self.assertEqual(view['failed_n'], 0)
+
     def test_queue_rows_follow_the_order_with_real_states(self):
         i18n.set_lang("en")
         st = {"games": [{"id": "valve", "found": True, "root": "/hl"}, {"id": "cstrike", "found": True, "root": "/hl"}], "build": [],

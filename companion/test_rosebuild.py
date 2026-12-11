@@ -92,6 +92,14 @@ class NoInstall(Base):
 
 
 class Builds(Base):
+    def test_detection_prebuilds_every_pack_without_a_request(self):
+        """a detected install (set_install, prebuild=True) queues every pack at once: nothing waits for a world request"""
+        self.m.set_install(self.inst)
+        self.assertTrue(self.m.wait_idle(30))
+        self.assertEqual(sorted(stub.CALLS), sorted(stub.PACKS))
+        st = self.m.state()
+        self.assertTrue(all(p["state"] == "fresh" for p in st["packs"].values()))
+
     def test_on_demand_then_prebuild(self):
         self.m.set_install(self.inst, prebuild=False)
         self.assertEqual(self.m.pack_state(A), "missing")

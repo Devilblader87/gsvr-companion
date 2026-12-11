@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, 'rose_conv'))
+import ro_warpcap as wc  # noqa: E402
 from ro_conv import api, dungeons, jobmaps, maps2, maps3, maps4a, maps4b, maps5, maps5_data, mobsets, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
@@ -55,8 +56,8 @@ class Table(unittest.TestCase):
         self.assertEqual(maps5.MAPS5_BASE, maps4b.MAPS4B_BASE + len(maps4b.NAMES))          # 98: contiguous right behind maps4b 87..97
         self.assertEqual(tuple(api.MAP_ORDER[maps5.MAPS5_BASE:maps5.MAPS5_BASE + N]), maps5.NAMES)
         self.assertEqual([maps5.world_id(m) for m in maps5.NAMES], list(range(98, 98 + N)))
-        self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 110)
+        self.assertLessEqual(len(api.LEGACY_MAP_ORDER), towns.MAX_MAPS)
+        self.assertEqual(len(api.LEGACY_MAP_ORDER), 110)
         for n in maps5.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps5.AREA[n], maps5.AREAS)
@@ -167,8 +168,7 @@ class Warps(unittest.TestCase):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
         self.assertEqual(len(WARPS), 48)
         self.assertEqual(n, 658)
-        self.assertIn('MaxWarps = 768', rd(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoMaps.cs'))
-        self.assertLessEqual(n, 768)
+        self.assertLessEqual(n, wc.max_warps())                                          # GsvrRoMaps.MaxWarps, read from the source
 
     def test_chains_are_real_hops(self):
         g = T.links_of(WARPS)
@@ -184,7 +184,7 @@ class Builder(unittest.TestCase):
     def test_builder_tables(self):
         src = rd(ED, 'GsvrSceneBuilder.Ragnarok.cs')
         names = builder_list(src, 'RoMapNames', True)
-        self.assertEqual(names, list(api.MAP_ORDER))
+        self.assertEqual(names, list(api.LEGACY_MAP_ORDER))
         b = maps5.MAPS5_BASE
         self.assertIn('RoMaps5Base = %d' % b, src)
         self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:], [maps5.LABEL[m] for m in maps5.NAMES])

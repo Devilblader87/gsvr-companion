@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, 'rose_conv'))
+import ro_warpcap as wc  # noqa: E402
 from ro_conv import api, dungeons, jobmaps, maps2, maps3, maps4b, maps4b_data, mobsets, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
@@ -55,8 +56,8 @@ class Table(unittest.TestCase):
         self.assertEqual(tuple(api.MAP_ORDER[maps4b.MAPS4B_BASE:maps4b.MAPS4B_BASE + N]), maps4b.NAMES)
         self.assertEqual([maps4b.world_id(m) for m in maps4b.NAMES], list(range(87, 87 + N)))
         self.assertEqual(maps4b.PLANNED_BASE, maps4b.MAPS4B_BASE)                        # w55: the gap plan is dropped, maps4b follows maps4a contiguously
-        self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 110)
+        self.assertLessEqual(len(api.LEGACY_MAP_ORDER), towns.MAX_MAPS)                   # ids above 254 are extended (docs/ro_map_limit.md)
+        self.assertEqual(len(api.LEGACY_MAP_ORDER), 110)
         for n in maps4b.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps4b.AREA[n], maps4b.AREAS)
@@ -166,8 +167,7 @@ class Warps(unittest.TestCase):
         for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt', 'ro_maps4a_warps.txt', 'ro_maps4b_warps.txt', 'ro_maps5_warps.txt'):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
         self.assertEqual(n, 658)
-        self.assertIn('MaxWarps = 768', rd(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Scripts', 'GsvrRoMaps.cs'))
-        self.assertLessEqual(n, 768)
+        self.assertLessEqual(n, wc.max_warps())                                          # GsvrRoMaps.MaxWarps, read from the source
 
     def test_chains_are_real_hops(self):
         g = T.links_of(WARPS)
@@ -180,7 +180,7 @@ class Builder(unittest.TestCase):
     def test_builder_tables(self):
         src = rd(ED, 'GsvrSceneBuilder.Ragnarok.cs')
         names = builder_list(src, 'RoMapNames', True)
-        self.assertEqual(names, list(api.MAP_ORDER))
+        self.assertEqual(names, list(api.LEGACY_MAP_ORDER))                                # the static table keeps every legacy id; wave A appends the rest at build time
         b = maps4b.MAPS4B_BASE
         self.assertIn('RoMaps4bBase = %d' % b, src)
         self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + N], [maps4b.LABEL[m] for m in maps4b.NAMES])

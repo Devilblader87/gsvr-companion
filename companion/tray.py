@@ -31,6 +31,9 @@ class Tray:
 
     def __init__(self, tip, open_label, quit_label):
         self.tip, self.open_label, self.quit_label = tip, open_label, quit_label
+        self.speed = "default"
+        self.speed_labels = []
+        self.speed_title = ""
         self.events = queue.Queue()
         self.ok = False
         self._hwnd = None
@@ -101,12 +104,16 @@ class Tray:
                 m = u32.CreatePopupMenu()
                 u32.AppendMenuW(m, 0, 1, self.open_label)
                 u32.AppendMenuW(m, 0, 2, self.quit_label)
+                for idx, (level, label) in enumerate(self.speed_labels):
+                    u32.AppendMenuW(m, 0x8 if self.speed == level else 0, 10 + idx, self.speed_title + ": " + label)
                 pt = wintypes.POINT()
                 u32.GetCursorPos(ctypes.byref(pt))
                 u32.SetForegroundWindow(self._hwnd)
                 cmd = u32.TrackPopupMenu(m, 0x0100 | 0x0002, pt.x, pt.y, 0, self._hwnd, None)   # TPM_RETURNCMD | RIGHTBUTTON
                 u32.DestroyMenu(m)
-                if cmd == 1:
+                if 10 <= cmd < 10 + len(self.speed_labels):
+                    self.events.put("speed:" + self.speed_labels[cmd - 10][0])
+                elif cmd == 1:
                     self.events.put("open")
                 elif cmd == 2:
                     self.events.put("quit")

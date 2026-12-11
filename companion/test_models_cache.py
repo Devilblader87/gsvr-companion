@@ -30,6 +30,11 @@ def tail(version_str):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        import cacheguard
+        from unittest.mock import patch
+        key = patch.object(cacheguard, "_KEY", b"t" * 32)
+        key.start()
+        self.addCleanup(key.stop)
         self.d = tempfile.mkdtemp(prefix="mcachetest")
         self.root = os.path.join(self.d, "game")
         for m in MODS:

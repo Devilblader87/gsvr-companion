@@ -493,7 +493,7 @@ class Packs(unittest.TestCase):
         self.assertEqual(nfsu2.validate_pack(r["path"]), r["size"])
         sys.path.insert(0, TOOLS)
         import nfsu2_pack as N
-        s = N.summary(open(r["path"], "rb").read())
+        s = N.summary(nfsu2.open(r["path"], "rb").read())
         self.assertEqual(s["kind"], 1)
         self.assertIn(N.ROLE_BODY, s["mesh_roles"])
         self.assertIn(N.ROLE_WHEEL, s["mesh_roles"])
@@ -526,14 +526,12 @@ class Packs(unittest.TestCase):
         self.assertNotEqual(old["key"], new["key"])
         self.assertTrue(new["key"].endswith("-m") and not old["key"].endswith("-m"))
         lines = open(os.path.join(self.d, "argv.log")).read().splitlines()
-        self.assertEqual(len(lines), 3)  # one plain build, two cheap derivations
+        self.assertEqual(len(lines), 1)  # plain build only; derivations read encrypted parents in memory
         self.assertTrue(v2["key"].endswith("-m2"))
         self.assertNotEqual(v2["key"], new["key"])
         self.assertNotIn("mphy-add", lines[0])
-        self.assertIn("mphy-add", lines[1])
-        self.assertIn("mphy-add", lines[2])
-        self.assertNotIn("--mphy-v2", lines[1])
-        self.assertIn("--mphy-v2", lines[2])
+        for result in (old, new, v2):
+            self.assertEqual(nfsu2.validate_pack(result["path"]), result["size"])
         for version, expected in ((1, new), (2, v2)):
             nfsu2.REQUEST.update({"mphy": version})
             try:
@@ -542,9 +540,115 @@ class Packs(unittest.TestCase):
                 self.assertEqual(hit["path"], expected["path"])
             finally:
                 nfsu2.REQUEST.clear()
-        self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 3)
+        self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 1)
         self.assertTrue(b.build(cache, "nfsu2.car.test", root, log=NOLOG)["cached"])        # the old request is still its own (cached) pack
         self.assertEqual(old["path"], b.build(cache, "nfsu2.car.test", root, log=NOLOG)["path"])
+
+    def test_feng_spec(self):
+        """beta.25: nfsu2.feng.all = the original menu pack (FGUI, tools/nfsu2_ui_pack.py); every other id is refused; its sources are bundled"""
+        self.assertEqual(nfsu2.parse_spec("nfsu2.feng.all"), ("feng", "all"))
+        with self.assertRaises(RuntimeError):
+            nfsu2.parse_spec("nfsu2.feng.main")
+        tf = toolfiles.tool_files(TOOLS)
+        for rel in nfsu2.FENG_SOURCES:
+            if rel.startswith("../"):
+                self.assertTrue(os.path.isfile(os.path.join(TOOLS, rel)), rel)
+                spec = open(os.path.join(os.path.dirname(os.path.abspath(nfsu2.__file__)), "packaging", "gsvr.spec"), encoding="utf-8").read()
+                self.assertIn('"common", "ui", "feng_ui.py"), "common/ui")', spec)
+            else:
+                self.assertIn(rel, tf)
+        root = synth_install(os.path.join(self.d, "NFSU2"))
+        b = nfsu2.PackBuilder(converter=os.path.join(TOOLS, nfsu2.CONVERTER), frozen=False, python=sys.executable)
+        with self.assertRaises(RuntimeError):                    # an install without the front-end files: a clean error, the world keeps its own menus
+            b.build(os.path.join(self.d, "cache"), "nfsu2.feng.all", root, log=NOLOG)
+
+    def test_vphy_vehicle_profile(self):
+        """beta.25: vphy=1 = the plain car pack + a VPHY section (26 floats, evidenced brakes) under its own -vp1 cache key; the plain,
+        mphy=1 and mphy=2 answers (path, key, bytes) are the same before and after a vphy=1 request; an unsupported SPEED2.EXE = no section"""
+        sys.path.insert(0, TOOLS)
+        import nfsu2_vphy
+        root = synth_install(os.path.join(self.d, "NFSU2"))
+        bun = os.path.join(root, "GLOBAL", "GLOBALB.BUN")
+        raw = bytearray(open(bun, "rb").read())
+        at = raw.index(b"TEST")
+        rec = raw[at:at + 2192]                                   # make the synthetic record pass the native checks (wheel indices, tyres, gearboxes, brakes)
+        for i in range(4):
+            struct.pack_into("<I", rec, 0x138 + 0x30 * i, i)
+            struct.pack_into("<2f", rec, 0x130 + 0x30 * i, 0.33, 0.22)
+        for off in (0x1E0, 0x200, 0x650, 0x670):
+            struct.pack_into("<5f", rec, off, 10, 1, 1, 1.5, 1.25)
+        for off in (0x2C0, 0x460, 0x4A0, 0x4E0):
+            struct.pack_into("<6f", rec, off, 0.8, 400, 3.54, 4, 0.5, 0.04)
+            struct.pack_into("<I", rec, off + 0x18, 6)
+            struct.pack_into("<9f", rec, off + 0x1C, 2, -3.79, 0, 3.79, 2.32, 1.62, 1.27, 1.05, 0.92)
+        struct.pack_into("<3f", rec, 0x384, 0.5, 0.4, 0.25)
+        struct.pack_into("<3f", rec, 0x6C0, 0.7, 0.6, 0.3)
+        raw[at:at + 2192] = rec
+        open(bun, "wb").write(raw)
+        src = os.path.join(self.d, "p.gsn")
+        with open(src, "wb") as fh:
+            fh.write(tiny_pack())
+        conv = os.path.join(self.d, "fake.py")
+        with open(conv, "w") as fh:
+            fh.write("import shutil, sys\nshutil.copyfile(%r, sys.argv[-1])\n" % src)
+        b = nfsu2.PackBuilder(converter=conv, frozen=False, python=sys.executable)
+        cache = os.path.join(self.d, "cache")
+
+        def ask(flag):
+            nfsu2.REQUEST.clear()
+            if flag:
+                nfsu2.REQUEST.update({"vphy": True} if flag == "v" else {"mphy": flag})
+            try:
+                r = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
+            finally:
+                nfsu2.REQUEST.clear()
+            return r["key"], r["path"], open(r["path"], "rb").read()
+        before = [ask(f) for f in (False, True, 2)]
+        k3, p3, unsupported = ask("v")                              # placeholder SPEED2.EXE: not the evidenced build -> the plain bytes under the -vp1 key
+        self.assertTrue(k3.endswith("-vp1") and "-m" not in k3[-6:-4])
+        self.assertEqual(unsupported, before[0][2])
+        os.remove(p3)
+        exe = open(os.path.join(root, "SPEED2.EXE"), "rb").read()
+        tool = nfsu2._load_tool("nfsu2_vphy.py", "nfsu2_vphy")      # the builder executes the same file; its constant is patched through the file-level default below
+        self.assertEqual(tool.EXECUTABLE_SHA256, nfsu2_vphy.EXECUTABLE_SHA256)
+        real = nfsu2._load_tool
+
+        def patched(script, name):
+            m = real(script, name)
+            if name == "nfsu2_vphy":
+                m.EXECUTABLE_SHA256 = hashlib.sha256(exe).hexdigest()
+            return m
+        nfsu2._load_tool = patched
+        try:
+            k3, p3, got = ask("v")
+        finally:
+            nfsu2._load_tool = real
+        self.assertTrue(k3.endswith("-vp1") and "-m" not in k3[-6:-4])
+        self.assertEqual(nfsu2.validate_pack(p3), len(got))
+        prof = nfsu2_vphy.read_profile(got)
+        self.assertEqual(len(prof), 26)
+        self.assertEqual(prof[:3], [1.0, 2.0, 0.0])                 # version 1, flags 2 = brakes only
+        self.assertGreater(prof[3], 0)
+        self.assertEqual(prof[6:], [0.0] * 20)                      # no tyre / aero / damage group
+        self.assertNotIn(b"MPHY", got[:32 + 16 * 64])
+        plain = before[0][2]
+        self.assertEqual(len(got), len(plain) + 16 + 104)
+        n = struct.unpack_from("<i", plain, 12)[0]
+        self.assertEqual(got[32 + 16 * (n + 1):len(plain) + 16], plain[32 + 16 * n:])     # every section byte of the plain pack is unchanged
+        self.assertIsNone(nfsu2_vphy.read_profile(plain))
+        nfsu2.REQUEST.update({"mphy": 2, "vphy": True})             # both tokens: their own key (the placeholder executable gives neither section here)
+        try:
+            both = b.build(cache, "nfsu2.car.test", root, log=NOLOG)
+        finally:
+            nfsu2.REQUEST.clear()
+        self.assertTrue(both["key"].endswith("-m2-vp1"))
+        self.assertEqual(nfsu2.cache_file_parts(os.path.basename(p3)), ("car", "test", b.version))      # the prune sees a current-version car pack ...
+        self.assertEqual(nfsu2.cache_file_parts(os.path.basename(both["path"])), ("car", "test", b.version))
+        b.prune(cache, before[0][1], log=NOLOG)                     # ... so a prune started by ANOTHER build keeps it (it was dropped before the download)
+        self.assertTrue(os.path.isfile(p3) and os.path.isfile(both["path"]))
+        self.assertEqual(nfsu2.cache_file_parts("nfsu2-feng-all-0123456789abcdef-" + b.version + ".gsn"), ("feng", "all", b.version))
+        self.assertIn("feng", nfsu2.ALWAYS_PINNED_KINDS)
+        self.assertEqual([ask(f) for f in (False, True, 2)], before)   # old requests: same key, same file, same bytes after the vphy=1 build
         self.assertEqual([r for r, _s, _m in nfsu2.input_files(root, "car", "test")].count("SPEED2.EXE"), 0)
         self.assertEqual([r for r, _s, _m in nfsu2.input_files(root, "car", "test", True)].count("SPEED2.EXE"), 1)
         self.assertEqual([r for r, _s, _m in nfsu2.input_files(root, "tune", "test", True)].count("SPEED2.EXE"), 0)
@@ -567,12 +671,14 @@ class Packs(unittest.TestCase):
         self.assertEqual(len(open(os.path.join(self.d, "argv.log")).read().splitlines()), 1)
         old_budget = nfsu2.KIND_BUDGET_GB
         try:
-            nfsu2.KIND_BUDGET_GB = dict(old_budget, car=2.5 * r0["size"] / 1024 ** 3)      # room for two car packs, not five
             for i in range(4):
                 os.makedirs(os.path.join(root, "CARS", "C%d" % i))
                 open(os.path.join(root, "CARS", "C%d" % i, "GEOMETRY.BIN"), "wb").close()
                 r = b.build(cache, "nfsu2.car.c%d" % i, root, log=NOLOG)
                 os.utime(r["path"], (1000 + i, 1000 + i))
+            # The disk budget includes authenticated metadata/envelope overhead.
+            largest = max(os.path.getsize(os.path.join(cache, name)) for name in os.listdir(cache) if name.endswith('.gsn'))
+            nfsu2.KIND_BUDGET_GB = dict(old_budget, car=2.5 * largest / 1024 ** 3)
             b.prune(cache, "")
         finally:
             nfsu2.KIND_BUDGET_GB = old_budget
@@ -646,6 +752,106 @@ class Packs(unittest.TestCase):
             pn.start()
             self.assertFalse(pn.step(types.SimpleNamespace(lock=threading.Lock(), index={}, args=state.args), FakeBuilder(city), log=NOLOG))
             self.assertFalse(pn.active())
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_catlas_negotiation(self):
+        """shared city atlas (docs/nfsu2_city_atlas.md): nfsu2.catlas.<r> is a new spec kind; a tile built with the negotiated token catlas=1 gets
+        --catlas and its own -ca<REV> cache key; every request WITHOUT the token (the old worlds) keeps argv, key, file and bytes exactly as before."""
+        self.assertEqual(nfsu2.parse_spec("nfsu2.catlas.a"), ("catlas", "a"))
+        for bad in ("nfsu2.catlas.z", "nfsu2.catlas.ab", "nfsu2.catlas.", "nfsu2.catlas.a1"):
+            with self.assertRaises(RuntimeError, msg=bad):
+                nfsu2.parse_spec(bad)
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+        self.assertEqual(nfsu2.CATLAS_REV, N.CITY_ATLAS_REV)                       # the key suffix and the converter's layout revision move together
+        m = nfsu2.CACHE_FILE.match("nfsu2-catlas-a-0123456789abcdef-v-0123456789ab-ca1.gsn")
+        self.assertEqual((m.group(1), m.group(2), m.group(3)), ("catlas", "a", "v-0123456789ab"))
+        m = nfsu2.CACHE_FILE.match("nfsu2-tile-a17-0123456789abcdef-v-0123456789ab-ca1.gsn")
+        self.assertEqual((m.group(1), m.group(2), m.group(3)), ("tile", "a17", "v-0123456789ab"))
+        self.assertIsNotNone(nfsu2.CACHE_FILE.match("nfsu2-tile-a17-0123456789abcdef-v-0123456789ab.gsn"))
+        self.assertIsNotNone(nfsu2.CACHE_FILE_LOOSE.match("nfsu2-catlas-a-0123456789abcdef-v-0123456789ab-ca1.gsn"))
+        root = os.path.join(self.d, "NFSU2")
+        os.makedirs(os.path.join(root, "TRACKS"))
+        for f in ("STREAML4RA.BUN", "L4RA.BUN", "LOC4DYNTEX.BIN"):
+            with open(os.path.join(root, "TRACKS", f), "wb") as fh:
+                fh.write(b"x" * 16)
+        src = os.path.join(self.d, "p.gsn")
+        with open(src, "wb") as fh:
+            fh.write(tiny_pack(3))
+        log = os.path.join(self.d, "argv.log")
+        conv = os.path.join(self.d, "fake.py")
+        with open(conv, "w") as fh:
+            fh.write("import shutil, sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[sys.argv.index('--out') + 1])\n" % (log, src))
+        b = nfsu2.PackBuilder(converter=conv, frozen=False, python=sys.executable)
+        cache = os.path.join(self.d, "cache")
+
+        def ask(spec, flags=None):
+            nfsu2.REQUEST.clear()
+            nfsu2.REQUEST.update(flags or {})
+            try:
+                r = b.build(cache, spec, root, log=NOLOG)
+            finally:
+                nfsu2.REQUEST.clear()
+            return r["key"], r["path"], open(r["path"], "rb").read()
+        k0, p0, d0 = ask("nfsu2.tile.a17")
+        self.assertFalse(k0.endswith("-ca1"))
+        k1, p1, d1 = ask("nfsu2.tile.a17", {"catlas": True})
+        self.assertTrue(k1.endswith("-ca1") and k1 == k0 + "-ca1" and p1 != p0)
+        ka, pa, _da = ask("nfsu2.catlas.a")
+        self.assertTrue(ka.endswith("-ca1"))
+        ka2, _p, _d = ask("nfsu2.catlas.a", {"catlas": True})                          # the token does nothing to the atlas pack itself
+        self.assertEqual(ka2, ka)
+        argvs = open(log).read().splitlines()
+        self.assertEqual(len(argvs), 3)                                                # plain tile, catlas tile, atlas: three builds
+        self.assertNotIn("--catlas", argvs[0]); self.assertIn("--catlas", argvs[1]); self.assertNotIn("--catlas", argvs[2])
+        self.assertTrue(argvs[2].startswith("build catlas a ") or " build catlas a " in " " + argvs[2])
+        self.assertEqual(ask("nfsu2.tile.a17"), (k0, p0, d0))                          # the old request: same key, same file, same bytes, no rebuild
+        self.assertEqual(len(open(log).read().splitlines()), 3)
+
+    def test_tile_prebuild_catlas_variant(self):
+        """TilePrebuild: plain tiles until a live request negotiated catlas=1; then the shared atlas is built ONCE first (alone), the tiles after it
+        carry the REQUEST flag; a failed atlas leaves the tiles plain and is not retried."""
+        d = tempfile.mkdtemp(prefix="nfscatlaspre")
+        try:
+            city = os.path.join(d, "city.gsc")
+            with open(city, "wb") as fh:
+                fh.write(gsc1([(0, -10, -10, 0, 0), (1, 0, 0, 10, 10), (2, 100, 100, 110, 110)]))
+            state = types.SimpleNamespace(lock=threading.Lock(), index={"nfsu2": {"game_root": d}}, args=types.SimpleNamespace(cache_dir=d))
+
+            class FakeBuilder:
+                def __init__(self, fail_atlas=False):
+                    self.calls, self.fail_atlas, self.pinned = [], fail_atlas, []
+
+                def pin(self, specs):
+                    self.pinned += list(specs)
+
+                def build(self, cache_dir, spec, root, log=print):
+                    self.calls.append((spec, bool(nfsu2.REQUEST.get("catlas", False))))
+                    if spec.startswith("nfsu2.city."):
+                        return {"path": city, "size": 1, "seconds": 0.0, "cached": False}
+                    if spec.startswith("nfsu2.catlas.") and self.fail_atlas:
+                        raise RuntimeError("synthetic atlas failure")
+                    return {"path": city, "size": 7, "seconds": 0.0, "cached": True}
+
+            p = nfsu2.TilePrebuild(max_tiles=2)
+            p.start()
+            b = FakeBuilder()
+            p.step(state, b, log=NOLOG)                                                # plan
+            p.step(state, b, log=NOLOG)                                                # plain tile (no live catlas request yet)
+            p.catlas = True                                                            # companion.py: a live request carried catlas=1
+            for _ in range(4):
+                p.step(state, b, log=NOLOG)
+            self.assertEqual(b.calls, [("nfsu2.city.a", False), ("nfsu2.tile.a0", False), ("nfsu2.catlas.a", False), ("nfsu2.tile.a1", True)])
+            self.assertIn(("catlas", "a"), b.pinned)
+            self.assertEqual(nfsu2.REQUEST.d, {})                                      # the prebuild thread never leaks the flag
+            p2 = nfsu2.TilePrebuild(max_tiles=2)
+            p2.start(); p2.catlas = True
+            b2 = FakeBuilder(fail_atlas=True)
+            for _ in range(5):
+                p2.step(state, b2, log=NOLOG)
+            self.assertEqual([c for c in b2.calls if c[0].startswith("nfsu2.catlas.")], [("nfsu2.catlas.a", False)])          # tried once
+            self.assertTrue(all(not f for s_, f in b2.calls if s_.startswith("nfsu2.tile.")))                                  # tiles stay plain
         finally:
             shutil.rmtree(d, ignore_errors=True)
 

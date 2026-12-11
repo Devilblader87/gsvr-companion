@@ -15,6 +15,7 @@ import os, sys, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ug2geom import bhash
 import paints
+from carparts import NotApplicable
 
 S_FRONT, S_REAR, S_BODY, S_HOOD, S_SKIRT, S_SPOILER, S_HEAD, S_TAIL, S_RIM, S_VINYL_COL, S_VINYL, S_NEON, S_PALETTE, S_BRAND = \
     1, 2, 6, 9, 11, 12, 14, 15, 28, 49, 50, 54, 65, 67
@@ -126,11 +127,13 @@ def vinyls(db):
 def catalog(gb, car, geo_hashes=None, spoiler_hashes=None, wheel_libs=None, db=None):
     """The tuning catalog of one car from the GLOBALB buffer: {car, type, paints, bodykits, spoilers, rims, neon, palette, vinyls}."""
     import globalb_dump
+    if db is None and 0x34603 not in paints._chunks(gb):
+        raise NotApplicable('%s has no tuning parts' % car.upper())
     db = db or paints.PartDB(gb)
     cars = [r[:0x20].split(b'\0')[0].decode('latin1') for r in globalb_dump.records(gb)]
     ids = car_type_ids(db, cars)
     car = car.upper()
-    if car not in ids: raise KeyError('%s has no tuning parts' % car)
+    if car not in ids: raise NotApplicable('%s has no tuning parts' % car)
     return {'car': car, 'type': ids[car], 'paints': paints.body_paints(gb, db), 'bodykits': bodykits(db, car, ids[car], geo_hashes),
             'spoilers': spoilers(db, spoiler_hashes), 'rims': rims(db, wheel_libs), 'neon': neon(db), 'palette': palette(db), 'vinyls': vinyls(db)}
 

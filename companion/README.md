@@ -4,9 +4,17 @@ A small local program the player runs on their own Windows PC next to VRChat. It
 in their Steam library, converts maps from **their own install** into packs, and serves them to the VRChat
 world over `http://127.0.0.1` (one of three fixed ports, see "Ports") only. The world itself contains no Valve assets.
 
+**Personal use:** Converted files are for personal use with your own copy of the game. Do not share or upload them, or serve them to other people. Save exports (.gsvrsave) remain allowed.
+
+**Persönlicher Gebrauch:** Konvertierte Dateien sind für den persönlichen Gebrauch mit deiner eigenen Kopie des Spiels bestimmt. Teile sie nicht, lade sie nicht hoch und stelle sie anderen nicht bereit. Spielstandexporte (.gsvrsave) bleiben erlaubt.
+
+**個人利用:** 変換したファイルは、ご自身が所有するゲームのコピーとともに個人で利用するためのものです。他の人との共有、アップロード、他の人への配信はしないでください。セーブデータ（.gsvrsave）のエクスポートは引き続き利用できます。
+
+The companion serves 127.0.0.1 only (peer and Host are checked), offers no raw-pack export, and builds only from an installed copy of your own game (light check: install present, key files plausible). Cache encryption is optional and off by default (`GSVR_CACHE_ENCRYPT=1`). See [the threat model](../docs/anti_redistribution.md).
+
 **Community:** questions, ideas, bug reports? Join our Discord: https://discord.gg/nc2rw6Snx
 
-The companion is Python 3 stdlib only (3.9+; tested with 3.9 and 3.14 on macOS). Players get it as a
+The companion uses Python 3 (3.9+; `cryptography` only for the optional cache encryption; tested with 3.9 and 3.14 on macOS). Players get it as a
 **Windows app** (`GSVR.exe`, a PyInstaller build, no Python needed) that updates itself from our Gitea releases;
 the same code also runs from source. Files:
 
@@ -22,11 +30,11 @@ the same code also runs from source. Files:
 | `vdf.py` | Valve KeyValues (`.vdf` / `.acf`) parser |
 | `logwatch.py` | tails the newest VRChat `output_log_*.txt`, follows rotation, parses `[GSVR-REQ]` |
 | `builder.py` | runs the converter (`tools/pack.py`) as a subprocess, pack cache, sanity checks (`validate_pack`) |
-| `prebuilt.py` | `--prebuilt-dir` mode: serves already-built packs, no game files, no converter |
+| `prebuilt.py` | legacy `--prebuilt-dir` indexing; HTTP refuses packs without authenticated source records |
 | `models.py` | weapon model + sound pack (GSM1, `tools/modelpack.py`): `/pack/models.bin`, `models=` command, `validate_models`, cache |
 | `buildprog.py` | build progress: converters print `@plan stage=weight ...` / `@progress <stage> <done> <total>` (`tools/bprog.py`), the companion streams their stdout per job and publishes `status.json` `build`: `[{kind: map\|models\|hologram\|war3, mod, name, pct 0-100, eta_s (-1 unknown), state, stage}]` (empty = idle; eta from the rate, or the last build of the same key in `<cache>/build_times.json`); GUI bars + world HUD (`GsvrBuildHud`) read it, the Labs load room shows `stage` + pct. The in-process Unity converter (unitygame.py) feeds the same tracker (`unity build <spec> <stage> <pct>% (<s> s)` in the log at least every 30 s) |
 | `gameprogress.py` | per-game conversion progress (`status.json` `game_progress`): catalogue of each installed game (NFSU2 tracks/tiles/cars, RO maps, ROSE zones, GoldSrc maps per mod, Unity scenes + a plug-in `game_progress` hook) against the cache, plus `building`, remembered `failed` items with reasons, ETA from recent build durations per kind, and the GUI Pause / Convert-now state; tests `test_gameprogress.py`, `test_gameprogress_gui.py` |
-| `rose.py` | ROSE pack route: serves a ready `rose__<name>.rpg1` (RPG1) from `--rose-dir` (default `<cache>/rose`) as `/pack/rose.rpg1`, `rose=<name>` command, header check (magic, major 1, fileSize, <= 100 MB, no path traversal), `status.json` `rose`. The conversion itself lives in `rosebuild.py` + `rose_conv/` (see the ROSE section below); a pack copied in by hand (no install configured) is still served as is |
+| `rose.py` | ROSE pack route: serves a ready `rose__<name>.rpg1` (RPG1) from `--rose-dir` (default `<cache>/rose`) as `/pack/rose.rpg1`, `rose=<name>` command, header check (magic, major 1, fileSize, <= 100 MB, no path traversal), `status.json` `rose`. The conversion itself lives in `rosebuild.py` + `rose_conv/` (see the ROSE section below); a pack copied in by hand without an authenticated source record is refused at HTTP |
 | `i18n.py` / `i18n_catalog*.py` | ONE string catalog (en / de / ja), `tr()`, language auto-detect (Windows UI language), Japanese-capable UI font |
 | `firstrun.py` / `firstrun_ui.py` / `worlds.py` | Simple view = one dark checklist screen (Your games / VRChat / Allow Untrusted URLs / World connected / App version, next open row highlighted, one big Open-world button, Advanced view link); 1-click preparation, per-world status list + Help (Discord), `vrchat://` links. Screenshots without a real install: `GSVR_UI_DEMO=start\|first\|step\|ready GSVR_LANG=ja GSVR_UI_SHOT=x.png python3 -I companion/ui_demo.py` (simulated, no folders/network); see `docs/design/companion_first_run.md` |
 | `rosefind.py` / `rosebuild.py` / `rose_conv/` | ROSE install detection, build manager (on demand + background), vendored converter; see **ROSE** below |
@@ -141,6 +149,12 @@ certificate (`signtool sign` on `GSVR.exe` + `gsvr-cli.exe` before `release.py p
 
 ## Running it
 
+For source use, install `companion/requirements.txt` in the Python environment
+that runs the app (prefer a virtual environment):
+`python -m pip install -r companion/requirements.txt`.
+The frozen app bundles these dependencies. Isolated `-I` invocations do not see
+user-site packages; install in the virtual environment rather than with `--user`.
+
 ```
 # Windows player: double-click GSVR.exe (GUI). Console variant with the same options as companion.py:
 gsvr-cli.exe [--game-root DIR] [--world-allow …]
@@ -214,34 +228,12 @@ They avoid 27000–27100 (Steam, and FlexLM license servers such as Autodesk's `
 - On Windows the server socket uses `SO_EXCLUSIVEADDRUSE` (not `SO_REUSEADDR`), so a port another program holds
   fails loudly instead of being shared.
 
-### Prebuilt packs (`--prebuilt-dir`) — test clients without the game
+### Legacy prebuilt mode (`--prebuilt-dir`)
 
-```
-# serve <mod>__<map>.bin files, e.g. cstrike__de_dust2.bin
-py -3 -I companion\companion.py --prebuilt-dir D:\gsvr-packs
-# serve bare <map>.bin files as one mod (the packs in work/cs/ as they are)
-python3 -I companion/companion.py --prebuilt-dir work/cs --prebuilt-mod cstrike --vrchat-log-dir <dir>
-```
-The index and ownership come only from the file names (`<mod>__<map>.bin`, names `[A-Za-z0-9_.-]`, max 64
-chars). Mods with packs count as "owned", every other known mod is denied. Other files are ignored, and the
-status/HTTP protocol is the same. Each pack is re-checked every time it is served: magic `GSVn`, ≤ 100 MB,
-and for GSV2 the header's section sizes must fit the file. A truncated or corrupt pack therefore turns into
-`state: error` and is never served. This is a trust-the-operator mode for test VMs: the world cannot tell it
-apart from a real install. `--prebuilt-dir` and `--game-root` are mutually exclusive.
-
-Self-test: `./companion/selftest.sh` (or `python3 -I companion/selftest.py`); `--sabotage` swaps in a
-converter that writes junk and a truncated prebuilt pack, and the test has to come out red. The
-`--prebuilt-dir` part uses the 4 packs in `work/cs/` (`--prebuilt-src` to change that). The port part runs on
-free ports (hidden option `--port-candidates a,b,c` replaces the list): candidate 0 held by a dummy HTTP server
-with non-GSVR JSON → the companion must bind candidate 1; all busy → exit code 3 + the help text; status has
-`app/proto/port`; the port list equals the scene builder's. GUI: `python3 -I companion/gui.py --selftest` (headless, never opens a window: finds the
-companion on candidate 1, ignores the foreign server, keeps the exit-3 message for the red status line, then
-update check + install through the Controller against a fake Gitea). Updater / release / frozen dispatch:
-`python3 -I companion/selftest_update.py` (also part of `selftest.py`): version compare, newer/older/same/
-pre-release/draft, private repo + token, missing asset / missing `.sha256`, bad checksum, path traversal,
-manifest version mismatch, git checkout, mid-swap failure → rollback, frozen-layout swap with a "locked" backup,
-tar.gz exec bits, release.py packaging + upload, `--run-converter` (incl. a real map build through a shim exe).
-Frozen build: `gsvr-cli.exe --selftest`.
+The legacy indexer remains available, but filenames no longer authorize serving.
+Plain or unrecorded packs return HTTP 403. Prepare packs through the normal
+companion using your own installed game. Copied caches require the original
+local profile key and unchanged source files; there is no raw-pack export mode.
 
 ## Protocol between the world and the companion
 
@@ -254,6 +246,7 @@ Commands go the other way through the VRChat output log: Udon `Debug.Log` lines 
 |---|---|---|
 | `GET /status.json` | `{app: "gsvr-companion", proto: 1, port, state: idle|building|ready|error, map, req, size, key, error, seconds, next:{…}, ping, world, world_ok, index_rev, seq, ownership:{mod: bool}}` | poll **at most once per 5 s** (VRChat string-load rate limit is shared by all URLs) |
 | `GET /index.json` | `{rev, mods: {mod: {appid, name, maps: [{name, size, dir}]}}}` (~9 KB for valve+cstrike+czero) | fetch once per session, again when `status.index_rev` changes |
+| `GET /custom.json` | own maps and mods (additive, `index.json` is unchanged): `{v, rev, pending, groups: [{game, kind: maps\|mod, rules, title, supported, reason, note, maps: [{name, spec, dir, size, ok, why, modes, missing, missing_n, pack}]}]}`; see `docs/own_content.md` | once after the index; again every 60 s while `pending` > 0 |
 | `GET /pack/current.bin` | pack for the last `map=` request (GSVn binary) | after status shows `ready` with your `req` |
 | `GET /pack/wait.bin` | long poll (W3VR): held until the build for the latest `map=` request is ready, at most `status.wait` s (`--wait-max`, default 20); then the pack + trailer `[status JSON][u32 LE length]["GSVW"]`, otherwise (still building, error, no request, world not allowed) the status JSON itself. For `war3/__glue` the trailer also has `index_json` (the map list). Other requests are served meanwhile (threaded server) | instead of a status poll when `status.wait` > 0; the world checks the trailer's `req`/`map` like a status (VRCUrls can't carry the req). Old companions answer 404 → poll status.json |
 | `GET /pack/next.bin` | pack for the last `next=` (prefetch) request | e.g. load the next map of a map cycle |
@@ -386,6 +379,16 @@ Source: `companion/mapshare.py`, service in `relay/` (own README: API, limits, d
   passed `validate_map()`, but the same bounded `zlib`/`bz2` calls should be adopted upstream (`tools/mpq.py`).
 - Tests: `companion/test_mapshare.py` and `relay/test_relay.py` (both run from `selftest.sh`).
 
+## Loading package routes (new request forms; old ones are unchanged)
+
+- `GET /pack/held.bin` - the models slot, held until the request that is on its way is built (status.json `"hold"` seconds). A world
+  writes its `[GSVR-REQ] models=...` line and sends this GET in the same moment: one string load per request.
+- `[GSVR-REQ] models=<mod>.bundle.<name> req=<id>` - the companion expands the name (`gtavc.bundle.start`, `gtavc.bundle.area-<tile>`,
+  `gtavc.bundle.edge-<a>-<b>`, `nfsu2.bundle.start`, `nfsu2.bundle.car-<id>`) into one GSB1 box; part 0 is a JSON manifest
+  (`format: gsvr-bundle`, `parts[] {spec, size}`, `rest[]`, `errors[]`).
+- `GET /u/<spec>.bin` - one pack or bundle by URL, no request line (status.json `"url"`). Same loopback / Host / world gate.
+- Details and rules: the module text of `loadpkg.py`. Wheel drive gate over VRChat's OSC output: `oscgate.py`.
+
 ## Security notes
 
 - The HTTP server binds to **127.0.0.1 only** (never 0.0.0.0) and answers only loopback clients, so it is
@@ -439,7 +442,7 @@ The ROSE world (RPG1) needs one pack per zone plus a login/lobby pack and an ava
 
 - **Finding the install:** automatic (registry uninstall entries, Steam libraries, usual folders like `C:\Program Files*\*ROSE*` / `C:\Games\*ROSE*`, top-level folders of fixed drives, time-boxed). Override: the **ROSE folder** row in the GUI (path, Browse, status "found / not found / building zone X NN%", plus "Build all ROSE zones now"), or on the command line `--rose-install DIR`. The choice is saved in the companion config next to the Half-Life settings.
 - **When it builds:** on the first join when the world asks for a pack that is missing or stale (the load room shows "Building <zone> from your ROSE install ... NN%"), and afterwards quietly in the background for the other zones. An on-demand request pre-empts the background build; only one build runs at a time.
-- **Where it goes:** `<cache>/rose/rose__<name>.rpg1` plus a `.json` sidecar (converter version + install fingerprint). A pack is rebuilt when the converter or your install changed. `--rose-dir DIR` moves the folder (also for hand-copied ready packs without an install, e.g. test containers).
+- **Where it goes:** `<cache>/rose/rose__<name>.rpg1` plus a `.json` sidecar (converter version + install fingerprint). A pack is rebuilt when the converter or your install changed. `--rose-dir DIR` moves the folder; serving still requires an authenticated source record and the original install.
 - **Cost:** about 1 minute per zone, about 0.7 GB peak memory, a few hundred MB of disk per zone in total.
 - **Music** needs the `miniaudio` package (bundled in the exe; running from source: `pip install miniaudio`). Without it the packs carry sound effects only (a warning is logged).
 - **No install found:** `status.json` `rose` reports `error` with "ROSE install not found: set the ROSE folder in the companion".
@@ -490,3 +493,20 @@ Oben im selben Tab steht der **Konvertierungsfortschritt** (`status.json` `game_
   launch option wrapper. Off by default.
 - Default `--world-allow` set to the official world ID (the GUI already pre-fills it), the Steamworks ownership check.
 - Linux build in CI (`build_linux.sh` exists; needs a runner and a test on a real desktop).
+
+### Single-instance startup
+
+Each installation allows one GUI and one companion service. Reopening the GUI
+raises its existing window, including from the tray; launching another service
+also activates the GUI when present and exits without binding another port.
+Windows stores OS-locked files and PID/executable/creation-time metadata under
+`%APPDATA%\GSVR`; macOS/Linux development uses `flock` under `~/.cache/GSVR`.
+Locks are released by the OS on crashes; stale metadata is replaced only after
+acquiring the lock. Separate install directories have independent locks.
+
+An unresponsive GUI offers to close the old instance; a headless service prints
+a localized message (interactive terminals also offer to close it). Relaunch
+after it exits. `GSVR_ALLOW_MULTI=1` disables both guards for tests/CI. Converter
+workers, diagnostics, update checks, and the detached update helper do not take
+these locks. The installer remains independent, and GUI language/view restarts
+and update relaunches release their lock before launching the replacement.

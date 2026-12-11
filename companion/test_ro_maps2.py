@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, 'rose_conv'))
+import ro_warpcap as wc  # noqa: E402
 from ro_conv import api, culvert, dungeons, jobmaps, maps2, maps2_data, mobsets, npcs, npcsets, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
@@ -54,8 +55,9 @@ class Table(unittest.TestCase):
         self.assertEqual(maps2.MAPS2_BASE, base)                                         # 27 + 4 + 12 + 7 == 50
         self.assertEqual(tuple(api.MAP_ORDER[maps2.MAPS2_BASE:maps2.MAPS2_BASE + 12]), maps2.NAMES)
         self.assertEqual([maps2.world_id(m) for m in maps2.NAMES], list(range(50, 62)))
-        self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)                         # 62 of the 255 world map ids (w52)
-        self.assertEqual(len(api.MAP_ORDER), 110)                                         # w53: + the 13 maps of the dungeons3 lane (test_ro_maps3.py); w54: + the 12 maps of the maps4a lane (test_ro_maps4a.py), + the 11 of maps4b (ids 87..97)
+        self.assertLessEqual(len(api.LEGACY_MAP_ORDER), towns.MAX_MAPS)                   # 62 of the 255 legacy world map ids (w52); ids above 254 are extended (docs/ro_map_limit.md)
+        self.assertEqual(len(api.LEGACY_MAP_ORDER), 110)                                  # w53: + the 13 maps of the dungeons3 lane (test_ro_maps3.py); w54: + the 12 maps of the maps4a lane (test_ro_maps4a.py), + the 11 of maps4b (ids 87..97)
+        self.assertTrue(all(api.is_extended(m) for m in api.MAP_ORDER[towns.MAX_MAPS:]))  # ids 255.. are flagged extended
         for n in maps2.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps2.AREA[n], maps2.AREAS)
@@ -152,7 +154,7 @@ class Warps(unittest.TestCase):
         n = 0
         for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt'):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
-        self.assertLessEqual(n, 512)                                                     # GsvrRoMaps.MaxWarps
+        self.assertLessEqual(n, wc.max_warps())                                          # GsvrRoMaps.MaxWarps, read from the source
         self.assertEqual(len(WARPS), 58)
 
 
@@ -160,7 +162,7 @@ class Builder(unittest.TestCase):
     def test_builder_tables(self):
         src = rd(ED, 'GsvrSceneBuilder.Ragnarok.cs')
         names = builder_list(src, 'RoMapNames', True)
-        self.assertEqual(names, list(api.MAP_ORDER))
+        self.assertEqual(names, list(api.LEGACY_MAP_ORDER))                                # the static table keeps every legacy id; wave A appends the rest at build time
         b = maps2.MAPS2_BASE
         self.assertIn('RoMaps2Base = %d' % b, src)
         self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + 12], [maps2.LABEL[m] for m in maps2.NAMES])

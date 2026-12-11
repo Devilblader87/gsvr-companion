@@ -15,6 +15,11 @@ import sys, os, struct, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ug2geom, globalb_dump
 
+
+class NotApplicable(Exception):
+    """The requested asset has no applicable original vehicle data (CLI exit 3)."""
+
+
 # material name -> (rgb, alpha, kind)   kind: paint/glass/emit/skip
 MAT = {
     'CARSKIN': (None, 1.0, 'paint'), 'CARBONFIBRE': (None, 1.0, 'carbon'),
@@ -52,7 +57,7 @@ def body_parts(parts, car, kit='KIT00'):
     seen = set(); out = []
     for p in parts:
         n = p['name']; pre = car + '_' + kit + '_'
-        ok = n.startswith(pre) or n == car + '_BASE_A'
+        ok = n.startswith(pre) or n in (car + '_BASE_A', car + '_BODY_A')
         if not ok or any(k in n for k in SKIP_PART): continue
         if 'WHEEL' in n or 'BRAKE_' in n and 'LIGHT' not in n: continue      # wheels/brake discs placed separately
         base = n
@@ -65,20 +70,27 @@ def body_parts(parts, car, kit='KIT00'):
 
 def own_wheels(parts, car, kit='KIT00'):
     """car's own stock wheel/brake parts: -> dict(front_wheel, rear_wheel?, front_brake, rear_brake)"""
-    NL = max(len(p['name']) for p in parts)          # part names are cut at NL chars in GEOMETRY.BIN (long car names lose the A / B suffix)
+    NL = max((len(p['name']) for p in parts), default=0)          # part names are cut at NL chars in GEOMETRY.BIN (long car names lose the A / B suffix)
     def get(s):
         key = car + '_' + kit + '_' + s
         hit = next((p for p in parts if p['name'] == key), None)
-        if hit is None and len(key) > NL:               # nfsu2-allcars: truncated names -> the first part with the cut name is variant A
+        if hit is None and NL and len(key) > NL:               # nfsu2-allcars: truncated names -> the first part with the cut name is variant A
             hit = next((p for p in parts if p['name'] == key[:NL]), None)
         return hit
-    return {'front_wheel': get('FRONT_WHEEL_A'), 'rear_wheel': get('REAR_WHEEL_A') or get('FRONT_WHEEL_A'), 'front_brake': get('FRONT_BRAKE_A'), 'rear_brake': get('REAR_BRAKE_A')}
+    front = get('FRONT_WHEEL_A')
+    rear = get('REAR_WHEEL_A')
+    if front is None:
+        # Original traffic models use TIRE_FRONT, not the player KIT00 slot.
+        front = next((p for p in parts if p['name'] == car + '_TIRE_FRONT_A'), None)
+        rear = next((p for p in parts if p['name'] == car + '_TIRE_REAR_A'), None)
+    return {'front_wheel': front, 'rear_wheel': rear or front, 'front_brake': get('FRONT_BRAKE_A'), 'rear_brake': get('REAR_BRAKE_A')}
 
 def phys_record(install, car):
-    buf = open(os.path.join(install, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
+    with open(_ci_path(install, 'GLOBAL', 'GLOBALB.BUN'), 'rb') as fh:
+        buf = fh.read()
     for r in globalb_dump.records(buf):
         if r[:0x20].split(b'\0')[0].decode('latin1') == car: return r
-    raise KeyError(car)
+    raise NotApplicable('%s has no PHYS record (not a vehicle)' % car)
 
 def wheel_mounts(rec):
     """4 wheels from the physics record at +0x120 + i*0x30: pos xyz, then (+0x10) radius, (+0x14) width?, key idx. -> list of dict(pos, radius, width, front, left)"""
@@ -140,10 +152,13 @@ def mat_of(p, sub_i):
 
 def build(install, car, paint=(200, 20, 30), wheel=None, wheel_hub_z='radius'):
     """-> list of (part, role) ; instantiated geometry in car space (x fwd, y left, z up)"""
-    cd = os.path.join(install, 'CARS', car)
-    parts = ug2geom.parse(open(os.path.join(cd, 'GEOMETRY.BIN'), 'rb').read())
+    cd = _ci_path(install, 'CARS', car)
+    with open(_ci_path(cd, 'GEOMETRY.BIN'), 'rb') as fh:
+        parts = ug2geom.parse(fh.read())
     items = [(p, 'body') for p in body_parts(parts, car)]
     ow = own_wheels(parts, car); rec = phys_record(install, car); mounts = wheel_mounts(rec)
+    if not items:
+        raise NotApplicable('%s has no original body mesh' % car)
     wl = None
     if wheel:
         brand = wheel.split('_')[0]
@@ -151,6 +166,8 @@ def build(install, car, paint=(200, 20, 30), wheel=None, wheel_hub_z='radius'):
     for m in mounts:
         x, y, z = m['pos']; zc = m['radius'] if wheel_hub_z == 'radius' else z
         wp = (wl.get(wheel + '_A') if wl else None) or (ow['front_wheel'] if m['front'] else ow['rear_wheel'])
+        if wp is None:
+            raise NotApplicable('%s has no original wheel mesh' % car)
         flip = wheel_flip(m); pos = (x, y, zc)
         # carfix3: the physics mount is the TYRE CENTRE (10 cars: outer sidewall then sits within ~0-5 cm of the fender lip, like the reference
         # shots; "outer face on the mount" sank it 6-15 cm into the arch). The brake's native origin = the mount too (disc 0..3.5 cm outboard of
@@ -178,3 +195,44 @@ def tri_list(items, paint):
                 T.append((V[a], V[b], V[c], rgb, alpha, kind, name))
     return T
 
+
+
+def _ci_path(root, *names):
+    for name in names:
+        root = os.path.join(root, next((n for n in os.listdir(root) if n.lower() == name.lower()), name))
+    return root
+
+
+def classify(install, cars=None):
+    """Original-data capabilities for every geometry folder; no name allowlist.
+
+    PHYS presence separates vehicles from libraries. A BASE part in the part
+    database separates player cars from traffic. Missing wheels stay explicit.
+    """
+    import paints, tuning, re
+    with open(_ci_path(install, 'GLOBAL', 'GLOBALB.BUN'), 'rb') as fh:
+        gb = fh.read()
+    phys = {r[:32].split(b'\0')[0].decode('latin1') for r in globalb_dump.records(gb)}
+    tune = tuning.car_type_ids(paints.PartDB(gb), phys) if phys and 0x34603 in paints._chunks(gb) else {}
+    cd = _ci_path(install, 'CARS')
+    names = {n.lower(): n for n in os.listdir(cd)
+             if re.fullmatch(r'[A-Za-z0-9_]{1,16}', n) and os.path.isfile(_ci_path(cd, n, 'GEOMETRY.BIN'))}
+    out = {}
+    for cid in sorted(names) if cars is None else cars:
+        car = cid.upper()
+        has_phys, has_tune = car in phys, car in tune
+        row = dict(vehicle_class='player' if has_tune else 'traffic' if has_phys else 'non_vehicle',
+                   phys=has_phys, tuning=has_tune, wheels=[], not_buildable=None)
+        if not has_phys:
+            row['not_buildable'] = 'no PHYS record (not a vehicle)'
+        else:
+            with open(_ci_path(cd, names[cid], 'GEOMETRY.BIN'), 'rb') as fh:
+                parts = ug2geom.parse(fh.read())
+            wheels = own_wheels(parts, car)
+            row['wheels'] = [wheels[k]['name'] for k in ('front_wheel', 'rear_wheel') if wheels[k] is not None]
+            if len(row['wheels']) != 2:
+                row['not_buildable'] = 'no original wheel mesh (no shared wheel substitution)'
+            elif not body_parts(parts, car):
+                row['not_buildable'] = 'no original body mesh'
+        out[cid] = row
+    return out

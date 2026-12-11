@@ -55,8 +55,56 @@ for _m in maps4b.NAMES:
 # maps wave 5 (docs/design/ro_maps5.md, w57): the missing Prontera field ring prt_fild01-03 / 06 / 07 / 09-11 + the Novice Training Grounds new_zone01-04 = ids 98..109 (maps5.MAPS5_BASE, contiguous behind maps4b), on demand like the dungeons
 for _m in maps5.NAMES:
     PACKS.setdefault(_m, {'kind': 'zone', 'label': maps5.LABEL[_m]})
+# All-map expansion is additive: never reassign ids or metadata of the first 110 maps.
+from .all_maps_data import WORLD as ALL_MAPS_WORLD
+from .wave_b_data import NAMES as WAVE_B_NAMES
+LEGACY_MAP_ORDER = tuple(PACKS)
+ADDED_MAPS = tuple(row[0] for row in ALL_MAPS_WORLD)
+for _m in ADDED_MAPS:
+    PACKS.setdefault(_m, {'kind': 'zone', 'label': _m})
 MAP_ORDER = tuple(PACKS)                                       # == GsvrRoMaps.mapNames in the scene (one index per map on both sides)
-PREBUILD_ORDER = tuple(m for m in MAP_ORDER if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES)
+
+# World map id limit (docs/ro_map_limit.md): the world's one-int map word carries the map in bits 1..8 (GsvrRoNetPlayer.cs:27-29,105-126) and
+# keeps 255 for the LOBBY, so legacy wire ids are 0..254. Registry ids 0..254 keep exactly that wire id; a registry id >= 255 (the first is
+# lou_in01) needs the negotiated 16-bit path: it is addressable only after the world declares the extended-id capability revision (EXT_MAP_ID_REV)
+# and its wire id is registry id + 1 (255 stays the lobby, 256 is the first extended id). Packs, requests and saves are map-NAME based
+# (companion/ro_conv/api.py:1-10, GsvrRoSave.cs), so they never carry a map id and stay byte-identical.
+WIRE_MAP_MAX = 254                    # largest legacy world map id (255 = the lobby word)
+WIRE_MAP_EXT_BASE = 256               # first extended wire id (registry id 255 -> 256)
+EXT_MAP_ID_REV = 1                    # world capability revision that declares the extended-id path (0 = legacy only)
+_MAP_ID = dict((m, i) for i, m in enumerate(MAP_ORDER))
+_ADDED_SET = frozenset(ADDED_MAPS)
+# Registry flag: every additive map (wave A/B/C) is an EXTENSION of the frozen 110-map registry, even when its id is
+# still small enough for the legacy 8-bit wire word (is_extended vs needs_extended_wire_id below).
+NEW_MAP_ORDER = ADDED_MAPS
+# The additive maps whose registry id is above the one-int map word (>= 255): they need the negotiated 16-bit path.
+WIRE_EXTENDED_MAP_ORDER = tuple(m for m in MAP_ORDER if _MAP_ID[m] > WIRE_MAP_MAX)
+EXTENDED_MAP_ORDER = WIRE_EXTENDED_MAP_ORDER
+
+
+def world_id(name):
+    """Registry / pack id of a map (0..619) = its index in MAP_ORDER (== the legacy wire id while <= 254)."""
+    return _MAP_ID[name]
+
+
+def is_extended(name):
+    """Registry flag: True for every new (additive) map; False for the frozen legacy 110. A new map below 255 still uses
+    the legacy wire id, so check needs_extended_wire_id() before choosing the wire path."""
+    return name in _ADDED_SET
+
+
+def needs_extended_wire_id(name):
+    """True when the map id is above the one-int map word (wire id > 254): the world must negotiate EXT_MAP_ID_REV first."""
+    return _MAP_ID[name] > WIRE_MAP_MAX
+
+
+def wire_id(name):
+    """Wire map id: 0..254 on the legacy path, registry id + 1 (256..620) on the extended path. Never 255 (the lobby)."""
+    i = _MAP_ID[name]
+    return i if i <= WIRE_MAP_MAX else i + 1
+
+
+PREBUILD_ORDER = tuple(m for m in MAP_ORDER if m not in ADDED_MAPS and m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES)
 # w42 ui-a (docs/design/ro_ui.md): the original interface atlas = its own small pack 'roui' (NOT in PACKS: the world loads every PACKS entry as a map). The build manager
 # serves it like the audio packs (rosebuild merges UI_PACKS); the world asks for it once, right after the start map (GsvrRoFetch ui). Prebuilt right after the start map.
 UI_PACKS = {ui.UI_PACK: {'kind': 'ui', 'label': 'Interface'}}
@@ -70,6 +118,7 @@ NPC_PACKS = dict(npcs.NPC_PACKS)
 _NPC_FIRST = tuple(g for g in npcs.NPC_ORDER if npcs.group_of(MAP_ORDER[0]) == g)
 PREBUILD_ORDER = PREBUILD_ORDER[:3] + _NPC_FIRST + PREBUILD_ORDER[3:] + tuple(g for g in npcs.NPC_ORDER if g not in _NPC_FIRST)
 NO_PREBUILD = frozenset(dungeons.NAMES) | frozenset(jobmaps.NAMES) | frozenset(maps2.NAMES) | frozenset(maps3.NAMES) | frozenset(maps4a.NAMES) | frozenset(maps4b.NAMES) | frozenset(maps5.NAMES)                                    # never built in the background: only when the world asks (docs/design/ro_dungeons.md)
+NO_PREBUILD = NO_PREBUILD | frozenset(ADDED_MAPS)  # status remains ondemand; beta18 queues these last
 SPRITE_PACK = 'prontera'                                       # the ONLY pack with RSAT / RSAN: the world builds the sprite set once
 
 # w36 sound lane (docs/design/ro_sound.md): audio / effect packs next to the map packs. NOT in PACKS (the world loads every PACKS entry as a map); the lead merges them
@@ -87,15 +136,23 @@ class Cancelled(Exception):
     pass
 
 
+def default_build(name):
+    """True only for a name that belongs to the default build set: a MAP_ORDER entry WITHOUT the instance identifier '@'.
+    Wave D rows are catalog-only (docs/ro_all_maps_plan.md) and never in MAP_ORDER; an '@' name is rejected even if a copied
+    MAP_ORDER were to carry one, because the unchanged request protocol cannot address instance identifiers. Unknown names and
+    None / empty return False and never raise. This is a predicate only: no request protocol extension."""
+    return isinstance(name, str) and bool(name) and '@' not in name and name in MAP_ORDER
+
+
 def warm_after(name):
     """rosebuild W10 warm-up hook: the world asked for `name` -> the maps it asks for next (they go to the front of the background queue).
     Towns: the world fetches only the maps resident around the player (GsvrRoMaps.LResident == towns.resident), in map id order; the culvert floors are built after each other once
     one is asked for; the dungeons lane never warms in the background (on demand only, docs/design/ro_dungeons.md)."""
-    if name not in MAP_ORDER or name in dungeons.NAMES or name in jobmaps.NAMES or name in maps2.NAMES or name in maps3.NAMES or name in maps4a.NAMES or name in maps4b.NAMES or name in maps5.NAMES:          # w46 maps2 + w41: the job maps are on demand like the dungeons
+    if name in ADDED_MAPS or name not in MAP_ORDER or name in dungeons.NAMES or name in jobmaps.NAMES or name in maps2.NAMES or name in maps3.NAMES or name in maps4a.NAMES or name in maps4b.NAMES or name in maps5.NAMES:          # w46 maps2 + w41: the job maps are on demand like the dungeons
         return []
     if name in culvert.NAMES:
         return culvert.warm_after(name)
-    return [m for m in towns.warm_after(name, names=MAP_ORDER) if m not in dungeons.NAMES and m not in culvert.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES]
+    return [m for m in towns.warm_after(name, names=MAP_ORDER) if m not in ADDED_MAPS and m not in dungeons.NAMES and m not in culvert.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES]
 
 
 def pack_version(name):
@@ -109,7 +166,20 @@ def pack_version(name):
         from . import audio
         return 'ro-snd-%d' % audio.AUDIO_REV
     rev = PACK_REV.get(name, 0)
-    return VERSION if not rev else '%s-p%d' % (VERSION, rev)
+    from .wave_b_content import version as wave_b_version
+    return (VERSION if not rev else '%s-p%d' % (VERSION, rev)) + wave_b_version(name)
+
+
+def audio_pack(name):
+    """AUDIO_PACKS row of map `name` (`snd_<name>`), or None: wave D maps have no music pack (docs/ro_all_maps_plan.md)."""
+    return AUDIO_PACKS.get('snd_' + name)
+
+
+def audio_version(name):
+    """pack_version of the map's music pack (`pack_version('snd_<name>')`), or None when the map has no audio row."""
+    if audio_pack(name) is None:
+        return None
+    return pack_version('snd_' + name)
 
 
 def _grf_names(folder):
@@ -367,15 +437,16 @@ def item_resnames(vfs):
     return out
 
 
-def mob_sprite_sections(vfs, name, warn=None):
+def mob_sprite_sections(vfs, name, warn=None, sprite_names=None, drop_items=None, source_aliases=None):
     """w34: -> [(tag, version, count, data)] RSAT + RSAN of the fight field `name`: its monsters (MOB_SPRITES, all five anims, FF_SHIFT above MOB_MAX_SIDE) and the
     item sprites of their drops (item_<id>, idle only), scaled like the player: ref height = the Novice of the same client (the world uses one pxM for both sets).
     [] when the map has no monster list or none of its monsters is in the client."""
     _E = (sprite.FormatError, ValueError, IndexError, struct.error)
     sp = []
-    for m in MOB_SPRITES.get(name, ()):
+    for m in (MOB_SPRITES.get(name, ()) if sprite_names is None else sprite_names):
+        source = (source_aliases or {}).get(m, m)
         try:
-            sp.append(sprite.convert_sprite(m, sprite.KIND_MONSTER, vfs.read(PATH_MONSTER + m + '.spr'), vfs.read(PATH_MONSTER + m + '.act'),
+            sp.append(sprite.convert_sprite(m, sprite.KIND_MONSTER, vfs.read(PATH_MONSTER + source + '.spr'), vfs.read(PATH_MONSTER + source + '.act'),
                                             anims=MONSTER_ALL, max_side=MOB_MAX_SIDE))
         except KeyError:
             if warn is not None:
@@ -386,7 +457,7 @@ def mob_sprite_sections(vfs, name, warn=None):
     if not sp:
         return []
     res = item_resnames(vfs)
-    for iid in DROP_ITEMS.get(name, ()):
+    for iid in (DROP_ITEMS.get(name, ()) if drop_items is None else drop_items):
         r = res.get(iid)
         if not r:
             if warn is not None:
@@ -456,6 +527,13 @@ def build(name, folder, out_path, progress=None, cancel=None, log=None):
         except sprite.FormatError as e:
             extra = []
             warns.append('sprites: %s' % e)
+    elif name in WAVE_B_NAMES:
+        from .wave_b_content import load
+        try:
+            content, _ = load()
+        except (ValueError, OSError) as e:
+            raise BuildError(str(e))
+        extra = mob_sprite_sections(vfs, name, warn=warns, sprite_names=content['sprites'].get(name, ()), drop_items=content['drops'].get(name, ()), source_aliases=content.get('aliases', {}))
     elif name in MOB_SPRITES:                                   # w34: the fight field carries its monsters + drop items
         try:
             extra = mob_sprite_sections(vfs, name, warn=warns)

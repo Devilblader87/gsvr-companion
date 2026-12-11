@@ -389,6 +389,42 @@ def staticmesh_export(w, verts, uvs, tris_by_section):
     return bytes(b)
 
 
+class TestTerrain(unittest.TestCase):
+    """TerrainInfo.Layers arrives as ONE TerrainLayer struct in some shipped maps (raw tagged-property bytes, e.g.
+    DM-1on1-Irondust) instead of the {index: struct} dict of the multi-layer maps; read_terrain must handle both."""
+
+    def test_single_layer_struct(self):
+        tmp = tempfile.mkdtemp(prefix="ut2004terrain")
+        try:
+            root = os.path.join(tmp, "UT2004")
+            os.makedirs(os.path.join(root, "Maps"))
+            w = PkgWriter()
+            imp = lambda cn, n, outer=0: w.imp("Engine", cn, n, outer)       # noqa: E731
+            c_tex = imp("Class", "Texture")
+            c_ti = imp("Class", "TerrainInfo")
+            tex = w.exp(c_tex, "TerrainTex", texture_export(w, pk.TEXF_G16, 4, [(4, 4, b"\x00\x80" * 16)]))
+            layer = (prop(w, "Texture", "obj", tex) + prop(w, "UScale", "float", 2.0) + prop(w, "VScale", "float", 3.0)
+                     + prop(w, "TextureMapAxis", "byte", 0) + end(w))                          # a TerrainLayer struct, no count / index
+            layers = C(w.n("Layers")) + bytes([0x5a]) + C(w.n("TerrainLayer")) + bytes([len(layer)]) + layer
+            w.exp(c_ti, "TerrainInfo0", actor(w, prop(w, "TerrainMap", "obj", tex) + prop(w, "TerrainScale", "vec", (150.0, 140.0, 13.2))
+                                              + layers + prop(w, "Location", "vec", (0.0, 0.0, 0.0))))
+            path = os.path.join(root, "Maps", "DM-TerrainTest.ut2")
+            with open(path, "wb") as fh:
+                fh.write(w.build())
+            inst, p = pk.Install(root), pk.Pkg(path)
+            try:
+                t = lv.read_terrain(inst, p)
+            finally:
+                p.close(); inst.close()
+            self.assertIsNotNone(t)
+            self.assertEqual((t["w"], t["h"]), (4, 4))
+            self.assertEqual(len(t["layers"]), 1)
+            self.assertEqual(t["layers"][0]["tex"], (p, tex))
+            self.assertEqual((t["layers"][0]["uscale"], t["layers"][0]["vscale"]), (2.0, 3.0))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestGetButton(unittest.TestCase):
     def test_get_url_only_when_missing(self):
         d = tempfile.mkdtemp()
@@ -440,6 +476,38 @@ class TestStaticMesh(unittest.TestCase):
         open_ = lg.at((300, 0, 0), (0, 0, 1), lg.lights)
         self.assertAlmostEqual(shadowed[0], 0.1, places=3)
         self.assertGreater(open_[0], 0.1)
+
+
+class TestEmptyStaticMeshLighting(unittest.TestCase):
+    """dm-flux2 (real map) crashed the converter with ZeroDivisionError: a StaticMesh actor whose mesh has no vertices, lighting on,
+    averaged the (empty) vertex list. A vertex-less mesh has nothing to light: it keeps the shared unlit mesh, like --no-light."""
+
+    def fake(self, mesh):
+        import types
+        import ut2004_light as lt
+        added = []
+        pb = types.SimpleNamespace(add_mesh=lambda key, fn: added.append((key, fn())) or len(added) - 1)
+        key = ("T.usx", 3)
+        me = types.SimpleNamespace(lighting=True, lighter=lt.Lighter([], None, (0.5, 0.5, 0.5)), pb=pb, sm_cache={key: mesh}, sm_dense={key: mesh})
+        return me, added
+
+    def call(self, me):
+        import types
+        I = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+        return up.Converter.static_mesh_id(me, types.SimpleNamespace(path="T.usx"), 3, None, I, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+
+    def test_empty_mesh_does_not_divide_by_zero(self):
+        empty = dict(v=[], n=[], uv=[], col=None, subs=[[]])
+        me, added = self.fake(empty)
+        self.call(me)
+        self.assertEqual(len(added), 1)
+        self.assertIs(added[0][1], empty)                       # the shared mesh, no vertex colours
+
+    def test_mesh_with_vertices_still_gets_baked_colours(self):
+        tri = dict(v=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)], n=[(0.0, 1.0, 0.0)] * 3, uv=[(0.0, 0.0)] * 3, col=None, subs=[[0, 1, 2]])
+        me, added = self.fake(tri)
+        self.call(me)
+        self.assertEqual(len(added[0][1]["col"]), 3)
 
 
 @unittest.skipUnless(os.environ.get("GSVR_UT2004_SMOKE"), "real map smoke: set GSVR_UT2004_SMOKE=<UT2004 install folder>")

@@ -26,11 +26,11 @@ class FakeEnv(B.Env):
     def __init__(self):
         self.play, self.is_idle, self.now_game, self.own, self.ranks = False, False, "ro", {"ro", "nfsu2", "gamex", "rose"}, {}
         self.worker_limit = None                    # comp-parallel: a test may pin the worker rule
-        self.now_world = "ro"                       # live-progress: the world the player is in (world switches demote the old one)
+        self.now_world = None                       # live-progress: the world the player is in (world switches demote the old one)
+        self.ram = 32.0                             # comp-pool: a pinned installed-RAM reading (not the test PC's)
         B.Env.__init__(self, playing=lambda: self.play, idle=lambda: self.is_idle and not self.play, game_now=lambda: self.now_game,
                        owned=lambda g: g in self.own, rank=lambda g: self.ranks.get(g, 9), workers=self.workers,
-                       world=lambda: self.now_world)
-
+                       world=lambda: self.now_world, ram_total=lambda: self.ram)
     def workers(self):
         return self.worker_limit if self.worker_limit is not None else (2 if self.is_idle and not self.play else 1)
 
@@ -267,6 +267,68 @@ class Workers(unittest.TestCase):
         self.assertEqual(W(10, None, False), 1)               # unknown RAM
         self.assertEqual(W(10, float("nan"), False), 1)
 
+    def test_background_pool_is_min_worker_limit_four(self):
+        L = B.background_worker_limit
+        self.assertEqual(L(6, 32.0), 4)                       # min(worker limit, 4)
+        self.assertEqual(L(3, 32.0), 3)
+        self.assertEqual(L(1, 32.0), 1)
+        self.assertEqual(L(6, 8.0), 2)                        # < 16 GB installed RAM
+        self.assertEqual(L(1, 8.0), 1)
+        self.assertEqual(L(6, 32.0, playing=True), 1)         # play= heartbeat
+        self.assertEqual(L(6, 32.0, vr_world=True), 1)        # a VR world runs
+        self.assertEqual(L(None, 32.0), 1)                    # no worker reading
+        self.assertEqual(L(6, None), 4)                       # unknown RAM: no extra cap
+
+    def test_hold_reasons(self):
+        s, env, _ = make()
+        env.is_idle, env.now_game, env.own = False, "ro", {"ro", "nfsu2"}
+        self.assertIsNone(s.hold_reason("ro"))                 # P3: the game being played
+        self.assertEqual(s.hold_reason("nfsu2"), "idle")       # P4 of another game: VRChat running outside the hub
+        env.play = True
+        self.assertEqual(s.hold_reason("ro"), "play")          # play= heartbeat stops every background build
+        env.play, env.is_idle = False, True
+        self.assertIsNone(s.hold_reason("nfsu2"))              # idle: the other game may run
+        env.own = set()
+        self.assertEqual(s.hold_reason("nfsu2"), "unowned")
+        self.assertIsNone(B.Scheduler().hold_reason("x"))      # disabled scheduler: the caller's own rules apply
+
+    def test_loading_world_holds_other_games_and_raises_the_cap(self):
+        s, env, _ = make()
+        flag = {"v": False}
+        env.loading = lambda: flag["v"]
+        env.now_game, env.is_idle, env.own = "ro", False, {"ro", "nfsu2"}
+        self.assertEqual(s.cap(), 1)                                        # VRChat running, not idle: one converter
+        flag["v"] = True
+        self.assertGreater(s.cap(), 1)                                      # the current world is loading: converters may use the PC
+        self.assertEqual(s.hold_reason("nfsu2"), "loading")                 # ... but only for the current world, other games wait
+        self.assertIsNone(s.hold_reason("ro"))
+        flag["v"] = False
+        self.assertEqual(s.cap(), 1)
+
+    def test_gta_world_pauses_other_games_background(self):
+        s, env, _ = make()
+        env.now_game, env.is_idle, env.own = "gtavc", True, {"gtavc", "nfsu2", "ro"}      # even an idle PC: the GTA world needs the CPU / disk
+        self.assertEqual(s.hold_reason("nfsu2"), "world")
+        self.assertEqual(s.hold_reason("ro"), "world")
+        self.assertIsNone(s.hold_reason("gtavc"))
+
+    def test_shared_background_headroom_and_play_zero(self):
+        s, env, _ = make()
+        env.is_idle, env.worker_limit = True, 4
+        self.assertEqual(s.background_headroom(), 4)          # cap - admitted jobs
+        started = []
+        _t, r = start(s, "bg.one", B.BG, "ro", started)
+        self.assertTrue(wait_for(lambda: started))
+        self.assertEqual(s.background_headroom(), 3)          # the pre-convert worker sees NFS builds and vice versa
+        env.play = True
+        s.poke()
+        self.assertEqual(s.background_headroom(), 0)          # a world request / play=1: no new background slot
+        r.set()
+        env.play = False
+        env.ram = 8.0
+        s.poke()
+        self.assertEqual(s.status()["cap"], 2)                # a small machine shares at most two background slots
+
     def test_worker_rule_rechecks_every_30_s(self):
         class FakeProcessTable:
             def __init__(self):
@@ -330,6 +392,46 @@ class Workers(unittest.TestCase):
             r.set()
 
 
+class WorkerLimitLog(unittest.TestCase):
+    """the 'worker limit N (was M)' log line: only a move of >= 2 since the last LOGGED value, or a smaller one at most every 10 minutes
+    (the pool cap is min(worker limit, 4), so the series flap between 3 and 4)"""
+
+    def run_series(self, series):
+        clock = [0.0]
+        lines = []
+        s = B.Scheduler(log=lines.append, pauser=FakePauser(), clock=lambda: clock[0])
+        env = FakeEnv()
+        env.is_idle = True
+        s.configure(env)
+        caps = []
+        for at, limit in series:
+            clock[0] = at
+            env.worker_limit = limit
+            with s.cv:
+                s._dispatch()
+            caps.append(s.cap())
+        return [l for l in lines if "worker limit" in l], caps
+
+    def test_flapping_by_one_is_not_logged_every_time(self):
+        series = [(0, 4)] + [(30 * i, 3 if i % 2 else 4) for i in range(1, 41)]          # 3 <-> 4 every 30 s for 20 minutes
+        lines, caps = self.run_series(series)
+        self.assertEqual(caps, [4] + [3 if i % 2 else 4 for i in range(1, 41)])           # the limit itself behaves as before
+        self.assertLessEqual(len(lines), 3)                                               # first value + one per 10 minutes at most
+        self.assertIn("worker limit 4", lines[0])
+
+    def test_a_move_of_two_or_more_is_logged_at_once(self):
+        lines, _ = self.run_series([(0, 4), (5, 3), (10, 2), (15, 4), (20, 1)])
+        self.assertEqual(len(lines), 4)                                                   # 4, 2 (was 4), 4 (was 2), 1 (was 4)
+        self.assertIn("worker limit 2 (was 4)", lines[1])
+        self.assertIn("worker limit 4 (was 2)", lines[2])
+        self.assertIn("worker limit 1 (was 4)", lines[3])
+
+    def test_small_change_is_logged_after_ten_minutes(self):
+        lines, _ = self.run_series([(0, 4), (30, 3), (700, 4), (760, 3)])
+        self.assertEqual(len(lines), 2)                                                   # 4 first; back to 4 = nothing new; 3 after 10 min
+        self.assertIn("worker limit 3 (was 4)", lines[1])
+
+
 class Idle(unittest.TestCase):
     def test_idle_rule(self):
         T = B.idle_state
@@ -382,6 +484,7 @@ class WorldSwitch(unittest.TestCase):
 
     def test_switch_pauses_the_previous_worlds_build_and_the_new_live_runs_first(self):
         s, env, lines = make()
+        env.now_world = "ro"
         started, ended = [], []
         _ta, rel_a = start(s, "live.ro", B.LIVE, "ro", started)
         self.assertTrue(wait_for(lambda: started == [("live.ro", "start")]))

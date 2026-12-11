@@ -83,6 +83,16 @@ class Base(unittest.TestCase):
 
 
 class TwoRequests(Base):
+    def test_reused_id_updates_the_queued_spec(self):
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(3)
+        self.st.models.update(state="building", mod="ut2004.dm-rankin", req="u1")
+        self.st.handle("cmd", {"models": "unity.cloverpit.main", "req": "u1", "fmt": "2"})
+        self.assertEqual(self.st.models["mod"], "unity.cloverpit.main@v2")
+        self.assertEqual(self.st.models["state"], "queued")
+        self.assertEqual(self.st.models["req"], "u1")
+
     def test_only_the_last_ten_are_kept(self):
         with self.st.lock:
             for i in range(12):

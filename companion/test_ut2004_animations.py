@@ -49,8 +49,10 @@ class Animations(unittest.TestCase):
         pb = unitygame.PackBuilder()
         lib = models.ModelLib(SimpleNamespace(pb=pb, inst=None), self.tmp.name, 'synthetic')
         lib.vatm = baker, adapters
+        patch.object(models, 'VAT_WEAPONS', True).start(); self.addCleanup(patch.stopall)   # pack-12: weapons are pose snapshots unless GSVR_UT2_VAT_WEAPONS=1
         lib.skel_mesh = lambda path: (self.psk, self.psa, [], 1.0)
-        lib.mat = lambda *args: 0
+        mat0 = pb.add_material('t', lambda: {'k': 0})
+        lib.mat = lambda *args: mat0
         lib.weapon('BioRifle', {'weapon': {'Mesh': 'Synthetic.Weapon'}})
         os.mkdir(os.path.join(self.tmp.name, 'System'))
         with open(os.path.join(self.tmp.name, 'System', 'test.upl'), 'w') as f:

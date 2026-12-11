@@ -12,6 +12,9 @@ Which packs: the game's last-played map (`<cache>/lastplayed.json`, written when
 start map (valve c1a0, cstrike de_dust2, war3 __glue, plug-in games: their SPAWN_MAP), else the first map of the index. ROSE warms the
 first-contact ROSE packs (login / avatar) through rosebuild.py; a game this companion has no route for answers `error`.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import json, os, threading, time
 
 import plugins, steam, war3

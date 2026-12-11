@@ -1,5 +1,5 @@
 """GSVR companion v0 — serves GoldSrc map packs built from the player's OWN game install to a VRChat
-world over http://127.0.0.1 only. Stdlib only.
+world over http://127.0.0.1 only. Local caches use authenticated encryption.
 
 usage: python3 -I companion.py [--game-root DIR [--mods a,b] | --prebuilt-dir DIR [--prebuilt-mod MOD]]
                                 [--steam-root DIR] [--vrchat-log-dir DIR]
@@ -13,6 +13,8 @@ status.json only if app == "gsvr-companion". `--port N` forces one port. No free
 Fixed URL set (VRCUrls can't be built at runtime, so the world bakes these in, per candidate port):
   GET /status.json        small JSON, poll ≤ 1 per 5 s
   GET /index.json         mods + maps + sizes (fetch once per session / after status.index_rev changes)
+  GET /custom.json        OWN-CONTENT (owncontent.py, docs/own_content.md): the player's custom maps / mod folders with a
+                          per-map report; additive, index.json is unchanged by it
   GET /pack/current.bin   pack for the last `map=` request
   GET /pack/wait.bin      long poll (W3VR, BUGS L-SLOT): held until the current build is ready (<= --wait-max s), then
                           the pack + trailer [status JSON][u32 LE len]["GSVW"]; otherwise the status JSON itself.
@@ -28,6 +30,7 @@ Fixed URL set (VRCUrls can't be built at runtime, so the world bakes these in, p
   GET /pack/ro.pack       ready Ragnarok Online pack (RPG1) of the last `ro=` request (companion/ro.py; 503 before ready, 404 file missing)
   GET /ro/state           GUI only (header X-GSVR-Rose: 1, else 403): ro_public_state() + install_set (the folder path stays inside the GUI)
   POST /ro/install?dir=<folder> | /ro/build_all[?force=1] | /ro/cancel[?scope=batch]   GUI only (header X-GSVR-Rose: 1), like /rose/*
+  POST /game/retry?game=<id>                GUI only (header X-GSVR-Gui: 1): forget the background give-up of that game's failed packs (preconvert.GiveUp)
   POST /game/pause?game=<id>&paused=1|0    GUI only (header X-GSVR-Gui: 1): the Games overview's Convert now / Pause toggle; the
                           companion's background prebuilds / autorebuild skip that game (State.game_paused)
   GET /rose/state         GUI only (header X-GSVR-Rose: 1, else 403): the full rosebuild.state() incl. the install path
@@ -91,11 +94,18 @@ Requests from the world arrive as VRChat log lines:
   [GSVR-REQ] music=<Sound\\...mp3> slot=a|b  W3VR: serve that mp3 of the war3 install as GET /music/<slot>.mp3
                                             (status.json "music": {slot: path}); the world's video player decodes it
 """
-import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, threading, time, urllib.parse, urllib.request
+
+import argparse, errno, http.server, json, os, queue, re, socket, struct, sys, tempfile, threading, time, types, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script dir from sys.path
-import builder, buildprog, buildsched, cachedir, gamereg, gameprogress, preconvert, hubstatus, plugins, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, prewarm, ro, rose, rosebuild, runtime, saveio, steam, unitygame, war3, worlds   # noqa: E402
+import cacheguard
+from cacheguard import open_cache as open
+import requestids
+import convert_speed
+import loadpkg, oscgate   # noqa: E402  (load package: held GET / bundles / URL packs; OSC-out drive gate)
+import builder, buildprog, buildsched, cachedir, gamereg, gameprogress, preconvert, hubstatus, plugins, csshare, nfsprebuild, nfsu2, games as games_mod, holo, hostinfo, i18n, logwatch, mapshare, models, prebuilt, prewarm, ro, rose, rosebuild, instance_guard, runtime, saveio, steam, unitygame, war3, wheel_osc, worlds   # noqa: E402
 from version import VERSION                                        # noqa: E402  (single source of truth)
+import owncontent                                                  # noqa: E402  (OWN-CONTENT: custom maps / mod folders, GET /custom.json)
 
 APP = "gsvr-companion"          # status.json "app": the world + GUI accept a status only with this value
 PROTO = 1                       # status.json "proto"
@@ -198,6 +208,7 @@ def fetch_world_list(url, timeout=5):
 MAP_WATCH_S = 10                # the player's map folders are checked this often for new / changed maps
 RESCAN_ON_MISS_S = 30           # a requested map that is not in the index triggers a rescan at most this often
 GAMEPROGRESS_S = 5.0            # status.json "game_progress" is rebuilt this often (cache dir listing + catalogue checks)
+UNITY_PARALLEL_MAX = 2             # Unity packs convert in-process (one Python process, GIL): at most this many at once
 TRAM_ARGS = ("--only-model", "train", "--max-tex", "256")   # /pack/tram.bin: c0a0's intro tram (func_tracktrain "train", *12) only
 WORLD_LIST_REFETCH_S = 30       # an unknown world re-reads --world-list at most this often (new official worlds)
 
@@ -232,18 +243,45 @@ def progress_game_id(spec):
     return base
 
 
+_INDEX_WARNED = set()
+
+
+def _index_warn(what, ex):
+    """log a bad index entry once per kind (index_json must never raise, see State.index_json)"""
+    key = (what.split("/")[0], type(ex).__name__)
+    if key not in _INDEX_WARNED:
+        _INDEX_WARNED.add(key)
+        log(f"WARNING: index.json: entry {what} skipped/normalised ({type(ex).__name__}: {ex})")
+
+
+def _index_row(n, i):
+    """one /index.json map row; size / dir / title default when a plug-in game lists a bare entry ({"title": name})"""
+    n = str(n)
+    size = i.get("size", 0)
+    row = {"name": n, "size": size if isinstance(size, (int, float)) and not isinstance(size, bool) else 0,
+           "dir": i.get("dir") if isinstance(i.get("dir"), str) else "",
+           "title": i.get("title") if isinstance(i.get("title"), str) else n}
+    for k in ("folder", "cat", "info", "share"):
+        if i.get(k):
+            row[k] = i[k]
+    return row
+
+
 def _folder_sorted(maps):
     """Index order: by name; folder-annotated maps (war3) by folder path, then title, so the world meets its folders sorted."""
     if not any("folder" in i for i in maps.values()):
         return sorted(maps.items())
-    low = lambda i, n: ((i.get("folder") or {"classic": "Classic", "fun": "Fun Maps"}.get(i.get("cat"), "")).lower(),  # noqa: E731
-                        (i.get("title") or n).lower(), n)
+    low = lambda i, n: (str(i.get("folder") or {"classic": "Classic", "fun": "Fun Maps"}.get(i.get("cat"), "")).lower(),  # noqa: E731
+                        str(i.get("title") or n).lower(), str(n))
     return sorted(maps.items(), key=lambda kv: low(kv[1], kv[0]))
 
 
 class State:
     def __init__(self, args):
         self.args = args
+        for folder in (args.cache_dir, getattr(args, "rose_dir", None), getattr(args, "ro_dir", None),
+                       os.path.join(args.cache_dir, nfsu2.STREAM_DIR)):
+            cacheguard.migrate_directory(folder)
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)    # notified on every slot / job change (wait_current)
         self.req_seen = None                              # monotonic time of the last map= request (wait_current)
@@ -267,6 +305,8 @@ class State:
         self.gp_paused = set()                     # gameprogress: games the player paused in the GUI Games overview (background builds wait)
         self.game_order_path = os.path.join(args.cache_dir, "game_order.json") if getattr(args, "cache_dir", None) else None
         self.preconv = preconvert.Scheduler(order=self._load_game_order(),
+                                            giveup=preconvert.GiveUp(os.path.join(args.cache_dir, preconvert.GIVEUP_FILE) if getattr(args, "cache_dir", None) else None),
+                                            ver_fn=self._preconv_version,
                                             free_bytes=lambda: (cachedir.free_bytes(args.cache_dir) if getattr(args, "cache_dir", None) else None) or (1 << 60))
         self.preconv_cur = None                    # preconvert: the job the background worker builds right now
         self.gp_failures = gameprogress.FailureBook(os.path.join(args.cache_dir, "game_failures.json") if getattr(args, "cache_dir", None) else None)
@@ -297,8 +337,23 @@ class State:
         self.warm_wake = threading.Event()
         self.hot = prewarm.Hot()                # prewarmed packs in RAM (served by /pack/current.bin without a disk read)
         self.neighbors = []                     # (mod, map) levels next to the current map, pre-converted when idle
+        self.wheel = None                            # wheel_osc.WheelOsc: wheel -> VRChat OSC input (--wheel-osc / POST /wheel/enable); built lazily
+        self.drivegate = oscgate.DriveGate(apply=self._wheel_drive, mode=getattr(args, "drive_gate", "log"), log=log)   # log line or VRChat OSC-out InStation
+        self.osc_listener = None                     # oscgate.Listener: started with the wheel (or by --osc-listen-log)
         self.vr_probe = buildsched.ProcessProbe()    # comp-scheduler: is VRChat running (idle rule); cached 10 s
-        self.worker_rule = buildsched.WorkerRule(vrchat=self.vr_probe.running)   # comp-parallel: converter slots, re-read every 30 s
+        self.convert_speed_path = os.path.join(args.cache_dir, "conversion_settings.json")
+        self.convert_speed = convert_speed.load(self.convert_speed_path)
+        if getattr(args, "convert_speed", None) is not None:
+            self.convert_speed = convert_speed.normalize(args.convert_speed)
+            convert_speed.save(self.convert_speed_path, self.convert_speed)
+        self.game_probe = buildsched.ProcessProbe(runner=convert_speed.GameProbe.running)
+        self.game_probe.val = False
+        self.on_laptop = convert_speed.battery_hint()
+        # DEFAULT = beta.19 policy: one converter while VRChat or any detected game runs. A user-chosen
+        # Eco/Balanced/Max level is the only thing that changes this (never selected automatically).
+        self.worker_rule = buildsched.WorkerRule(
+            vrchat=lambda: bool(self.vr_probe.running() or self.game_probe.running()),
+            speed=lambda: self.convert_speed)   # comp-parallel: converter slots, re-read every 30 s
         self.played = {}                        # comp-scheduler: game id -> [times entered, last time (epoch s)]: P4 order (most / last played first)
         self.conv = None                        # the map converter (set by main; tram_slot builds the tram pack with it)
         self.tram_lock = threading.Lock()       # one tram pack build at a time
@@ -321,6 +376,8 @@ class State:
         self.share_thread = None                           # background hasher of the CS share keys (add_share_keys)
         self.ask = {}                                      # key16 -> None (pending) | True | False (the player's answer)
         self.fetch_failed = {}                             # key16 -> monotonic time of the last failed fetch
+        # OWN-CONTENT (owncontent.py): the player's custom maps / mod folders, listed at /custom.json (additive: index.json is untouched)
+        self.own_content = owncontent.Scanner(args.cache_dir, log)
         self.rescan()
 
     # ---- ownership + index -------------------------------------------------------------------
@@ -338,6 +395,7 @@ class State:
                     log(f"  {mod:9s} ALLOWED ({e['reason']}): " + ", ".join(sorted(idx[mod]["maps"])))
             if not idx:
                 log("WARNING: no <mod>__<map>.bin packs found (use --prebuilt-mod MOD for bare <map>.bin names)")
+            self.prune_nfsu2_failures()
             return
         for line in steam.discovery_report(a.steam_root, a.game_root):
             log(line)
@@ -393,11 +451,42 @@ class State:
             self.index_rev += 1
             self.seq += 1
         self.start_share_hasher(missing_keys)          # only now: the hasher writes into self.index
+        self.scan_own_content(own, idx)
         self.ensure_plugin_games()
+        self.prune_nfsu2_failures()
         for mod, e in own.items():
             log(f"  {mod:9s} {'ALLOWED' if e['allowed'] else 'denied '} ({e['reason']})"
                 + (f" — {len(idx[mod]['maps'])} maps" if mod in idx else "")
                 + (f", {idx[mod]['skipped']} skipped (unsafe names)" if idx.get(mod, {}).get("skipped") else ""))
+
+    def scan_own_content(self, own, idx):
+        """OWN-CONTENT: list custom maps / mod folders of the scanned installs (cheap) and start the per-map reports in the
+        background. Never raises and never touches self.index: /index.json stays what it was."""
+        oc = getattr(self, "own_content", None)
+        if oc is None:
+            return
+        try:
+            oc.set_content(owncontent.scan(own, idx, csshare.load_extra_stock(self.args.cache_dir), log))
+        except Exception as ex:                          # noqa: BLE001 - extra content never stops the companion
+            log(f"WARNING: own content scan failed ({type(ex).__name__}: {ex})")
+
+    def prune_nfsu2_failures(self):
+        """Forget remembered nfsu2 car/tune failures that the current capability index calls not applicable. Older
+        companions scheduled tuning for every geometry folder and stored the converter's exit-1 tracebacks; traffic and
+        the parts libraries have no tuning parts, so they must be skipped ('not applicable') instead of staying failed."""
+        entry = (self.index or {}).get(nfsu2.MOD) or {}
+        if not entry.get("car_classes"):
+            return
+        try:
+            stale = gameprogress.nfsu2_stale_failures(self.gp_failures.items(nfsu2.MOD), entry)
+        except Exception:                                   # noqa: BLE001 - a broken index just keeps the book as it is
+            return
+        for f in stale:
+            name = f.get("name") if isinstance(f, dict) else str(f)
+            if name:
+                self.gp_failures.forget(nfsu2.MOD, name)
+        if stale:
+            log(f"nfsu2: forgot {len(stale)} not-applicable car/tune failure(s) from an older companion")
 
     def ensure_plugin_games(self):
         """plug-in games: converters, created as soon as the index has the game: at startup AND after a later rescan"""
@@ -465,18 +554,32 @@ class State:
 
     def index_json(self):
         """Index format: "v": 1 always; "fv": 2 = maps carry "folder" / "cat" (MAP-FOLDERS, docs/NOTES_glue.md of the
-        WC3 repo). A world that does not know them uses "dir" as before; a companion without them sends no "fv"."""
+        WC3 repo). A world that does not know them uses "dir" as before; a companion without them sends no "fv".
+        Never raises (beta.20 hotfix: a plug-in map entry without "size"/"dir" -> KeyError -> index.json closed the
+        connection and the HL/CS world got no map list): every mod / map is built on its own; a bad one is normalised
+        (missing size/dir/title get defaults) or skipped, and logged once."""
         with self.lock:
-            out = {"v": 1, "rev": self.index_rev,
-                   "mods": {m: {"appid": e["appid"], "name": e["name"],
-                                "maps": [dict({"name": n, "size": i["size"], "dir": i["dir"], "title": i.get("title", n)},
-                                              **({"folder": i["folder"]} if i.get("folder") else {}),
-                                              **({"cat": i["cat"]} if i.get("cat") else {}),
-                                              **({"info": i["info"]} if i.get("info") else {}),
-                                              **({"share": i["share"]} if i.get("share") else {}))
-                                         for n, i in _folder_sorted(e["maps"])]}
-                            for m, e in sorted(self.index.items())}}
-            if any("folder" in i for e in self.index.values() for i in e["maps"].values()):
+            out = {"v": 1, "rev": self.index_rev, "mods": {}}
+            fv = False
+            for m, e in sorted(self.index.items(), key=lambda kv: str(kv[0])):
+                try:
+                    maps = e.get("maps") or {}
+                    rows = []
+                    try:
+                        ordered = _folder_sorted(maps)
+                    except Exception as ex:               # noqa: BLE001
+                        _index_warn(f"sort {m}", ex)
+                        ordered = list(maps.items())
+                    for n, i in ordered:
+                        try:
+                            rows.append(_index_row(n, i))
+                            fv = fv or "folder" in i
+                        except Exception as ex:           # noqa: BLE001
+                            _index_warn(f"{m}/{n}", ex)
+                    out["mods"][m] = {"appid": e.get("appid", 0), "name": e.get("name", m), "maps": rows}
+                except Exception as ex:                   # noqa: BLE001
+                    _index_warn(f"mod {m}", ex)
+            if fv:
                 out["fv"] = 2
             return out
 
@@ -504,6 +607,33 @@ class State:
             log("WARNING: " + logwatch.LOG_WARNING)
         return c[1]
 
+    SNAP_MIN_S = 0.5            # the background snapshot thread: at most one status build per this many seconds ...
+    SNAP_DUTY = 3.0             # ... and sleeps at least SNAP_DUTY x the build time (duty <= 25 %)
+
+    def start_snapshots(self, stop):
+        """/status.json and /gui/status.json serialise a snapshot built by ONE background thread (constant time, however many pollers and however busy the
+        service is); a snapshot older than status_snapshot()'s max age falls back to a live build."""
+        self._snap = None
+        def loop():
+            while not stop.is_set():
+                t0 = time.monotonic()
+                try:
+                    d = self.status_json()
+                    self._snap = (time.monotonic(), d, time.monotonic() - t0)
+                except Exception as e:                          # noqa: BLE001 - a failing build keeps the last snapshot
+                    log(f"status snapshot failed: {type(e).__name__}: {e}")
+                stop.wait(max(self.SNAP_MIN_S, self.SNAP_DUTY * (time.monotonic() - t0)))
+        threading.Thread(target=loop, daemon=True, name="status-snapshot").start()
+
+    def status_snapshot(self):
+        """the last snapshot (a dict: callers must not mutate it) while it is fresh enough, else a live status_json()"""
+        s = getattr(self, "_snap", None)
+        if s is not None:
+            age = time.monotonic() - s[0]
+            if age < max(2.0, 4.0 * s[2]):
+                return s[1]
+        return self.status_json()
+
     def status_json(self):
         rb = self.rosebuild.state(cached=True)            # outside self.lock; no disk IO (rows refreshed off the request path)
         with self.lock:
@@ -512,6 +642,7 @@ class State:
         d["rose"]["error"] = rosebuild.scrub(d["rose"].get("error"))      # status.json is public: no user folder names
         d["rose"]["text"] = rosebuild.scrub(d["rose"]["text"])
         d["rose_build"] = rosebuild.public_state(rb)
+        d["wheel"] = {k: v for k, v in self.wheel_state().items() if k in ("enabled", "state", "calibrated")}
         rob = self.robuild.state(cached=True)
         d["ro"].update(ro_summary(d["ro"], rob))
         d["ro"]["error"] = rosebuild.scrub(d["ro"].get("error"))
@@ -532,12 +663,20 @@ class State:
                 npub = d["nfsu2_prebuild"] = tpub                 # garage pre-build off: nfsu2_prebuild is the track progress
         try:      # comp-status: the hub board's honest per game summary (hubstatus.py); a failure here must never break status.json
             d["hub"] = hubstatus.build(
-                ro=hubstatus.game(rob, getattr(self.robuild.conv, "NO_PREBUILD", ()), pause=self.hub_pause("ro")),
+                ro=hubstatus.game(rob, getattr(self.robuild.conv, "NO_PREBUILD", ()), pause=self.hub_pause("ro")),   # Bestandsschutz: hub numbers stay as in beta.17
                 rose=hubstatus.game(rb, getattr(self.rosebuild.conv, "NO_PREBUILD", ()), pause=self.hub_pause("rose")),
                 extra=xhub, up=time.monotonic() - self.t_start,
                 nfsu2=hubstatus.prebuild(npub) if npub is not None else None)
         except Exception as e:                        # noqa: BLE001
             d["hub"] = {"rev": 1, "up": 0, "g": {}, "error": str(e)[:80]}
+        if convert_speed.is_level(getattr(self, "convert_speed", None)):
+            # An explicit Eco/Balanced/Max choice is advertised; DEFAULT keeps the beta.19
+            # status shape exactly (no automatic level is reported).
+            d["conversion"] = {"speed": self.convert_speed,
+                               "game_running": self.game_probe.val if self.convert_speed == "max" else False,
+                               "laptop": getattr(self, "on_laptop", False)}
+            if "hub" in d:
+                d["hub"]["conversion_speed"] = d["conversion"]["speed"]
         d["sched"] = buildsched.SCHED.status()                   # comp-scheduler: mode / cap / running, paused, waiting jobs + the last decisions
         d["conv"] = dict(self.conv_revs)                        # comp-conv: converter revisions (per game; nfsu2 pack-<n>): worlds log / require them (minrev=)
         d["game_progress"] = self.game_progress(d, rb=rb, rob=rob, npub=npub, tpub=tpub)   # per-game conversion progress (gameprogress.py)
@@ -571,7 +710,7 @@ class State:
     def _status_locked(self):
         pub = {s: {k: v for k, v in d.items() if k != "path"} for s, d in self.slots.items()}
         st = pub["current"]
-        return {"app": APP, "wait": getattr(self.args, "wait_max", 0), "batch": nfsu2.BATCH_PARTS, "direct": 1, "stream": 1, "proto": PROTO, "port": self.port, "v": 1, "companion": VERSION, "seq": self.seq, "time": int(time.time()),
+        return {"app": APP, "wait": getattr(self.args, "wait_max", 0), "batch": nfsu2.BATCH_PARTS, "direct": 1, "stream": 1, **loadpkg.status_keys(), "drivegate": self.drivegate.public(), "proto": PROTO, "port": self.port, "v": 1, "companion": VERSION, "seq": self.seq, "time": int(time.time()),
                 "state": st["state"], "map": st["map"], "req": st["req"], "size": st["size"],
                 "key": st["key"], "error": st["error"], "seconds": st["seconds"], "next": pub["next"],
                 "percent": st["percent"], "phase": st["phase"],
@@ -689,16 +828,31 @@ class State:
             if self.world_ok:
                 self.save_asm.feed(val)
             return
+        if kind == "wheeldrive":                                    # '[GSVR-WHEEL] drive=1|0' (seat enter / exit): the only time OSC axes may be sent
+            if self.world_ok:
+                self.drivegate.on_log(val)                         # oscgate.DriveGate: the log line or VRChat's OSC-out InStation -> wheel.set_drive
+            return
+        if kind == "load":                                          # '[GSVR-LOAD] state=loading|complete world=<id>' (GTA: '[GSVR-GTA] loading' / 'load complete')
+            st, wid = val
+            with self.lock:
+                if wid is None or wid == self.world:
+                    self.load_state = {"state": st, "world": self.world, "t": time.monotonic()}
+                    self.seq += 1
+            log(f"load: {st} ({self.world})")
+            buildsched.SCHED.poke()
+            return
         if kind == "world":
+            self.load_state = None                                  # a (re)join starts a new load: the world announces it again
             ok = not self.args.world_allow or val in self.args.world_allow
             if not ok and self.refresh_world_list():
                 ok = val in self.args.world_allow
             changed = val != self.world
             with self.lock:
+                self.world_t = time.time()                      # every join / rejoin (the GTA world counts as loading from here until its 'complete' line)
                 if changed:
-                    self.world_t = time.time()
                     self._contact_logged = False                # log the first request inside the new world again
                 self.world, self.world_ok = val, ok
+                self.drivegate.on_world()                       # a (re)join: not seated until the world / OSC-out says so
                 self.seq += 1
             log(f"world: {val} ({'allowed' if ok else 'NOT in --world-allow, requests ignored'})")
             if changed and ok:                                  # comp-scheduler: P3 / P4 follow the world; no converter is stopped (paused / resumed there)
@@ -734,15 +888,21 @@ class State:
         if "music" in cmd and cmd.get("slot") in ("a", "b"):
             with self.lock:
                 ent = self.index.get(war3.MOD)
+            source = cacheguard.fingerprint(ent["game_root"]) if ent else None
             data = war3.music_bytes(ent, cmd["music"], log=log)
             with self.lock:
                 self.music[cmd["slot"]] = (cmd["music"] if data else None, data)
+                self.__dict__.setdefault("music_sources", {})[cmd["slot"]] = source
                 self.seq += 1
             log(f"  music {cmd['slot']}: {cmd['music']} ({len(data) if data else 'not found'} bytes)")
         if "models" in cmd and not self.minrev_reject("models", cmd):
             warm = str(cmd.get("warm", "")).lower() in ("1", "true", "yes")      # comp-preempt: optional, an old companion / world ignores it
             mspec = cmd["models"]
-            if mspec.startswith(nfsu2.MOD + ".") and (cmd.get("box") or "," in mspec):       # nfsu2 box: several packs in one download (GSB1)
+            # Unity warm requests are explicit world demand, not preconvert work.
+            # Admit them even while playing; only unsolicited prebuild stays P3/P4.
+            if mspec.startswith(unitygame.MOD + "."):
+                warm = False
+            if (mspec.startswith(nfsu2.MOD + ".") or mspec.startswith("gtavc.")) and (cmd.get("box") or "," in mspec):       # nfsu2 / gtavc box: several packs in one download (GSB1)
                 mspec = mspec[:600] + ("," if "," not in mspec else "")
             else:
                 mspec = mspec[:64]
@@ -774,14 +934,16 @@ class State:
                     self.models_warm_job = job                      # never overwrites a pending live job
                 else:
                     self.models_job = job
-                    self.models_flags = {"mphy": 2 if str(cmd.get("mphy", "")) == "2" else str(cmd.get("mphy", "")) == "1"}        # nfsu2pack-16 negotiation (nfsu2.REQUEST): only this live job's builds may carry the MPHY section
+                    self.models_flags = {"mphy": 2 if str(cmd.get("mphy", "")) == "2" else str(cmd.get("mphy", "")) == "1", "vphy": str(cmd.get("vphy", "")) == "1", "catlas": str(cmd.get("catlas", "")) == "1"}        # nfsu2pack-16 negotiation (nfsu2.REQUEST): only this live job's builds may carry the MPHY section; catlas=1 (city tiles): geometry only, rectangles into the shared city atlas (nfsu2.catlas.<r>)
+                    if self.models_flags.get("catlas"):
+                        self.tileprebuild.catlas = True                    # a world that negotiates the shared atlas: the background tile prebuild builds that variant (+ the atlas) from now on
                     if self.models_warm_cancel is not None and self.models_warm_mod != job[0]:   # a warm build of ANOTHER pack runs: the live request must not wait behind it
                         self.models_warm_cancel.cancel()                                          # (the same pack: let it finish, the live job is then a cache hit)
                 # answer at once with the new req: the world sees "building" for ITS request (not a stale req of
                 # a previous visit / a prewarm build that is still running) and keeps waiting instead of re-asking
                 live_busy = warm and (self.models_job is not None or self.models.get("state") == "building")
-                if self.models.get("req") != job[1] and self.models.get("state") != "ready" and not live_busy:
-                    self.models.update(state="queued", req=job[1], error=None)
+                if (self.models.get("req") != job[1] or (job[1] is not None and self.models.get("mod") != job[0])) and self.models.get("state") != "ready" and not live_busy:   # req-less legacy requests: unchanged beta.19 behaviour
+                    self.models.update(state="queued", mod=job[0], req=job[1], error=None)
                     self.seq += 1
                 if getattr(self, "changed", None) is not None:
                     self.changed.notify_all()
@@ -789,7 +951,8 @@ class State:
             # comp-scheduler: a live models= request no longer aborts a pre-build item: its converter is PAUSED (buildsched, P1) while the live
             # converter runs and continues afterwards. The item the request waits for (wait_same) is boosted to live priority.
             if not warm:
-                self.boost_same(job[0])
+                with buildsched.SCHED.scope(buildsched.LIVE, request=("models", job[0], job[1])):
+                    self.boost_same(job[0])
             self.models_wake.set()
         if "rose" in cmd:
             name, req = cmd["rose"][:64], cmd.get("req", "")[:32] or None
@@ -819,8 +982,8 @@ class State:
         if "holo" in cmd:
             with self.lock:
                 self.holo_job = (cmd["holo"][:64], cmd.get("maps", "")[:4000], cmd.get("req", "")[:32] or None)
-                if self.holo.get("req") != self.holo_job[2]:        # answer at once with the new req (never a stale "ready")
-                    self.holo.update(state="queued", req=self.holo_job[2], error=None, path=None, size=0, key=None)
+                if self.holo.get("req") != self.holo_job[2] or (self.holo_job[2] is not None and self.holo.get("mod") != self.holo_job[0]):        # answer at once with the new req (never a stale "ready")
+                    self.holo.update(state="queued", mod=self.holo_job[0], req=self.holo_job[2], error=None, path=None, size=0, key=None)
                     self.seq += 1
             self.holo_wake.set()
         if "prewarm" in cmd:
@@ -836,13 +999,18 @@ class State:
                 with self.lock:
                     ver = cmd.get("ver", "")[:8]
                     share = cmd.get("share", "")
+                    if slot == "current":
+                        previous = self.jobs[slot]
+                        if previous is not None:
+                            buildsched.SCHED.request_done("map", previous[0], previous[1])
+                        buildsched.SCHED.request("map", cmd[k], cmd.get("req", "")[:32] or None)
                     self.jobs[slot] = (cmd[k], cmd.get("req", "")[:32] or None,
                                        ver if ver.isalnum() else None,
                                        share if csshare.KEY16.match(share) else None)
                     # BUGS C-QUEUE: a build of another request still runs (a big Warcraft III map takes minutes on a
                     # slow PC): answer at once with the new req as "queued", else the world sees its request
                     # unanswered and reports "companion can't see VRChat"
-                    if self.slots[slot]["state"] == "building" and self.slots[slot]["req"] != self.jobs[slot][1]:
+                    if self.slots[slot]["state"] == "building" and (self.slots[slot]["req"] != self.jobs[slot][1] or (self.jobs[slot][1] is not None and self.slots[slot].get("map") != cmd[k][:96])):
                         self.slots[slot].update(state="queued", map=cmd[k][:96], req=self.jobs[slot][1], error=None,
                                                 size=0, key=None, path=None, percent=None, phase=None)
                         self.seq += 1
@@ -891,6 +1059,10 @@ class State:
                 if mod in self.index and name in self.index[mod]["maps"]:
                     e = self.index[mod]
                     return mod, name, e, e["maps"][name]
+                oc = getattr(self, "own_content", None)      # OWN-CONTENT: a map of a custom mod folder (never in index.json)
+                ce = oc.custom_index().get(mod) if oc is not None and mod not in self.index else None
+                if ce is not None and name in ce["maps"]:
+                    return mod, name, ce, ce["maps"][name]
             # a map / pack added after the start (fan-map folder, new prebuilt pack): one rescan, at most every 30 s
             if attempt == 0 and time.time() - self.last_miss_rescan >= RESCAN_ON_MISS_S:
                 self.last_miss_rescan = time.time()
@@ -900,6 +1072,12 @@ class State:
             break
         with self.lock:
             if mod not in self.index:
+                oc = getattr(self, "own_content", None)
+                g = next((g for g in oc.custom_json()["groups"] if g["game"] == mod and g["kind"] == "mod"), None) if oc is not None else None
+                if g is not None and not g["supported"]:     # OWN-CONTENT: a mod folder with its own game rules: say why
+                    raise RuntimeError(f"mod '{mod}' not supported yet: {g['reason']}")
+                if g is not None:
+                    raise RuntimeError(f"map '{mod}/{name}' not found")
                 own = self.ownership.get(mod)
                 raise RuntimeError(f"mod '{mod}' not allowed ({own['reason'] if own else 'unknown mod'})")
             raise RuntimeError(f"map '{mod}/{name}' not found")
@@ -1025,18 +1203,24 @@ class State:
                     if mod == war3.MOD and "versions" in m:
                         # Warcraft III: the requested (or newest) version's install; the cache key carries it
                         path, root, v = war3.pick(m, ver)
-                        with buildsched.SCHED.scope(buildsched.LIVE if slot == "current" else buildsched.HINT, buildsched.game_id(mod)):
+                        with buildsched.SCHED.scope(buildsched.LIVE if slot == "current" else buildsched.HINT, buildsched.game_id(mod), request=("map", spec, req) if slot == "current" else None):
                             r = (self.w3conv or conv).build(self.args.cache_dir, mod, name + "@" + v, path, root, root, log=log)
                         if self.sharer and m.get("sha256"):          # MAP-RELAY: offer the map file to the guests
                             self.sharer.maybe_share(m["sha256"], m["path"], self.ownership.get(war3.MOD, {}).get("installs", []))
                     else:
                         mod_dir = os.path.join(e["game_root"], m["dir"])
+                        oc = getattr(self, "own_content", None)
+                        own_mod = oc is not None and mod in oc.custom_index() and mod not in self.index
+                        if own_mod:
+                            oc.gate(mod, name)           # OWN-CONTENT offer gate: a custom mod folder's map that cannot work is never built
                         xg = plugins.game(mod)
                         if xg is not None:
                             plugins.call_game(xg, "before_map", self, name)      # plug-in game: its background build converts this map now: wait (cache hit)
-                        with buildsched.SCHED.scope(buildsched.LIVE if slot == "current" else buildsched.HINT, buildsched.game_id(mod)):
+                        with buildsched.SCHED.scope(buildsched.LIVE if slot == "current" else buildsched.HINT, buildsched.game_id(mod), request=("map", spec, req) if slot == "current" else None):
                             r = ((plugins.call_game(xg, "map_conv", self) if xg is not None else None) or conv).build(
                                 self.args.cache_dir, mod, name, m["path"], e["game_root"], mod_dir, log=log)
+                        if oc is not None:               # OWN-CONTENT deep pack check: recorded for /custom.json; only a custom mod folder's bad pack is refused
+                            oc.note_pack(mod + "/" + name, r["path"], enforce=own_mod)
                         if self.cs_sharer and mod in csshare.MODS:     # CS-SHARE: offer a custom map (+ its custom files) to the guests
                             self.serve_share_key(mod, name, m)
                             self.cs_sharer.maybe_share(m["path"], e["game_root"], mod)
@@ -1069,6 +1253,8 @@ class State:
                         self.gp_failures.remember(progress_game_id(spec), spec, str(ex)[:200])
                     except Exception:               # noqa: BLE001
                         pass
+                if slot == "current":
+                    buildsched.SCHED.request_done("map", spec, req)
                 if any(self.jobs.values()):
                     self.wake.set()
             # idle: pre-convert one neighbouring level into the cache (a later map= / next= request is a cache hit)
@@ -1094,6 +1280,54 @@ class State:
     # ---- comp-scheduler: what the central build scheduler (buildsched.py) asks the companion --------------------------------
     WORLD_GAME = {"rose": "rose", "hl": "hl", "war3": "war3", "cs": "cs", "ro": "ro"}
 
+    WHEEL_GAMES = ("nfsu2",)
+
+    def wheel_allowed(self):
+        """OSC wheel input only inside an allowed driving world (NFS; GTA VC worlds): everywhere else the axes would move the avatar"""
+        if not (self.world_ok and self.world):
+            return False
+        if self.game_now() in self.WHEEL_GAMES:
+            return True
+        try:
+            import gtavc
+            return self.world in gtavc._world_ids(getattr(self.args, "gtavc_world", None))
+        except Exception:                                       # noqa: BLE001
+            return False
+
+    def _wheel_drive(self, on):
+        w = self.wheel
+        if w is not None:
+            w.set_drive(on)
+
+    def osc_listen(self):
+        """VRChat OSC-out listener for the drive gate (oscgate.py); a busy port leaves the gate on the world's log line"""
+        if self.osc_listener is None and (getattr(self.args, "drive_gate", "log") != "log" or getattr(self.args, "osc_listen_log", None)):
+            self.osc_listener = oscgate.Listener(self.drivegate, port=getattr(self.args, "osc_out_port", oscgate.OSC_OUT_PORT), log=log,
+                                                 dump=getattr(self.args, "osc_listen_log", None))
+            self.osc_listener.start()
+        return self.osc_listener
+
+    def wheel_ctl(self, create=True):
+        if self.wheel is None and create:
+            cal = None
+            try:
+                cal = json.loads(getattr(self.args, "wheel_cal", None) or "{}")
+            except ValueError:
+                pass
+            self.wheel = wheel_osc.WheelOsc(allowed=self.wheel_allowed, cal=cal, log=log)
+            self.wheel.set_drive(self.drivegate.value)
+            self.osc_listen()
+            self.wheel.start()
+        return self.wheel
+
+    def wheel_state(self):
+        w = self.wheel_ctl(create=False)
+        if w is None:
+            return {"enabled": False, "state": "off", "axes": {}, "buttons": {}, "calibrated": [], "calibrating": "", "cal_msg": "", "sdl": True, "cal": {}}
+        d = w.status()
+        d["cal"] = dict(w.cal)
+        return d
+
     def game_now(self):
         """game id of the world the player is in (None: no allowed world). An allowed world without a worlds.WORLDS row counts as the NFSU2
         world (same convention as nfsu2_track_pause_reason)"""
@@ -1105,6 +1339,27 @@ class State:
         if wk in worlds.WORLDS and worlds.WORLDS[wk][2]:     # a plug-in game's world (worlds.add_world): its first game id
             return worlds.WORLDS[wk][2][0]
         return nfsu2.MOD
+
+    def sched_game_now(self):
+        """game_now() as the scheduler sees it: the world stays 'current' after VRChat quit (no leave event in the log), and that stale world (GTA: 'other
+        games wait for its tiles') held EVERY other game's background build for hours with VRChat closed (field log 2026-12-10: 12 jobs 'waits (idle
+        only)', HL 48 of 422 packs ready). No VRChat process = no current world for the scheduler. An unreadable process list counts as running."""
+        try:
+            if not self.vr_probe.running():
+                return None
+        except Exception:                                   # noqa: BLE001 - a broken probe = the old behaviour
+            pass
+        return self.game_now()
+
+    def sched_loading(self):
+        """'the current world is loading' for the scheduler: never without a VRChat process (the GTA world counted as loading from a restart on, forever: cap 8 instead of the
+        Max limit and other games' builds held as 'loading')"""
+        try:
+            if not self.vr_probe.running():
+                return False
+        except Exception:                                   # noqa: BLE001
+            pass
+        return State.loading(self)
 
     def vr_idle(self):
         """the idle rule (buildsched.idle_state): no play heartbeat and (VRChat not running or the player in the hub = the Half-Life world)"""
@@ -1118,7 +1373,7 @@ class State:
             return getattr(self.robuild, "install", None) is not None
         if game == "hl":
             return any(m in self.index for m in buildsched.HL_MODS)
-        return {"cs": "cstrike"}.get(game, game) in self.index
+        return {"cs": "cstrike"}.get(game, "unity" if game.startswith("unity.") else game) in self.index
 
     def game_rank(self, game):
         """P4 order: the game played last first (then the most played); never played = last"""
@@ -1147,9 +1402,9 @@ class State:
             self.played = {}
 
     def sched_env(self):
-        return buildsched.Env(playing=lambda: State.playing(self), idle=self.vr_idle, game_now=self.game_now, owned=self.game_owned,
-                              rank=self.game_rank, workers=self.worker_rule,
-                              world=lambda: self.world_key() if self.world_ok else None)
+        return buildsched.Env(playing=lambda: State.playing(self), idle=self.vr_idle, game_now=self.sched_game_now, owned=self.game_owned,
+                              rank=self.game_rank, workers=self.worker_rule, speed=lambda: self.convert_speed,
+                              world=lambda: self.world_key() if self.world_ok else None, loading=lambda: self.sched_loading())
 
     def hub_pause(self, game):
         """"world" (shown as paused in the hub board / no new ROSE / RO top-up) while the background build of `game` may not run now, else None"""
@@ -1166,9 +1421,10 @@ class State:
             return buildsched.SCHED.admissible(buildsched.game_id(mod))
         return not self.playing() and not self.pause_background(worlds.world_for_game(mod))
 
-    def boost_same(self, spec):
+    def boost_same(self, spec, request=None):
         """a live models= request for a pack a pre-build converts right now (wait_same): that job takes live priority (no priority inversion)"""
         spec = (spec or "").lower()
+        buildsched.SCHED.boost(spec, request=request)
         base = plugins.mod_of(spec)
         if base == nfsu2.MOD:
             for p in spec.split(","):
@@ -1201,6 +1457,24 @@ class State:
                 self.note_played(self.game_now())
             buildsched.SCHED.poke()                        # comp-scheduler: background converters are paused now (SIGSTOP), resumed after play=0
         return on
+
+    LOAD_TIMEOUT_S = 1200.0         # a world that never says "complete" is treated as loaded after 20 minutes
+
+    def loading(self, now=None):
+        """True while the current world announced '[GSVR-LOAD] state=loading' (or the GTA 'loading' line) and has not said 'complete' yet. The GTA VC world counts as
+        loading from the join until it says complete (its first line may come a moment later)."""
+        now = time.monotonic() if now is None else now
+        ls = getattr(self, "load_state", None)
+        if ls is not None:
+            return ls["state"] == "loading" and now - ls["t"] < self.LOAD_TIMEOUT_S
+        try:
+            import gtavc
+            if self.world_ok and self.world and self.world in gtavc._world_ids(getattr(self.args, "gtavc_world", None)):
+                wt = getattr(self, "world_t", None)
+                return wt is None or time.time() - wt < self.LOAD_TIMEOUT_S
+        except Exception:                                       # noqa: BLE001
+            pass
+        return False
 
     def playing(self, now=None):
         """True while a world's play heartbeat is valid (never without one: old worlds keep the old behaviour)"""
@@ -1304,6 +1578,25 @@ class State:
         except (OSError, ValueError, TypeError):
             return []
 
+    def resource_notice_worker(self, stop):
+        """Never run a process listing on the status HTTP thread."""
+        while not stop.wait(2):
+            if self.convert_speed == "max":
+                self.game_probe.running()
+
+    def set_convert_speed(self, level):
+        if level not in convert_speed.LEVELS and level != convert_speed.DEFAULT:
+            return {"ok": False}
+        with self.lock:
+            try:
+                convert_speed.save(self.convert_speed_path, level)
+            except OSError:
+                return {"ok": False}
+            self.convert_speed = level
+            self.worker_rule.at = None
+        buildsched.SCHED.speed_changed()
+        return {"ok": True, "conversion_speed": level}
+
     def set_game_order(self, order):
         """POST /game/order: the player's order of the Games list = the queue order of the background pre-conversion (persisted)"""
         self.preconv.set_order([g for g in order if isinstance(g, str)])
@@ -1351,12 +1644,21 @@ class State:
             return []
 
     def preconvert_worker(self, stop):
-        """one job at a time, lowest priority: a live world request / models request / play=1 / the player's pause / < 10 GB free stop it"""
+        """up to preconvert.background_workers() jobs from the shared pool (min(worker limit, 4); 1 while a world / play=
+        heartbeat runs, 2 under 16 GB RAM), the player's game order as priority but dealt fairly (one pack per game first).
+        A live world request / models request / play=1 / the player's pause / < 10 GB free stop every new background job; the
+        central scheduler pauses a running converter for a live request, so nothing is lost and the world never waits.
+        NFS garage / track / tile builds go through the same buildsched pool, so background_headroom() keeps the sum <= N."""
+        active = {}                                       # job key -> thread of the background build running now
         while not stop.is_set():
-            stop.wait(3.0)
+            stop.wait(2.0)
             if stop.is_set():
                 break
             try:
+                for key, th in list(active.items()):
+                    if not th.is_alive():
+                        active.pop(key, None)
+                self.preconv_cur = sorted(active) or None
                 jobs = self.preconv_jobs()
                 if not jobs:
                     continue
@@ -1365,28 +1667,86 @@ class State:
                 files = sorted(gameprogress.scan_cache(self.args.cache_dir))
                 with self.lock:
                     live = any(self.jobs.values()) or self.models_job is not None or self.models_warm_job is not None \
-                        or any(d["state"] == "building" for d in self.slots.values())
+                        or any(d["state"] == "building" for d in self.slots.values()) \
+                        or self.rose.get("state") == "building" or self.ro.get("state") == "building"
                 held = {g for g in {j.game for j in jobs} if self.background_hold(gameprogress_row_of(g)) in ("world", "play")}
-                job = self.preconv.next(jobs, files, self.preconv_paused_ids() | held,
-                                        {"": getattr(self.conv, "version", "") or ""}, live_busy=live)
-                if job is None:
-                    self.preconv_cur = None
-                    continue
-                self.preconv_cur = job.key
-                log(f"preconvert: {job.game} {job.key}")
+                paused = self.preconv_paused_ids() | held
+                slots = self.worker_rule() - len(active)
                 try:
-                    with buildsched.SCHED.scope(buildsched.BG, buildsched.game_id(job.mod)):
-                        self._preconvert_run(job)
-                    self.preconv.done_job(job)
-                    self.gp_failures.forget(job.game if job.game != "cs" else "hl", job.mod + "/" + job.name)
-                except Exception as ex:                          # noqa: BLE001 - one bad pack must not stop the queue
-                    self.preconv.failed_job(job)
-                    self.gp_failures.remember(job.game if job.game != "cs" else "hl", job.mod + "/" + job.name, str(ex)[:200])
-                    log(f"preconvert: {job.key} failed: {ex}")
-                self.preconv_cur = None
-                self._gp_cache = (0.0, None)
+                    head = buildsched.SCHED.background_headroom()       # the shared pool also holds NFS garage / track / tile builds
+                except Exception:                                       # noqa: BLE001 - a broken probe falls back to our own count
+                    head = None
+                if head is not None:
+                    slots = min(slots, head)
+                if slots <= 0:
+                    continue
+                picked = self.preconv.next_many(jobs, files, paused, {"": getattr(self.conv, "version", "") or ""},
+                                                live_busy=live, limit=slots, exclude=set(active))
+                nun = sum(1 for k in active if k.split("|")[2:3] == ["unity"])      # Unity converts IN-PROCESS (threads of one Python process: the GIL makes more than two pointless
+                keep = []                                                           # and they would only occupy pool slots that real converter processes could use)
+                for job in picked:
+                    if job.mod == unitygame.MOD:
+                        if nun >= UNITY_PARALLEL_MAX:
+                            continue
+                        nun += 1
+                    keep.append(job)
+                picked = keep
+                for job in picked:
+                    log(f"preconvert: {job.game} {job.key}")
+                    th = threading.Thread(target=self._preconvert_one, args=(job,), name="preconvert-" + job.game, daemon=True)
+                    active[job.key] = th
+                    th.start()
+                self.preconv_cur = sorted(active) or None
+                self._gp_cache = (0.0, None)              # a started job changes "queued" -> "building" at the next status poll
             except Exception as ex:                              # noqa: BLE001
                 log(f"preconvert: loop error: {ex}")
+
+    def _preconv_version(self, job):
+        """converter version of a background job's pack: the models builder's (ut2004 / nfsu2 / unity ...) for spec / models jobs, else the map converter's"""
+        if job.kind != "map":
+            try:
+                v = getattr(self.models_conv(job.spec or job.mod), "version", "")
+                if v:
+                    return str(v)
+            except Exception:                            # noqa: BLE001
+                pass
+        return getattr(self.conv, "version", "") or ""
+
+    def retry_game(self, game_id):
+        """POST /game/retry: forget the give-up of this game's failed packs -> the background tries them again"""
+        gid = str(game_id or "").strip().lower()[:64]
+        if not gid or not all(c.isalnum() or c in "._-" for c in gid):
+            return {"ok": False, "reason": "bad game id"}
+        keys = self.preconv.retry_game(gid) if gid != "hl" else self.preconv.retry_game("hl") + self.preconv.retry_game("cs")
+        for k in keys:
+            try:
+                g, _kind, mod, name = k.split("|", 3)
+                self.gp_failures.forget(g if g != "cs" else "hl", mod + "/" + name)
+            except Exception:                            # noqa: BLE001
+                pass
+        self._gp_cache = (0.0, None)
+        return {"ok": True, "game": gid, "retried": len(keys)}
+
+    def _preconvert_one(self, job):
+        """one background build on its own thread (the pool of preconvert_worker); a failure is remembered, the queue moves on."""
+        try:
+            with buildsched.SCHED.scope(buildsched.BG, buildsched.game_id(job.mod)):
+                self._preconvert_run(job)
+            self.preconv.done_job(job)
+            self.gp_failures.forget(job.game if job.game != "cs" else "hl", job.mod + "/" + job.name)
+        except buildprog.NotApplicable as ex:
+            self.preconv.skipped_job(job, ex)
+            self.gp_failures.forget(job.game, job.mod + "/" + job.name)
+            log(f"preconvert: {job.key} not applicable: {ex}")
+        except Exception as ex:                          # noqa: BLE001 - one bad pack must not stop the queue
+            gave_up = self.preconv.failed_job(job, str(ex), {"": getattr(self.conv, "version", "") or ""})
+            reason = str(ex)[:200]
+            if gave_up:                                  # same pack + same converter version failed twice: stop the 30 minute loop
+                reason = (preconvert.GIVEUP_TEXT + ": " + preconvert.first_error_line(ex))[:200]
+            self.gp_failures.remember(job.game if job.game != "cs" else "hl", job.mod + "/" + job.name, reason)
+            log(f"preconvert: {job.key} failed: {ex}" + (" - given up for this converter version (retry in the GUI)" if gave_up else ""))
+        finally:
+            self._gp_cache = (0.0, None)
 
     def _preconvert_run(self, job):
         if job.kind == "map":
@@ -1458,17 +1818,26 @@ class State:
                 unity_games=(index.get(unitygame.MOD) or {}).get("games") or [],
                 unity_scenes=self.unity_scenes,
                 unity_names={gid: spec.get("name") or gid for gid, spec in unitygame.GAMES.items()},
+                nfsu2_skipped={v["spec"]: v["reason"] for v in getattr(getattr(self, "preconv", None), "skipped", {}).values()},
                 failures=failures, paused=self.gp_paused, plugin_entries=plugin_entries, holds=holds,
                 unity_levels=self.unity_levels_scan() if index.get(unitygame.MOD) else None)
             try:
                 jobs = preconvert.plan(index, models_mods=(), unity_levels=self.unity_levels_scan() if index.get(unitygame.MOD) else None)
                 sizes = gameprogress.scan_cache(self.args.cache_dir)
                 files = sorted(sizes)
+                versions = {"": getattr(getattr(self, "conv", None), "version", "") or ""}
+                if getattr(self, "nfsmodels", None) is not None:
+                    versions["nfsu2"] = getattr(self.nfsmodels, "version", "") or ""
+                if getattr(self, "w3conv", None) is not None:
+                    versions["war3"] = getattr(self.w3conv, "version", "") or ""
+                utb = (getattr(self, "xg", {}) or {}).get("ut2004", {}).get("builder")
+                if utb is not None:
+                    versions["ut2004"] = getattr(utb, "version", "") or ""
                 for g in gamereg.games():
                     row = out["games"].get(g.progress[0])
                     if row is not None and g.parts is None:
-                        c, tot = preconvert.expected_bytes(g.id, jobs, files, sizes)
-                        row["expected_bytes"] = max(tot, row.get("bytes", 0))
+                        c, tot = preconvert.expected_bytes(g.id, jobs, files, sizes, versions=versions, row=row, log=log)
+                        row["expected_bytes"] = max(tot, c)
             except Exception as e:                              # noqa: BLE001
                 log(f"preconvert info failed: {e}")
             self._gp_cache = (time.monotonic(), out)
@@ -1484,6 +1853,12 @@ class State:
         if State.playing(self):
             return True                                       # comp-throttle: in a match / driving: every background build waits
         cur = self.world_key() if self.world_ok else None
+        if cur is not None:
+            try:
+                if not self.vr_probe.running():                   # the world is only remembered after VRChat quit: nothing to protect
+                    cur = None
+            except Exception:                                     # noqa: BLE001
+                pass
         return cur is not None and game_world is not None and cur != game_world
 
     def background_hold(self, game_id):
@@ -1584,6 +1959,8 @@ class State:
         """append a row (oldest dropped beyond MODELS_QUEUE_MAX); caller holds self.lock"""
         e = {"req": req, "spec": spec, "state": state, "seconds": None, "_kind": kind,
              "_start": time.monotonic() if state == "building" else None}
+        if kind == "live":
+            buildsched.SCHED.request("models", spec, req)
         self.models_queue.append(e)
         del self.models_queue[:-MODELS_QUEUE_MAX]
         self.seq += 1
@@ -1592,7 +1969,7 @@ class State:
     def _models_queue_find_locked(self, spec, req, kind, states=("queued",)):
         """the newest row of this build that is in one of `states`; caller holds self.lock"""
         for e in reversed(self.models_queue):
-            if e.get("_kind") == kind and e.get("spec") == spec and e.get("req") == req and e.get("state") in states:
+            if requestids.key(e.get("_kind"), e.get("spec"), e.get("req")) == requestids.key(kind, spec, req) and e.get("state") in states:
                 return e
         return None
 
@@ -1603,6 +1980,8 @@ class State:
 
     def _models_queue_fail_locked(self, spec, req, kind, error):
         """a queued row that will never be built (superseded / no converter): error + message; caller holds self.lock"""
+        if kind == "live":
+            buildsched.SCHED.request_done("models", spec, req)
         e = self._models_queue_find_locked(spec, req, kind, ("queued",))
         if e is not None:
             e.update(state="error", error=str(error)[:300], seconds=self._models_queue_elapsed(e))
@@ -1621,6 +2000,8 @@ class State:
 
     def _models_queue_finish_locked(self, spec, req, kind, state, seconds=None, error=None):
         """building / queued -> ready | error (+ seconds, + error message); caller holds self.lock"""
+        if kind == "live":
+            buildsched.SCHED.request_done("models", spec, req)
         e = self._models_queue_find_locked(spec, req, kind, ("building", "queued"))
         if e is None:
             return
@@ -1636,6 +2017,8 @@ class State:
 
     def _models_queue_job_done_locked(self, spec, req, kind, cancel=None):
         """models.run_job returned: mirror the models slot (or the warm abort) into the queue row; caller holds self.lock"""
+        if kind == "live":
+            buildsched.SCHED.request_done("models", spec, req)
         e = self._models_queue_find_locked(spec, req, kind, ("building",))
         if e is None:
             return
@@ -1669,7 +2052,7 @@ class State:
         def run():
             try:
                 if mjob:
-                    with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0])):     # P1: what the current world needs now
+                    with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0]), request=("models", mjob[0], mjob[1])):     # P1: what the current world needs now
                         models.run_job(self, self.models_conv(mjob[0]), mjob, log, build_id=gen)
                     with self.lock:
                         self._models_queue_job_done_locked(mjob[0], mjob[1], "live")
@@ -1685,6 +2068,8 @@ class State:
             except Exception as e:                         # noqa: BLE001 - models.run_job already reports; never kill the worker thread
                 log(f"models: {kind} {spec} thread failed: {e}")
             finally:
+                if mjob:
+                    buildsched.SCHED.request_done("models", mjob[0], mjob[1])
                 with self.lock:
                     if self.models_build_threads.get(spec) is threading.current_thread():
                         self.models_build_threads.pop(spec, None)
@@ -1708,7 +2093,7 @@ class State:
                 mjob, self.models_job = self.models_job, None
                 mflags, self.models_flags = (getattr(self, "models_flags", None) or {}), None
                 wjob = None
-                if mjob is None and not self.playing():  # comp-preempt: a warm request only when no live one waits (lowest priority); comp-throttle: not while playing
+                if mjob is None:  # explicit warm world demand is P2 even during play; live requests still go first
                     wjob, self.models_warm_job = self.models_warm_job, None
                 warm = None
                 if with_bg and mjob is None and wjob is None:        # background prewarm: skip the games of other worlds / paused games
@@ -1757,12 +2142,12 @@ class State:
                     continue
                 self._start_models_thread(mjob, wjob, tok)
                 with self.lock:
-                    more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) and not self.game_paused(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
+                    more = self.models_job is not None or (self.models_warm_job is not None) or (with_bg and (any(self.bg_allowed(m) and not self.game_paused(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
                 if more:
                     self.models_wake.set()
                 continue
             if mjob and self.mconv is not None:
-                with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0])):     # P1: what the world needs now
+                with buildsched.SCHED.scope(buildsched.LIVE, buildsched.game_id(mjob[0]), request=("models", mjob[0], mjob[1])):     # P1: what the world needs now
                     nfsu2.REQUEST.clear(); nfsu2.REQUEST.update(mflags or {})
                     try:
                         models.run_job(self, self.models_conv(mjob[0]), mjob, log)
@@ -1796,7 +2181,7 @@ class State:
                 with self.lock:
                     self._models_queue_finish_locked(spec, req, kind, "error", error="no model converter")
             with self.lock:
-                more = self.models_job is not None or (self.models_warm_job is not None and not self.playing()) or (with_bg and (any(self.bg_allowed(m) and not self.game_paused(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
+                more = self.models_job is not None or (self.models_warm_job is not None) or (with_bg and (any(self.bg_allowed(m) and not self.game_paused(m) for m in self.prewarm) or (self.tileprebuild.active() and self.bg_allowed(nfsu2.MOD))))
             if more:
                 self.models_wake.set()
 
@@ -1893,11 +2278,28 @@ class State:
                 log("log rotated → " + line.split(" ", 1)[1])
                 with self.lock:                             # new VRChat session: forget world
                     self.world, self.world_ok, self.world_t = None, not self.args.world_allow, None
+                    self.load_state = None
+                self.drivegate.on_world()
                 continue
             p = logwatch.parse_line(line)
             if not p:
                 continue
             self.handle(*p)
+
+
+def local_request_status(client, headers):
+    """Strict loopback/DNS-rebinding boundary, shared by all HTTP methods."""
+    if client not in ("127.0.0.1", "::1"):
+        return 403
+    values = headers.get_all("Host") if hasattr(headers, "get_all") else [headers.get("Host")]
+    if not values or len(values) != 1:
+        return 421
+    host = (values[0] or "").strip().lower()
+    if not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host):
+        return 421
+    if ":" in host and not 1 <= int(host.rsplit(":", 1)[1]) <= 65535:
+        return 421
+    return None
 
 
 def make_handler(state):
@@ -1926,9 +2328,24 @@ def make_handler(state):
                 conn_dropped(self.path)
 
         def _route(self):
+            """every endpoint: an unexpected exception answers 500 + a JSON error body (code E_INTERNAL) instead of closing
+            the connection (beta.20: index.json died with a KeyError and the world only saw 'no data in response')."""
+            try:
+                return self._route_inner()
+            except CONN_DROPPED:
+                raise
+            except Exception as ex:                       # noqa: BLE001
+                path = self.path.split("?", 1)[0]
+                _index_warn(f"handler {path}", ex)
+                log(f"ERROR: {self.command} {path}: {type(ex).__name__}: {ex}")
+                try:
+                    return self._send(500, json.dumps({"error": "internal", "code": "E_INTERNAL", "path": path}), "application/json")
+                except Exception:                         # noqa: BLE001
+                    self.close_connection = True
+
+        def _route_inner(self):
             ua = self.headers.get("User-Agent", "-")
             host = (self.headers.get("Host") or "").strip().lower()
-            hostname = host.rsplit(":", 1)[0] if not host.startswith("[") else host
             path = self.path.split("?", 1)[0]
             client = self.client_address[0]
             gui = self.headers.get(GUI_HEADER) == "1"         # the GUI / tray / a second companion's probe mark their requests
@@ -1940,16 +2357,15 @@ def make_handler(state):
             if state.args.http_log:
                 with open(state.args.http_log, "a", encoding="utf-8") as fh:
                     fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{client}\t{self.command}\t{self.path}\t{host}\t{ua}\n")
-            if client not in ("127.0.0.1", "::1"):
-                return self._send(403, "forbidden\n")
-            if hostname not in ALLOWED_HOSTS:                 # DNS-rebinding defence
-                return self._send(421, "misdirected request\n")
+            denied = local_request_status(client, self.headers)
+            if denied:
+                return self._send(denied, "loopback peer and local Host required\n")
             if not (gui or gui_rose):                         # any other loopback client = the VRChat world (UA differs per platform)
                 state.note_world_contact(path, ua)
             if path == "/gui/status.json":                    # GUI only: the full status incl. install paths + host numbers
                 if not gui:
                     return self._send(403, "forbidden\n")
-                return self._send(200, json.dumps(state.status_json(), separators=(",", ":")), "application/json")
+                return self._send(200, json.dumps(state.status_snapshot(), separators=(",", ":")), "application/json")
             if path == "/ro/state":                           # GUI only (same custom header as /rose/state): no folder path even here
                 if self.headers.get("X-GSVR-Rose") != "1":
                     return self._send(403, "forbidden\n")
@@ -1962,8 +2378,11 @@ def make_handler(state):
                                   "application/json")
             if path not in ("/status.json", "/pack/wait.bin", "/save/import") and not state.world_ok:  # --world-allow: only serve data inside allowed worlds
                 return self._send(403, "world not allowed\n")
+            if path == "/pack/held.bin" or path.startswith("/u/"):   # load package (loadpkg.py): held GET, URL per pack / bundle - new request forms only
+                loadpkg.route(self, state, path, log)
+                return None
             if path == "/status.json":                        # worlds: no paths; outside an allowed world only MIN_STATUS_KEYS
-                full = state.status_json()
+                full = state.status_snapshot()
                 return self._send(200, json.dumps(full if gui else world_status(full), separators=(",", ":")), "application/json")
             if path == "/save/inbox.txt":                    # the pending import for the world (GsvrSaveIo pulls it on a button press)
                 t = state.save_inbox.get()
@@ -1979,15 +2398,64 @@ def make_handler(state):
                 return self._send(200, json.dumps(meta, separators=(",", ":")), "application/json")
             if path == "/index.json":
                 return self._send(200, json.dumps(state.index_json(), separators=(",", ":")), "application/json")
+            if path == "/custom.json":                       # OWN-CONTENT: the custom group (additive endpoint; index.json is unchanged)
+                oc = getattr(state, "own_content", None)
+                body = oc.custom_json() if oc is not None else {"v": owncontent.V, "rev": 0, "pending": 0, "groups": []}
+                return self._send(200, json.dumps(body, separators=(",", ":")), "application/json")
             if path == "/pack/wait.bin":
                 return self._wait_pack()
             if path in ("/music/a.mp3", "/music/b.mp3"):     # W3VR S5: the requested mp3, unchanged
                 with state.lock:
                     _p, data = state.music[path[7]]
+                    source = getattr(state, "music_sources", {}).get(path[7])
                 if not data:
                     return self._send(404, "no music in this slot\n")
+                try:
+                    cacheguard.verify(source)
+                except cacheguard.CacheDenied as e:
+                    return self._send(403, str(e) + "\n")
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+            if path == "/stream/gtavc/radio/catalog.json":
+                # Separate stable URL: other pack requests cannot replace the
+                # radio catalogue while a world is downloading it. Build via
+                # the normal models request queue, never on this HTTP thread.
+                import gtavc
+                with state.lock:
+                    gent = state.index.get("gtavc")
+                gb = state.xg.get("gtavc", {}).get("builder")
+                if not gent or gb is None:
+                    return self._send(404, "no GTA VC install\n")
+                hit = gb.hit(state.args.cache_dir, "gtavc.radioinfo.a", gent["game_root"])
+                if hit is None:
+                    return self._send(404, "request gtavc.radioinfo.a first\n")
+                with gtavc.open(hit["path"], "r", encoding="utf-8") as fh:
+                    return self._send(200, fh.read(), "application/json")
+            gm = re.match(r"^/stream/gtavc/radio/([a-z0-9]{1,16})(?:\.mp3)?$", path)
+            if gm:                                              # gtavc: the station's .adf (MP3 XOR 0x22) decoded on the fly, audio/mpeg with Range (VRChat video player)
+                with state.lock:
+                    gent = state.index.get("gtavc")
+                import gtavc
+                return gtavc.send_radio(self, (gent or {}).get("game_root"), gm.group(1), self._send)
+            if path.startswith("/image/gtavc/"):                # gtavc: atlas of a built pack as PNG (VRCImageDownloader instead of Udon texture decode)
+                import gtavc
+                with state.lock:
+                    gent = state.index.get("gtavc")
+                gb = state.xg.get("gtavc", {}).get("builder")
+                try:
+                    data, why = gtavc.image_for(gb, state.args.cache_dir, (gent or {}).get("game_root"), path) if gent else (None, "no GTA VC install")
+                except Exception as ex:                      # noqa: BLE001
+                    return self._send(500, json.dumps({"error": "image", "detail": str(ex)[:120]}), "application/json")
+                if data is None:
+                    return self._send(404, json.dumps({"error": why}), "application/json")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -2056,24 +2524,14 @@ def make_handler(state):
                     return self._send(503, f"pack not ready ({s['state']})\n")
                 if path == "/pack/models.bin" and self.command != "HEAD":
                     state.models_served = s.get("req")
-                with state.lock:                          # a hub-prewarmed pack is held in RAM: no disk read
-                    hot = state.hot.get(s["path"])
-                if hot is not None:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(hot)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-GSVR-Key", s["key"] or "")
-                    self.end_headers()
-                    if self.command != "HEAD":
-                        self.wfile.write(hot)
-                    return
                 try:
-                    fh = open(s["path"], "rb")
+                    fh = cacheguard.served(s["path"])
+                except cacheguard.CacheDenied as e:
+                    return self._send(403, str(e) + "\n")
                 except OSError:
                     return self._send(503, "pack vanished\n")
                 with fh:
-                    size = os.fstat(fh.fileno()).st_size
+                    size = cacheguard.stream_size(fh)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Content-Length", str(size))
@@ -2102,11 +2560,13 @@ def make_handler(state):
                 return self._send(404, "no such track\n")
             wav = nfsu2.music_wav_path(state.args.cache_dir, gsm)
             try:
-                fh = open(wav, "rb")
+                fh = cacheguard.served(wav)
+            except cacheguard.CacheDenied as e:
+                return self._send(403, str(e) + "\n")
             except OSError:
                 return self._send(404, "track not prepared\n")
             with fh:
-                size = os.fstat(fh.fileno()).st_size
+                size = cacheguard.stream_size(fh)
                 a, b = 0, size - 1
                 rng = self.headers.get("Range")
                 code = 200
@@ -2155,14 +2615,14 @@ def make_handler(state):
             fhs = []
             try:
                 for p in s["_parts"]:
-                    fhs.append(open(p, "rb"))
-            except OSError:
+                    fhs.append(cacheguard.served(p))
+            except (OSError, cacheguard.CacheDenied) as e:
                 for f in fhs:
                     f.close()
-                return self._send(503, "pack vanished\n")
+                return self._send(403 if isinstance(e, cacheguard.CacheDenied) else 503, str(e) + "\n")
             try:
                 head = s["_head"]
-                total = len(head) + sum(os.fstat(f.fileno()).st_size for f in fhs)
+                total = len(head) + sum(cacheguard.stream_size(f) for f in fhs)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(total))
@@ -2173,7 +2633,7 @@ def make_handler(state):
                     self.wfile.write(head)
                     for f in fhs:
                         while True:
-                            b = f.read(1 << 20)
+                            b = f.read(1 << 18)                 # 256 KiB chunks: the file read and the socket write both release the GIL between chunks
                             if not b:
                                 break
                             self.wfile.write(b)
@@ -2191,7 +2651,9 @@ def make_handler(state):
             fh = None
             if st["world_ok"] and s["state"] == "ready" and s["path"]:
                 try:
-                    fh = open(s["path"], "rb")
+                    fh = cacheguard.served(s["path"])
+                except cacheguard.CacheDenied as e:
+                    return self._send(403, str(e) + "\n")
                 except OSError:
                     fh = None
             if fh is None:
@@ -2202,7 +2664,7 @@ def make_handler(state):
                 meta = json.dumps(st, separators=(",", ":")).encode()
             trailer = meta + struct.pack("<I", len(meta)) + WAIT_MAGIC
             with fh:
-                size = os.fstat(fh.fileno()).st_size
+                size = cacheguard.stream_size(fh)
                 log(f"wait.bin: pack {s['map']} req={s['req']} {size} bytes after {held:.1f} s")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -2227,13 +2689,14 @@ def make_handler(state):
             """POST /ask?sha=<16 hex>&answer=yes|no — the GUI's answer to the 'ask' prompt (map_autodownload=ask).
             POST /rose/install?dir=<path> (empty = clear), POST /rose/build_all[?force=1] — the GUI's ROSE folder field and
             "Build all ROSE zones now" (header X-GSVR-Rose: 1); answer = JSON {ok, reason | queued, rose_build}."""
-            host = (self.headers.get("Host") or "").strip().lower()
-            hostname = host.rsplit(":", 1)[0] if not host.startswith("[") else host
             q = urllib.parse.urlsplit(self.path)
-            if self.client_address[0] not in ("127.0.0.1", "::1") or hostname not in ALLOWED_HOSTS:
-                return self._reject()
+            denied = local_request_status(self.client_address[0], self.headers)
+            if denied:
+                return self._send(denied, "loopback peer and local Host required\n")
             if q.path in ("/rose/install", "/rose/build_all", "/rose/cancel") and self.headers.get("X-GSVR-Rose") == "1":
                 return self._rose_post(q)
+            if q.path.startswith("/wheel/") and self.headers.get("X-GSVR-Rose") == "1":
+                return self._wheel_post(q)
             if q.path in ("/ro/install", "/ro/build_all", "/ro/cancel") and self.headers.get("X-GSVR-Rose") == "1":
                 return self._rose_post(q, ro_flavor=True)
             if q.path == "/game/pause" and self.headers.get(GUI_HEADER) == "1":
@@ -2243,6 +2706,14 @@ def make_handler(state):
                 body = state.set_game_paused(gid, paused, log_fn=log)
                 body["game_progress"] = (state.status_json() or {}).get("game_progress")
                 return self._send(200 if body.get("ok") else 400, json.dumps(body, separators=(",", ":")), "application/json")
+            if q.path == "/game/retry" and self.headers.get(GUI_HEADER) == "1":
+                gid = (urllib.parse.parse_qs(q.query).get("game") or [""])[0]
+                body = state.retry_game(gid)
+                return self._send(200 if body.get("ok") else 400, json.dumps(body, separators=(",", ":")), "application/json")
+            if q.path == "/conversion/speed" and self.headers.get(GUI_HEADER) == "1":
+                level = (urllib.parse.parse_qs(q.query).get("level") or [""])[0]
+                body = state.set_convert_speed(level)
+                return self._send(200 if body["ok"] else 400, json.dumps(body), "application/json")
             if q.path == "/game/order" and self.headers.get(GUI_HEADER) == "1":
                 qs = urllib.parse.parse_qs(q.query)
                 order = [x for x in (qs.get("order") or [""])[0].split(",") if x and len(x) < 40]
@@ -2255,6 +2726,28 @@ def make_handler(state):
             if not re.match(r"^[0-9a-f]{16}$", key) or ans not in ("yes", "no"):
                 return self._send(400, "bad request\n")
             return self._send(200 if state.answer_ask(key, ans == "yes") else 404, "ok\n")
+
+        def _wheel_post(self, q):
+            """POST /wheel/enable?on=0|1, /wheel/state, /wheel/cal?role=<steer|throttle|brake|clutch|shift_up|shift_down|btn1|btn2|cancel|reset> (GUI only)"""
+            qs = urllib.parse.parse_qs(q.query, keep_blank_values=True)
+            if q.path == "/wheel/enable":
+                on = (qs.get("on") or [""])[0].strip().lower() in ("1", "true", "yes", "on")
+                w = state.wheel_ctl(create=on)
+                if w is not None:
+                    w.set_enabled(on)
+            elif q.path == "/wheel/cal":
+                role = (qs.get("role") or [""])[0]
+                w = state.wheel_ctl(create=False)
+                if w is not None:
+                    if role == "cancel":
+                        w.cal_cancel()
+                    elif role == "reset":
+                        w.cal_reset()
+                    else:
+                        w.cal_start(role)
+            elif q.path != "/wheel/state":
+                return self._send(404, "not found\n")
+            return self._send(200, json.dumps(state.wheel_state(), separators=(",", ":")), "application/json")
 
         def _rose_post(self, q, ro_flavor=False):
             qs = urllib.parse.parse_qs(q.query, keep_blank_values=True)
@@ -2289,6 +2782,8 @@ class Server(http.server.ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
 
     def server_bind(self):
+        if self.server_address[0] != "127.0.0.1":
+            raise ValueError("companion must bind to 127.0.0.1")
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
@@ -2486,14 +2981,19 @@ AUTOREBUILD_S = 15.0
 
 def autorebuild_loop(managers, stop, interval=None, skip=None):
     """ROSE / RO: stale or missing packs rebuild by themselves while the companion runs (game patched, converter updated, first
-    prebuild dropped). The on-demand request of the world still goes first (rosebuild.request); this only tops up the background queue."""
+    prebuild dropped). The on-demand request of the world still goes first (rosebuild.request); this only tops up the background queue.
+    `skip(m)` returns why the background work of that manager waits ("user" / "world" / "play" / "disk"); a low disk (disk) also
+    drops its background queue (a running live request keeps going)."""
     while not stop.wait(AUTOREBUILD_S if interval is None else interval):
         for m in managers:
             try:
                 wd = getattr(m, "watchdog", None)
                 if wd is not None:
                     wd()                                         # comp-status: heartbeat + one warning per stalled build (also while paused)
-                if skip is not None and skip(m):          # the player is in the world of another game: no background builds now
+                why = skip(m) if skip is not None else None
+                if why:                                     # the player paused it / another game's world / play / disk: no new background build
+                    if why == "disk" and hasattr(m, "cancel"):
+                        m.cancel(batch_only=True)            # disk guard: drop the background queue (resumable), never a live request
                     continue
                 m.ensure_fresh()
             except Exception as e:                               # noqa: BLE001 - never kill the watchdog
@@ -2530,11 +3030,40 @@ def find_rose_install(rb):
         log("[rose] no ROSE install found (set the ROSE folder in the companion)")
 
 
+def index_smoke(out_path):
+    """win_smoke item `index` (gsvr-cli.exe --index-smoke <out.json>): scan the real installs the way State.rescan does (no hashing,
+    no conversions, no server) and build /index.json from them. rc 1 + no file when index_json() raises or an entry lost its shape
+    (beta.20: a plug-in game's bare {"title": n} entry -> KeyError -> index.json closed the connection)."""
+    plugins.load_all()
+    a = types.SimpleNamespace(steam_root=None, game_root=None, mods=None, war3_root=None, war3_maps=[], no_war3=True,
+                              no_nfsu2=False, no_unity=False, nfsu2_root=None, unity_root=None, cache_dir=tempfile.gettempdir())
+    own = steam.ownership_from_steam(steam.find_steam_root())
+    idx = steam.build_index(own)
+    for _g, (x_own, x_idx) in plugins.each_game("scan", a):
+        own.update(x_own)
+        idx.update(x_idx)
+    st = State.__new__(State)
+    st.lock, st.index, st.index_rev = threading.RLock(), idx, 1
+    j = json.loads(json.dumps(st.index_json()))
+    rows = [r for e in j["mods"].values() for r in e["maps"]]
+    n_in = sum(len(e.get("maps") or {}) for e in idx.values())
+    ok = len(rows) == n_in and all(isinstance(r.get("size"), (int, float)) and isinstance(r.get("dir"), str)
+                                   and isinstance(r.get("title"), str) for r in rows)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump({"ok": ok, "mods": len(j["mods"]), "maps": len(rows), "maps_in": n_in}, fh)
+    print(f"index smoke: {len(j['mods'])} mods, {len(rows)}/{n_in} maps -> {'OK' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+@instance_guard.guarded("service")
 def main(argv=None):
     plugins.load_all()                         # optional plug-in modules (plugins.py); none in a public build
     ap = argparse.ArgumentParser(description="GSVR companion v0")
     ap.add_argument("--game-root", help="manual override: GoldSrc game dir containing valve/, cstrike/ … (skips Steam ownership check)")
     ap.add_argument("--prebuilt-dir", help="serve pre-built packs <mod>__<map>.bin from this dir (no game files, no converter)")
+    ap.add_argument("--convert-speed", choices=convert_speed.LEVELS, default=None,
+                    help="conversion resources (explicit choice): eco, balanced or max (uses most CPU/disk; games and VR may stutter). "
+                         "Omitted = the beta.19 policy: 1 converter while VRChat/a game runs, otherwise the idle pool")
     ap.add_argument("--no-preconvert", action="store_true", help="don't pre-convert every pack of the found games in the background (only on request)")
     ap.add_argument("--no-prewarm", action="store_true", help="don't build the model packs of installed mods in the background at start")
     ap.add_argument("--prebuilt-mod", help="with --prebuilt-dir: treat bare <map>.bin files as this mod (e.g. cstrike)")
@@ -2542,6 +3071,11 @@ def main(argv=None):
     ap.add_argument("--steam-root", help="Steam install dir (default: auto-detect)")
     ap.add_argument("--vrchat-log-dir", default=None,
                     help="VRChat log folder (overrides auto-detection; Linux/Proton: .../steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat)")
+    ap.add_argument("--wheel-osc", action="store_true", help="steering wheel (SDL2) -> VRChat OSC input, only in driving worlds (NFS / GTA); GUI: 'Lenkrad \u00fcber Companion'")
+    ap.add_argument("--wheel-cal", default="", help=argparse.SUPPRESS)      # JSON calibration kept by the GUI settings
+    ap.add_argument("--drive-gate", choices=oscgate.MODES, default="log", help="wheel drive gate (default log until client test T7 passed): auto = the world's '[GSVR-WHEEL] drive=' line, or VRChat's OSC-out InStation in a world that writes none; log = lines only; osc = InStation whenever OSC-out is heard")
+    ap.add_argument("--osc-out-port", type=int, default=oscgate.OSC_OUT_PORT, help=argparse.SUPPRESS)
+    ap.add_argument("--osc-listen-log", help="append every OSC-out message VRChat sends (time, address, value) to this file (client test T7); starts the listener without a wheel")
     ap.add_argument("--follow-all-logs", action="store_true", help=argparse.SUPPRESS)  # tests only: two VRChat clients, follow every log
     ap.add_argument("--port", default="auto",
                     help="'auto' (default): first free of " + ",".join(map(str, PORT_CANDIDATES)) + "; or a fixed port")
@@ -2592,6 +3126,7 @@ def main(argv=None):
     ap.add_argument("--map-autodownload", choices=("on", "ask", "off"), default="on",
                     help="with --relay-url: fetch a missing map from the relay automatically (on), after asking in the "
                     "GUI (ask) or never (off)")
+    ap.add_argument("--no-status-snapshot", action="store_true", help=argparse.SUPPRESS)      # tests: every status.json request builds live (old behaviour)
     ap.add_argument("--world-list", help="URL of the official world list; re-read when a world outside --world-allow joins")
     ap.add_argument("--http-log", help="append every HTTP request (TSV, incl. User-Agent) to this file")
     plugins.each_game("add_args", ap)
@@ -2690,6 +3225,14 @@ def main(argv=None):
         builder.prune_cache(a.cache_dir, [conv.version, st.mconv.version,
                                           st.w3conv.version if st.w3conv else None], log=log,
                            spare=tuple(getattr(g, "spare_prefix", g.MOD + "-") for g in plugins.games()) + (nfsu2.MOD + "-",) + (() if st.w3conv else (war3.MOD + "-",)))
+    if not a.prebuilt_dir:                          # every pack kind (gtavc, nfsu2, ut2004, unity ...): keep the newest version + the previous one, delete older (cacheprune.py)
+        def _prune_versions():
+            try:
+                import cacheprune
+                cacheprune.prune(a.cache_dir, log=log)
+            except Exception as ex:                 # noqa: BLE001 - housekeeping only
+                log(f"cache: version prune failed: {ex}")
+        threading.Thread(target=_prune_versions, name="cache-prune", daemon=True).start()
     plugins.each_game("setup", st)                  # plug-in games: their pre-builders exist before the prewarm list is made
     if not a.prebuilt_dir and st.nfsmodels is not None:      # nfsu2-preload: car + tune pack of the 29 garage cars in the background (nfsprebuild.py)
         st.nfspre = nfsprebuild.Prebuilder(a.cache_dir, st.nfsu2_ctx, st.nfsu2_pause_reason, log=log,
@@ -2703,6 +3246,7 @@ def main(argv=None):
         threading.Thread(target=buildsched.SCHED.tick_loop, args=(stop,), daemon=True).start()
         log("sched: central build scheduler on (P1 live, P2 next, P3 rest of the game played, P4 other games when idle; 1 converter while VRChat runs, "
             "up to min(cpu-2, free RAM/1.5, 6) when idle, re-checked every 30 s)")
+    threading.Thread(target=st.resource_notice_worker, args=(stop,), daemon=True).start()
     threading.Thread(target=st.worker, args=(conv, stop), daemon=True).start()
     if not a.prebuilt_dir and not getattr(a, "no_prewarm", False):
         with st.lock:
@@ -2712,6 +3256,13 @@ def main(argv=None):
     threading.Thread(target=st.models_worker, args=(stop, False), daemon=True).start()
     threading.Thread(target=st.models_bg_worker, args=(stop,), daemon=True).start()   # background prewarm / tile pre-build never block a live models= request
     threading.Thread(target=st.holo_worker, args=(stop,), daemon=True).start()
+    if not getattr(a, "no_status_snapshot", False):
+        try:
+            import cpusample
+            cpusample.start_from_env(log)                              # GSVR_CPU_SAMPLE_S=60: where the companion process burns CPU (log lines)
+        except Exception:                                              # noqa: BLE001 - diagnostics only
+            pass
+        st.start_snapshots(stop)                                       # status endpoints answer from a snapshot (constant time under load)
     plugins.each_game("start", st, stop)
     if st.nfspre is not None:
         threading.Thread(target=st.nfspre.run, args=(stop,), daemon=True).start()
@@ -2721,15 +3272,36 @@ def main(argv=None):
     if not a.prebuilt_dir and not getattr(a, "no_prewarm", False) and not getattr(a, "no_preconvert", False):
         threading.Thread(target=st.preconvert_worker, args=(stop,), daemon=True).start()     # pre-convert every pack of the found games (preconvert.py)
     threading.Thread(target=st.log_loop, args=(stop,), daemon=True).start()
-    threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop, None, lambda m: st.hub_pause("rose" if m is st.rosebuild else "ro")), daemon=True).start()
+    if getattr(a, "osc_listen_log", None):
+        st.osc_listen()
+    if getattr(a, "wheel_osc", False):
+        st.wheel_ctl().set_enabled(True)
+    def rose_ro_skip(m):
+        """ROSE / RO background top-up: same holds as every other game (pause, other game's world, play) plus the disk guard."""
+        return st.hub_pause("rose" if m is st.rosebuild else "ro") \
+            or preconvert.hold_reason(cachedir.free_bytes(a.cache_dir)) or None
+    threading.Thread(target=autorebuild_loop, args=((st.rosebuild, st.robuild), stop, None, rose_ro_skip), daemon=True).start()
     srv.RequestHandlerClass = make_handler(st)
     log(f"listening on http://127.0.0.1:{port}/  (status.json, index.json, pack/current.bin, pack/next.bin, pack/models.bin, pack/hologram.bin)")
+    if sys.platform == "win32":
+        import update_processes
+        update_exit_event = update_processes.event(runtime.install_root())
+
+        def update_shutdown():
+            while not stop.wait(0.3):
+                if update_processes.requested(update_exit_event):
+                    srv.shutdown()
+                    return
+        threading.Thread(target=update_shutdown, daemon=True).start()
+    instance_guard.active["service"].attach_service(srv.shutdown)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        if st.wheel is not None:
+            st.wheel.stop()                                            # zero axes before exit
         srv.server_close()
     return 0
 

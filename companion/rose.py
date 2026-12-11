@@ -9,6 +9,9 @@ Validation (cheap, the world validates fully): file exists inside the rose folde
 32 byte header: magic RPG1, major version 1 (high 16 bits of the u32 at offset 4), headerBytes >= 32, fileSize (u32 at offset 20)
 equals the real size.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import os, re, struct
 
 NAME_RE = re.compile(r"[a-z0-9_]{1,32}\Z")
@@ -69,7 +72,7 @@ def resolve(rose_dir, name):
 def validate(path):
     """-> size. Raises FileNotFoundError when missing, RuntimeError (with the reason) when the header is wrong."""
     with open(path, "rb") as fh:
-        size = os.fstat(fh.fileno()).st_size
+        size = cacheguard.stream_size(fh)
         if size > MAX_BYTES:
             raise RuntimeError(f"rose pack too large ({size} > {MAX_BYTES} bytes)")
         head = fh.read(HEADER)

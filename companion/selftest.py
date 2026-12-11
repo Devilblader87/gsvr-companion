@@ -589,6 +589,9 @@ def war3_test(work, war3_root):
     r = unittest.TextTestRunner(verbosity=0).run(unittest.defaultTestLoader.loadTestsFromModule(test_csshare))
     check(r.wasSuccessful(), "CS-SHARE: BSP entity / wad / sky parser (hostile input), stock content never packed or written, "
                              "bundle rules shared with the relay, host upload -> guest install into cstrike_downloads")
+    import test_index_robust                  # index.json never closes the connection (beta.20.1); every JSON endpoint 500 + JSON on a bug
+    r = unittest.TextTestRunner(verbosity=0).run(unittest.defaultTestLoader.loadTestsFromModule(test_index_robust))
+    check(r.wasSuccessful(), "INDEX-ROBUST: bare plug-in map entry (no size/dir) normalised, malformed entries skipped, handlers answer 500 JSON")
     import test_modules                      # game modules: ed25519, signed manifest, hashes, loader, rollback, no downgrade
     r = unittest.TextTestRunner(verbosity=0).run(unittest.defaultTestLoader.loadTestsFromModule(test_modules))
     check(r.wasSuccessful(), "MODULES: ed25519 vectors, signed manifest + sha256 chain, loader overrides built-in only when enabled, "
@@ -972,6 +975,7 @@ def ports_test(work):
 
 
 def main():
+    os.environ["GSVR_ALLOW_MULTI"] = "1"  # integration tests deliberately launch multiple services
     ap = argparse.ArgumentParser()
     ap.add_argument("--game-root", default=os.path.join(REPO, "input", "Half-Life"))
     ap.add_argument("--work", default=os.path.join(REPO, "work", "selftest"))

@@ -36,11 +36,11 @@ def builder_list(src, name, quoted):
 
 class Table(unittest.TestCase):
     def test_ids_after_the_dungeons(self):
-        order = list(api.MAP_ORDER)
+        order = list(api.LEGACY_MAP_ORDER)
         self.assertEqual(jobmaps.JOBMAP_BASE, len(towns.NAMES) + len(culvert.NAMES) + len(dungeons.NAMES))
         self.assertEqual(tuple(order[jobmaps.JOBMAP_BASE:jobmaps.JOBMAP_BASE + len(jobmaps.NAMES)]), jobmaps.NAMES)          # w46: the maps2 lane follows (test_ro_maps2.py)
         self.assertEqual([jobmaps.world_id(m) for m in jobmaps.NAMES], list(range(43, 50)))
-        self.assertLessEqual(len(order), towns.MAX_MAPS)
+        self.assertLessEqual(len(order), towns.MAX_MAPS)                                  # ids above 254 are extended (docs/ro_map_limit.md)
 
     def test_on_demand_never_prebuilt(self):
         for m in jobmaps.NAMES:
@@ -54,7 +54,7 @@ class Table(unittest.TestCase):
     def test_builder_tables(self):
         src = rd(os.path.join(ED, 'GsvrSceneBuilder.Ragnarok.cs'))
         names = builder_list(src, 'RoMapNames', True)
-        self.assertEqual(names, list(api.MAP_ORDER))
+        self.assertEqual(names, list(api.LEGACY_MAP_ORDER))                                # the static table keeps every legacy id; wave A appends the rest at build time
         b = jobmaps.JOBMAP_BASE
         self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + len(jobmaps.NAMES)], [jobmaps.LABEL[m] for m in jobmaps.NAMES])
         self.assertEqual(builder_list(src, 'RoMapCluster', False)[b:b + len(jobmaps.NAMES)], [-2] * len(jobmaps.NAMES))

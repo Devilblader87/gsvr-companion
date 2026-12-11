@@ -37,9 +37,12 @@ An install is found, in this order:
   3. the default folder <Program Files (x86)>\\EA GAMES\\Need for Speed Underground 2 (and Program Files), source "default"
 Nothing is copied or executed: the converter reads the files in place (SPEED2.EXE only for the negotiated MPHY numbers, nfsu2pack-16), the packs go to the companion cache.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import array, hashlib, json, os, re, shlex, struct, subprocess, sys, threading, time
 
-import prebuildmemo, buildprog, builder, runtime
+import prebuildmemo, buildprog, builder, convequiv, runtime
 
 MOD = "nfsu2"
 NAME = "Need for Speed Underground 2"
@@ -53,16 +56,18 @@ REG = (("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "
        ("HKLM", r"SOFTWARE\WOW6432Node\Electronic Arts\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "InstallDir"))
 DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
-SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile|events|art|music|career)\.([a-z0-9_]{1,16})$")
+SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile|catlas|events|art|music|career|feng)\.([a-z0-9_]{1,16})$")
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
 PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?\.gsn$")
 # prune sees the music .gsm packs too (PACK_FILE is the .gsn catalogue / converter check)
-CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?\.(?:gsn|gsm)$")
-CACHE_FILE_LOOSE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-.*\.(?:gsn|gsm)$")
+CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|catlas|events|art|music|career|feng)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?(?:-vp1)?(?:-ca[0-9]+)?\.(?:gsn|gsm)$")   # -m / -m2 / -vp1: negotiated car variants (same converter version; without them here the prune took a fresh -vp1 pack for an old version and dropped it before the world's download, ClientSim 2026-12-10)
+CACHE_FILE_LOOSE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|catlas|events|art|music|career|feng)-([a-z0-9_]{1,16})-.*\.(?:gsn|gsm)$")
 BATCH_MAX = 90 * 1024 * 1024               # one GSB1 box (models=a,b,c) stays under VRChat's ~100 MB string download
 BATCH_PARTS = 24
 BOX_MAGIC = b"GSB1"
+FENG_CONVERTER = "nfsu2_ui_pack.py"        # original FEng menus (nfsu2.feng.all, beta.25): FGUI pack of the install's own front-end screens (docs/nfsu2_feng_navigation.md)
+FENG_SOURCES = ("nfsu2_feng.py", "nfsu2_feng_nav.py", "nfsu2_ui_pack.py", "nfsu2_feng_manifest.py", "../common/ui/feng_ui.py")   # part of the FGUI cache key (the pack has no converter version of its own)
 ART_CONVERTER = "nfsu2_art.py"             # garage art (the title key art): GSNA image pack
 CAREER_CONVERTER = "nfsu2_career.py"       # career pack (nfsu2.career.all): compact JSON of the career tables (docs/nfsu2_career.md)
 MUSIC_CONVERTER = "nfsu2_music.py"         # EA Trax soundtrack (EALayer3 streams of SDATA/sdat.viv): JSON index + GSNM track packs
@@ -75,6 +80,7 @@ KIND_BUDGET_GB = {
     "tune": 0.8,       # garage tunes are pinned; fallback (tune ~8.5 MB)
     "track": 3.0,      # every route of the event catalogue (105 tracks x ~8 MB = ~0.84 GB) fits, pre-build targets are pinned too
     "tile": 3.0,       # TILE_PREBUILD (128) city tiles; the planned tiles are pinned, too
+    "catlas": 0.25,    # the shared city atlas (one ~80 MB pack per converter version; the current one is pinned by the tile prebuild)
     "music": 0.4,      # ~8 GSNM tracks at ~38 MB; the music index is always pinned
 }
 DEFAULT_BUDGET_GB = 0.1
@@ -82,7 +88,7 @@ DEFAULT_BUDGET_GB = 0.1
 # event catalogue (the world reports missing career files without it), art + font/ui packs, sound sets, career tables,
 # the open-city index and the music index. Their old converter versions are kept as well (an update never leaves the
 # world without career data before the next build).
-ALWAYS_PINNED_KINDS = frozenset(("room", "events", "art", "sound", "career", "city"))
+ALWAYS_PINNED_KINDS = frozenset(("room", "events", "art", "sound", "career", "city", "feng"))   # feng: the menu pack (one ~2.3 MB file, 30 s to build)
 ALWAYS_PINNED_IDS = frozenset((("music", "index"),))
 
 
@@ -135,14 +141,36 @@ reg_read = _reg_read          # tests replace this
 DEFAULT_ROOTS = None          # tests: a list of default folders instead of the Program Files ones
 
 
+_LS = {}                                            # folder -> (mtime_ns, {lower name: name}); a changed folder (mtime) is listed again
+_LS_LOCK = threading.Lock()
+
+
+def _names_ci(folder):
+    """{lower-case name: real name} of a folder, memoised on its mtime: input_files() resolved ~70 path parts per pack key with a full os.listdir
+    each (the routes / tracks folders hold hundreds of entries) - a cache-hit tile cost 0.5 s of CPU and 128 of them kept the companion busy"""
+    mt = os.stat(folder).st_mtime_ns
+    with _LS_LOCK:
+        hit = _LS.get(folder)
+    if hit is not None and hit[0] == mt:
+        return hit[1]
+    names = {}
+    for e in os.listdir(folder):
+        names.setdefault(e.lower(), e)                   # the first entry of a case clash wins, as the old linear search did
+    with _LS_LOCK:
+        if len(_LS) > 512:
+            _LS.clear()
+        _LS[folder] = (mt, names)
+    return names
+
+
 def ci_path(root, *names):
     """case-insensitive path below root (None when a part is missing): installs copied off Windows keep their case, the GSVR cache may sit on
     a case-sensitive file system."""
     cur = root
     for n in names:
         try:
-            hit = next((e for e in os.listdir(cur) if e.lower() == n.lower()), None)
-        except OSError:
+            hit = _names_ci(cur).get(n.lower())
+        except (OSError, TypeError):
             return None
         if hit is None:
             return None
@@ -217,6 +245,50 @@ def cars_in(root):
         if re.match(r"^[A-Za-z0-9_]{1,16}$", n) and ci_path(cd, n, "GEOMETRY.BIN"):
             out.append(n.lower())
     return out
+
+
+def car_classes(root):
+    return _load_tool('carparts.py', 'carparts').classify(root)
+
+
+_CLASS_CACHE = {}                                           # game_root -> classified rows (legacy index fallback, one conversion per install)
+
+
+def entry_car_classes(entry):
+    """car_classes of an index entry; a legacy index (before nfsu2-cap-index) is classified once from its game_root so tuning
+    capability is still original-data evidence and no tune job is scheduled for a car without tuning parts."""
+    classes = (entry or {}).get('car_classes')
+    if isinstance(classes, dict):
+        return classes
+    root = (entry or {}).get('game_root')
+    if not root:
+        return None
+    key = os.path.normcase(os.path.abspath(root))
+    if key not in _CLASS_CACHE:
+        try:
+            _CLASS_CACHE[key] = car_classes(root)
+        except Exception:                                  # noqa: BLE001 - an unreadable install keeps the legacy car list usable
+            _CLASS_CACHE[key] = None
+    return _CLASS_CACHE[key]
+
+
+def car_jobs(entry):
+    """One shared capability plan for queues and progress. Legacy indexes only
+    advertise known garage cars; a fresh index supplies original-data evidence.
+    """
+    classes = entry_car_classes(entry)
+    for car in (entry or {}).get('cars') or ():
+        row = (classes or {}).get(car)
+        if row is None:
+            if car in GARAGE_CARS and classes is None:
+                yield 'car', car
+                yield 'tune', car
+            continue
+        if row['vehicle_class'] == 'non_vehicle' or row.get('not_buildable'):
+            continue
+        yield 'car', car
+        if row.get('tuning'):
+            yield 'tune', car
 
 
 def rooms_in(root):
@@ -343,7 +415,7 @@ def build_index(own):
     if not e or not e.get("allowed"):
         return {}
     root = e["game_root"]
-    return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "rooms": rooms_in(root), "tracks": tracks_in(root), "sounds": sounds_in(root), "art": arts_in(root), "music": music_in(root)}}
+    return {MOD: {"appid": 0, "name": NAME, "game_root": root, "maps": {}, "cars": cars_in(root), "car_classes": car_classes(root), "rooms": rooms_in(root), "tracks": tracks_in(root), "sounds": sounds_in(root), "art": arts_in(root), "music": music_in(root)}}
 
 
 # per-request negotiation flags of the models job being built (set by companion.State.models_worker around run_job, one job at a time; nothing else sets them)
@@ -371,6 +443,8 @@ def parse_spec(mod):
     if not m:
         raise RuntimeError("bad nfsu2 pack spec (nfsu2.car.<id> / nfsu2.tune.<id> / nfsu2.room.<room> / nfsu2.track.<region><event>)")
     kind, ident = m.group(1), m.group(2)
+    if kind == "feng" and ident != "all":
+        raise RuntimeError("bad FEng pack id")
     if kind == "room" and ident not in ROOMS:
         raise RuntimeError(f"unknown room '{ident}'")
     if kind == "track" and not re.match(r"^[abcdfghr][0-9]{4}$", ident):
@@ -385,6 +459,8 @@ def parse_spec(mod):
         raise RuntimeError(f"bad city region '{ident}'")
     if kind == "tile" and not re.match(r"^[abcdfghr][0-9]{1,4}$", ident):
         raise RuntimeError(f"bad city tile '{ident}'")
+    if kind == "catlas" and not re.match(r"^[abcdfghr]$", ident):
+        raise RuntimeError(f"bad city atlas region '{ident}'")
     if kind == "career" and ident != "all":
         raise RuntimeError(f"bad career pack '{ident}'")
     if kind == "events" and ident != "all":
@@ -423,6 +499,8 @@ def box_head(req, sizes):
 
 # ─────────────────────────────── open-city tile prebuild (docs/nfsu2_city.md) ───────────────────────────────
 TILE_REGION = "a"          # the world's GsvrNfsCityStream.region default
+TILE_PARALLEL_MAX = 6      # tiles built at once by the prebuild (also bounded by the scheduler's free pool slots; a city tile peaks near 0.9 GB)
+CATLAS_REV = 1             # = tools/nfsu2_pack.py CITY_ATLAS_REV (the cache key suffix -ca<REV> of the shared city atlas + its tiles; a test keeps them equal)
 TILE_PREBUILD = 128        # tiles the companion keeps prebuilt around the city origin (stops there; KIND_BUDGET_GB["tile"] holds them)
 TILE_MAX_STREAK = 4        # failed builds in a row stop the prebuild queue
 
@@ -489,6 +567,10 @@ class TilePrebuild:
         self.enabled = False
         self.memo = None
         self.memo_version = None
+        self.running = set()                # tiles being built right now (parallel builds, status "running")
+        self.catlas = False                 # set when a live request negotiated catlas=1: the prebuild then builds the shared-atlas variant (and the atlas pack first)
+        self.atlas_state = None             # None = not tried, True = built / cached, False = failed (tiles then stay plain)
+        self._lock = threading.Lock()
 
     def start(self):
         self.enabled = True
@@ -523,26 +605,73 @@ class TilePrebuild:
         self.current = self.queue.pop(0) if self.queue else None
         return self.current
 
-    def finish(self, ok, log=print, error=None):
-        spec, self.current = self.current, None
+    def pop_one(self):
+        """next queued tile marked as running (several can run at once); `current` stays the first of them for the status line"""
+        with self._lock:
+            spec = self.queue.pop(0) if self.queue else None
+            if spec:
+                self.running.add(spec)
+                if self.current is None:
+                    self.current = spec
+            return spec
+
+    def finish(self, ok, log=print, error=None, spec=None):
+        with self._lock:
+            if spec is None:
+                spec, self.current = self.current, None
+            self.running.discard(spec)
+            if self.current == spec:
+                self.current = next(iter(sorted(self.running)), None)
         if not spec:
             return
         if ok:
-            self.done += 1
-            self.streak = 0
+            with self._lock:
+                self.done += 1
+                self.streak = 0
             if self.memo is not None:
                 self.memo.clear(spec)                   # a live request built it in the meantime
             return
-        self.failed += 1
-        self.bad.append(spec)                   # skipped cleanly: never retried by this plan
-        self.streak += 1
+        with self._lock:
+            self.failed += 1
+            self.bad.append(spec)                   # skipped cleanly: never retried by this plan
+            self.streak += 1
+            streak = self.streak
         first = self.memo.record(spec, error) if self.memo is not None else True
         if first:                                       # one line per spec, not one per retry cycle
             log(f"nfsu2: tile prebuild {spec} failed: {str(error or 'converter error')[:200]} "
                 f"(not retried until the converter changes)")
-        if self.streak >= TILE_MAX_STREAK * 2:        # a broken install / converter: stop this plan, keep the companion alive
-            log(f"nfsu2: tile prebuild: {self.streak} different tiles failed in a row, queue dropped")
+        if streak >= TILE_MAX_STREAK * 2:        # a broken install / converter: stop this plan, keep the companion alive
+            log(f"nfsu2: tile prebuild: {streak} different tiles failed in a row, queue dropped")
             self.queue = []
+
+    def parallel(self):
+        """tiles to build at once: the free slots of the shared background pool (Max = cpu - 1 builds, RAM bounded by the scheduler),
+        at most TILE_PARALLEL_MAX; 1 without a scheduler / a pool reading (the old one-tile-per-step behaviour)."""
+        try:
+            import buildsched
+            head = buildsched.SCHED.background_headroom()
+        except Exception:                                    # noqa: BLE001 - a broken probe = the serial answer
+            head = None
+        if head is None:
+            return 1
+        return max(1, min(int(head), TILE_PARALLEL_MAX, len(self.queue)))
+
+    def _build_one(self, spec, state, builder, root, log):
+        """one tile on the calling thread; the result is counted + logged here. The scheduler scope is per thread: re-entered by every worker."""
+        try:
+            import buildsched
+            with buildsched.SCHED.scope(buildsched.BG, MOD):
+                if self.catlas and self.atlas_state:
+                    REQUEST.update({"catlas": True})                 # this prebuild thread only (thread-local): the shared-atlas variant of the tile
+                try:
+                    r = builder.build(state.args.cache_dir, spec, root, log=log)
+                finally:
+                    REQUEST.clear()
+            self.finish(True, log=log, spec=spec)
+            log(f"nfsu2: prebuilt {spec} ({r['size']} bytes, {'cache hit' if r['cached'] else 'built'} in {r['seconds']} s, "
+                f"{self.done}/{self.total})")
+        except Exception as ex:                              # noqa: BLE001 - a bad tile must not stop the companion
+            self.finish(False, log=log, error=ex, spec=spec)
 
     def step(self, state, builder, log=print):
         """One background step: build the city index and plan once, or build the next tile. -> True when it did work."""
@@ -576,30 +705,60 @@ class TilePrebuild:
                 if memo.record(spec, ex):
                     log(f"nfsu2: tile prebuild plan failed: {ex} (not retried until the converter changes)")
             return True
-        while True:
-            spec = self.pop()
+        if self.catlas and self.atlas_state is None:         # the shared city atlas first (one build, ~17 s, ~1.8 GB peak), alone: then the tiles of this variant
+            spec = f"{MOD}.catlas.{self.region}"
+            try:
+                import buildsched
+                with buildsched.SCHED.scope(buildsched.BG, MOD):
+                    r = builder.build(state.args.cache_dir, spec, entry["game_root"], log=log)
+                self.atlas_state = True
+                pin = getattr(builder, "pin", None)
+                if callable(pin):
+                    pin([("catlas", self.region)])
+                log(f"nfsu2: prebuilt {spec} ({r['size']} bytes, {'cache hit' if r['cached'] else 'built'} in {r['seconds']} s)")
+            except Exception as ex:                          # noqa: BLE001 - no atlas: the tiles stay plain (old format), nothing is lost
+                self.atlas_state = False
+                log(f"nfsu2: shared city atlas prebuild failed: {str(ex)[:200]} (tiles stay plain)")
+            return True
+        n = self.parallel()
+        specs = []
+        while len(specs) < n:
+            spec = self.pop_one()
             if not spec:
-                return False
-            if not memo.failed(spec):
                 break
-            self.skipped += 1                                # a live failure after the plan was made: skip it, next tile
-        try:
-            r = builder.build(state.args.cache_dir, spec, entry["game_root"], log=log)
-            self.finish(True, log=log)
-            log(f"nfsu2: prebuilt {spec} ({r['size']} bytes, {'cache hit' if r['cached'] else 'built'} in {r['seconds']} s, "
-                f"{self.done}/{self.total})")
-        except Exception as ex:                              # noqa: BLE001 - a bad tile must not stop the companion
-            self.finish(False, log=log, error=ex)
+            if memo.failed(spec):
+                self.skipped += 1                            # a live failure after the plan was made: skip it, next tile
+                continue
+            specs.append(spec)
+        if not specs:
+            self.current = None
+            return False
+        root = entry["game_root"]
+        if len(specs) == 1:
+            self._build_one(specs[0], state, builder, root, log)
+        else:
+            ths = [threading.Thread(target=self._build_one, args=(sp, state, builder, root, log), name="nfsu2-tile", daemon=True) for sp in specs]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
         return True
 
     def status(self):
         return {"enabled": self.enabled, "region": self.region, "planned": not self.need_plan and self.total > 0,
                 "total": self.total, "done": self.done, "failed": self.failed, "skipped": self.skipped,
-                "queued": len(self.queue), "current": self.current or "", "cap": self.max_tiles}
+                "queued": len(self.queue), "current": self.current or "", "cap": self.max_tiles, "running": len(self.running)}
 
 
 def input_files(root, kind, ident, mphy=False):
     """files the converter reads for one pack (cache key) -> [(rel, size, mtime)]; RuntimeError when the pack's own file is missing."""
+    if kind == "feng":                                   # the front-end files the generated bindings name (FRONTEND/*.bin, LANGUAGES/*)
+        mod = _load_tool(FENG_CONVERTER, "nfsu2_ui_pack")
+        try:
+            _, paths = mod.manifest_inputs(root)
+            return [(os.path.relpath(p, root).replace("\\", "/"), os.stat(p).st_size, os.stat(p).st_mtime_ns) for p in paths]
+        except (OSError, ValueError, KeyError) as exc:
+            raise RuntimeError("FEng menu inputs: " + str(exc)) from exc
     if kind == "sound":                                  # whole SOUND/<folder>s of the set: size + mtime of every .abk in them (cheap, no GLOBALB needed)
         sd = ci_path(root, "SOUND")
         if not sd:
@@ -647,7 +806,7 @@ def input_files(root, kind, ident, mphy=False):
                 want += [("TRACKS", d, f) for f in sorted(os.listdir(dp)) if re.match(r"^(paths\d{4}|trackposmarkersall)\.bin$", f, re.I)]
             elif re.match(r"^L4R[A-Za-z]\.BUN$", d, re.I):
                 want.append(("TRACKS", d))
-    elif kind in ("city", "tile"):
+    elif kind in ("city", "tile", "catlas"):
         main = ("TRACKS", "STREAML4R%s.BUN" % ident[0])
         want += [("TRACKS", "L4R%s.BUN" % ident[0]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun")]
         rdir = ci_path(root, "TRACKS", "ROUTESL4R%s" % ident[0])              # every event route of the region is an input of the road graph
@@ -670,7 +829,7 @@ def input_files(root, kind, ident, mphy=False):
 
 def validate_pack(path):
     """independent GSN1 check (header, directory, sections in bounds, required tags, size) -> size."""
-    size = os.path.getsize(path)
+    size = cacheguard.size(path)
     if size > MAX_PACK:
         raise RuntimeError(f"pack too large for VRChat ({size} > {MAX_PACK} bytes)")
     with open(path, "rb") as fh:
@@ -679,6 +838,9 @@ def validate_pack(path):
             fh.seek(0)
             raw = fh.read()
             return _validate_career(raw, size) if raw[:12] == b'{"career":1,' else _validate_events(raw, size)
+        if b[:4] == b"FGUI":                                                  # FEng menu pack (tools/nfsu2_ui_pack.py)
+            fh.close()
+            return _validate_tool(path, FENG_CONVERTER, "nfsu2_ui_pack", "LayoutError")
         if b[:4] == b"GSNS":                                                  # sound pack (tools/nfsu2_sound.py): its own header / directory / bounds check
             fh.close()
             return _validate_sound(path)
@@ -751,13 +913,13 @@ def _validate_sound(path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     try:
-        return mod.validate_header(path)
+        return cacheguard.validate_reader(mod.validate_header, path)
     except mod.SoundError as e:
         raise RuntimeError(str(e))
 def _validate_tool(path, script, name, err):
     mod = _load_tool(script, name)
     try:
-        return mod.validate_header(path)
+        return cacheguard.validate_reader(mod.validate_header, path)
     except getattr(mod, err) as e:
         raise RuntimeError(str(e))
 
@@ -829,7 +991,8 @@ class PackBuilder:
         self.frozen = runtime.FROZEN if frozen is None else frozen
         self.timeout = timeout
         self.template = runtime.script_prefix(self.frozen) + " build {kind} {ident} --game-root {game_root} --out {out}"
-        self.version = "v-" + hashlib.sha1((source_version() + "|" + self.template).encode()).hexdigest()[:12]
+        self.raw_version = "v-" + hashlib.sha1((source_version() + "|" + self.template).encode()).hexdigest()[:12]
+        self.version = convequiv.canonical(CONVERTER, self.raw_version)      # a byte-identical converter update keeps the packs (convequiv.py)
         self.pinned = frozenset()          # nfsu2-preload: {(kind, ident)} the background pre-builds keep (nfsprebuild.pinned_specs): never pruned, not counted in a budget
         self._pin_lock = threading.Lock()
         self.zfix = builder.zfix_version(os.path.dirname(self.converter))       # z-fighting pass (docs/zfix.md): part of the cache key
@@ -903,7 +1066,7 @@ class PackBuilder:
 
     def is_pinned(self, filename):
         """nfsu2-<kind>-<ident>-<inputhash16>-<version>[-zfix].gsn of a pinned spec and of this converter version"""
-        m = PACK_FILE.match(filename)
+        m = CACHE_FILE.match(filename)           # also the negotiated variants (-m / -m2 / -vp1) of a pinned garage car
         return bool(m) and (m.group(1), m.group(2)) in self.pinned and m.group(3) == self.version
 
     def build_batch(self, cache_dir, mod, game_root, log=print):
@@ -928,10 +1091,20 @@ class PackBuilder:
         kind, ident = parse_spec(mod)
         mphy = kind == "car" and REQUEST.get("mphy", False)      # nfsu2pack-16 negotiation: only a request line with mphy=1 gets the MPHY section; every other request = the old pack, byte for byte
         h = hashlib.sha1()
-        for rel, size, mtime in input_files(game_root, kind, ident, mphy):
+        for rel, size, mtime in input_files(game_root, kind, ident, mphy or (kind == "car" and REQUEST.get("vphy", False))):
             h.update(f"{rel}\0{size}\0{mtime}\n".encode())
-        key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}" + ("-m2" if mphy == 2 else "-m" if mphy else "")
+        if kind == "feng":
+            for rel in FENG_SOURCES:
+                with open(os.path.join(runtime.tools_dir(), rel), "rb") as source:
+                    h.update(source.read())
+        key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}" + ("-m2" if mphy == 2 else "-m" if mphy else "") + ("-vp1" if kind == "car" and REQUEST.get("vphy", False) else "") + self.catlas_suffix(kind)
         return key, os.path.join(cache_dir, key + (".gsm" if kind == "music" and ident != "index" else ".gsn"))
+
+    @staticmethod
+    def catlas_suffix(kind):
+        """shared city atlas (tools/shared_atlas.py): the atlas pack and a tile built with the negotiated token catlas=1 carry the layout revision in the
+        cache key; every other pack (and every request without the token) keeps its key byte for byte."""
+        return f"-ca{CATLAS_REV}" if kind == "catlas" or (kind == "tile" and REQUEST.get("catlas", False)) else ""
 
     def cache_path(self, cache_dir, mod, game_root):
         """the cache file build() would serve for this spec (it may not exist yet)"""
@@ -939,26 +1112,28 @@ class PackBuilder:
 
     FAIL_TTL = 900.0        # a tile whose converter failed is not tried again for this long (the open-city stream and the prebuild asked a bad tile 7 x 20 s in front of live requests)
 
+    @cacheguard.protected_build
     def build(self, cache_dir, mod, game_root, log=print):
         """_build + a negative cache for tiles: the same failing tile (converter exit 1) answers at once for FAIL_TTL seconds instead of another 8-20 s
         subprocess (docs/nfsu2_city.md)."""
         failed = self.__dict__.setdefault("_failed", {})
         is_tile = mod.startswith(MOD + ".tile.")
+        fkey = mod + ("|catlas" if is_tile and REQUEST.get("catlas", False) else "")      # a failing shared-atlas tile must not hide the plain one (and vice versa)
         if is_tile:
-            bad = failed.get(mod)
+            bad = failed.get(fkey)
             if bad is not None and time.monotonic() - bad[0] < self.FAIL_TTL:
                 raise RuntimeError(bad[1])
         try:
             return self._build(cache_dir, mod, game_root, log)
         except RuntimeError as e:
             if is_tile:
-                failed[mod] = (time.monotonic(), str(e))
+                failed[fkey] = (time.monotonic(), str(e))
             raise
 
     def _build_mphy(self, cache_dir, mod, game_root, ident, log, t0):
         saved = dict(REQUEST.d); REQUEST.clear()
         try:
-            base = self._build(cache_dir, mod, game_root, log)
+            base = self.build(cache_dir, mod, game_root, log)
         finally:
             REQUEST.update(saved)
         key, final = self.cache_key(cache_dir, mod, game_root)
@@ -971,15 +1146,28 @@ class PackBuilder:
                 log(f"nfsu2: cached mphy pack rejected ({e}), rebuilding")
                 os.remove(final)
         tmp = os.path.join(cache_dir, key + ".tmp")
-        argv = [tok.format(python=self.python, converter=self.converter, plain=base["path"], ident=ident, game_root=game_root, out=tmp)
-                for tok in shlex.split(runtime.script_prefix(self.frozen) + " mphy-add {plain} {ident} --game-root {game_root} --out {out}", posix=True)]
-        if REQUEST.get("mphy") == 2:
-            argv.insert(argv.index("--out"), "--mphy-v2")
-        if argv and argv[0] == self.python and "-X" not in argv[1:3] and not self.frozen:
-            argv[1:1] = ["-X", "utf8"]
-        r = buildprog.run(argv, self.timeout, **runtime.low_priority_kwargs(), cwd=cache_dir, stdin=subprocess.DEVNULL)
-        if r.returncode != 0 or not os.path.isfile(tmp):
-            raise RuntimeError("nfsu2 mphy-add failed: " + ((r.stderr or r.stdout).strip().splitlines() or ["?"])[-1][:200])
+        # Derive in memory: a subprocess cannot consume an encrypted cache path.
+        tool = _load_tool(CONVERTER, "nfsu2_pack")
+        vals = None
+        mphy, vphy = REQUEST.get("mphy", False), bool(REQUEST.get("vphy", False))      # beta.25: vphy=1 = the 26-float vehicle profile (evidenced GLOBALB brakes) in its own VPHY section;
+        vtool = _load_tool("nfsu2_vphy.py", "nfsu2_vphy") if vphy else None             # independent of mphy (a later world may ask for both). tools/nfsu2_vphy.py is not part of the vendored converter
+        prof = None
+        try:
+            rec = tool.carparts.phys_record(game_root, ident.upper())
+            with open(tool.find_dir(game_root, 'SPEED2.EXE'), 'rb') as fh:
+                exe = fh.read()
+            if mphy:
+                vals = tool.nfsu2_physics.mphy_values(exe, struct.unpack_from('<f', rec, 0x2D0)[0], version=2 if mphy == 2 else 1)
+            if vphy:
+                prof = vtool.profile_values(rec, exe)
+        except (OSError, struct.error, KeyError, ValueError):
+            pass
+        with open(base["path"], "rb") as fh:
+            derived = tool.add_mphy(fh.read(), vals)                                     # vals None (no mphy / unsupported build) = the plain bytes
+        if vphy:
+            derived = vtool.add_profile(derived, prof)
+        with open(tmp, "wb") as fh:
+            fh.write(derived)
         size = validate_pack(tmp)
         os.replace(tmp, final)
         self.prune(cache_dir, final, log)
@@ -989,7 +1177,7 @@ class PackBuilder:
         t0 = time.monotonic()
         os.makedirs(cache_dir, exist_ok=True)
         kind, ident = parse_spec(mod)
-        mphy = kind == "car" and REQUEST.get("mphy", False)      # mphy=1 preserves v1; mphy=2 adds Drift curves; absent = plain pack
+        mphy = kind == "car" and (REQUEST.get("mphy", False) or REQUEST.get("vphy", False))      # mphy=1 preserves v1; mphy=2 adds Drift curves; vphy=1 adds the brake profile; none = plain pack
         if mphy:                                    # serve-time derivation: the PLAIN pack (cache hit of the background pre-build, else built once) + the MPHY section; no rebuild per request
             return self._build_mphy(cache_dir, mod, game_root, ident, log, t0)
         key, final = self.cache_key(cache_dir, mod, game_root)
@@ -1001,10 +1189,16 @@ class PackBuilder:
             except RuntimeError as e:
                 log(f"nfsu2: cached pack rejected ({e}), rebuilding")
                 os.remove(final)
+        skip = final + '.not-applicable'
+        if os.path.isfile(skip):
+            with open(skip, encoding='utf-8') as fh:
+                raise buildprog.NotApplicable(fh.read())
         tmp = os.path.join(cache_dir, key + ".tmp")
         argv = self.argv(kind=kind, ident=ident, game_root=game_root, out=tmp)
-        if kind in ("sound", "art", "music", "career"):               # tools/nfsu2_<x>.py build <id> (own converter script, same low priority subprocess)
-            sc = os.path.join(os.path.dirname(self.converter), {"sound": SOUND_CONVERTER, "art": ART_CONVERTER, "music": MUSIC_CONVERTER, "career": CAREER_CONVERTER}[kind])
+        if kind == "tile" and REQUEST.get("catlas", False):
+            argv.append("--catlas")                                       # negotiated: geometry only, rectangles into the shared city atlas
+        if kind in ("sound", "art", "music", "career", "feng"):               # tools/nfsu2_<x>.py build <id> (own converter script, same low priority subprocess)
+            sc = os.path.join(os.path.dirname(self.converter), {"sound": SOUND_CONVERTER, "art": ART_CONVERTER, "music": MUSIC_CONVERTER, "career": CAREER_CONVERTER, "feng": FENG_CONVERTER}[kind])
             argv = [tok.format(python=self.python, converter=sc, ident=ident, game_root=game_root, out=tmp)
                     for tok in shlex.split(runtime.script_prefix(self.frozen) + " build {ident} --game-root {game_root} --out {out}", posix=True)]
             if argv and argv[0] == self.python and "-X" not in argv[1:3] and not self.frozen:
@@ -1017,12 +1211,19 @@ class PackBuilder:
             raise RuntimeError(f"nfsu2 converter timeout after {self.timeout}s")
         except OSError as e:
             raise RuntimeError(f"nfsu2 converter failed to start: {e}")
-        for line in [x for x in (r.stdout + r.stderr).strip().splitlines() if not x.startswith("@")][-3:]:
-            log("  nfsu2_pack: " + line[:300])
+        for line in [x for x in (r.stdout + r.stderr).strip().splitlines() if not x.startswith("@")]:
+            log("  nfsu2_pack: " + line)
+        if r.returncode == 3:
+            reason = (r.stderr or r.stdout).strip() or 'not applicable'
+            with open(skip, 'w', encoding='utf-8') as fh:
+                fh.write(reason)
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise buildprog.NotApplicable(reason)
         if r.returncode != 0:
             tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
             raise RuntimeError(f"nfsu2 converter exit {r.returncode}: {tail[0][:200]}")
-        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        if not os.path.isfile(tmp) or cacheguard.size(tmp) == 0:
             raise RuntimeError("nfsu2 converter produced no output")
         try:
             size = validate_pack(tmp)
@@ -1031,7 +1232,7 @@ class PackBuilder:
             raise RuntimeError(f"nfsu2 pack rejected: {e}")
         if self.zfix and os.environ.get("GSVR_ZFIX_NFSU2") == "1":      # 2026-12-02: OFF by default for NFSU2 packs (a zfix pass ate 22 GB on a 277k-triangle track); the cache key keeps the zfix part, so cached packs stay valid
             builder.zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout, validate=validate_pack)
-            size = os.path.getsize(tmp)
+            size = cacheguard.size(tmp)
         os.replace(tmp, final)
         self.prune(cache_dir, final, log)
         return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))
@@ -1072,6 +1273,7 @@ def ensure_music_wav(cache_dir, gsm_path, log=print):
     """GSNM music pack (float32 interleaved) -> PCM16 WAV next to the cache (once; a repeat is a stat). Returns the wav path."""
     out = music_wav_path(cache_dir, gsm_path)
     if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(gsm_path):
+        cacheguard.inherit(out, gsm_path)
         return out
     t0 = time.monotonic()
     with open(gsm_path, "rb") as f:
@@ -1103,6 +1305,7 @@ def ensure_music_wav(cache_dir, gsm_path, log=print):
                 o.write(h.tobytes())
                 left -= n
     os.replace(tmp, out)
+    cacheguard.inherit(out, gsm_path)
     # keep the newest STREAM_KEEP files
     d = os.path.dirname(out)
     try:
@@ -1111,5 +1314,5 @@ def ensure_music_wav(cache_dir, gsm_path, log=print):
             os.remove(old)
     except OSError:
         pass
-    log(f"nfsu2: music stream wav {os.path.basename(out)} ({os.path.getsize(out)} bytes) in {time.monotonic() - t0:.1f} s")
+    log(f"nfsu2: music stream wav {os.path.basename(out)} ({cacheguard.size(out)} bytes) in {time.monotonic() - t0:.1f} s")
     return out

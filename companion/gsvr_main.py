@@ -298,7 +298,27 @@ def main(argv=None):
               f"python {sys.version.split()[0]}  utf8_mode {sys.flags.utf8_mode}  stdout {sys.stdout.encoding}")
         print(f"install_root {runtime.install_root()}\ntools_dir    {runtime.tools_dir()}\ncompanion    {runtime.companion_argv()}")
         return 0
-    if argv[:1] == ["--companion"] or (cli_default and argv[:1] not in (["--gui"], ["--selftest"], ["--update-check"], ["--diag"])):
+    if argv[:1] == ["--index-smoke"] and len(argv) > 1:      # win_smoke item `index`: the real installs' index.json must build (never raise)
+        import companion
+        return companion.index_smoke(argv[1])
+    if argv[:1] == ["--service-smoke"] and len(argv) > 1:    # win_smoke item `service`: the REAL service entry (--companion --port N) must start, listen, answer status.json + index.json
+        import service_smoke
+        return service_smoke.run(argv[1], int(argv[2]) if len(argv) > 2 else 38499)
+    if argv[:1] == ["--gtavc-find"]:                         # win_smoke: where the companion itself finds GTA Vice City (same detection; prints the folder, rc 1 = none)
+        import gtavc
+        f = gtavc.find_installs()
+        print(f[0][0] if f else "")
+        return 0 if f else 1
+    if argv[:1] == ["--gtavc-smoke"] and len(argv) > 3:      # win_smoke item `gtavc` (GTA Vice City installed): city index + one tile2 convert, real service lists the game and serves radio Range = 206
+        import gtavc_smoke
+        return gtavc_smoke.run(argv[1], argv[2], argv[3], int(argv[4]) if len(argv) > 4 else 38498)
+    if argv[:1] == ["--wheel-smoke"] and len(argv) > 1:      # win_smoke item `wheel`: the bundled x64 SDL2.dll loads and the joystick subsystem starts (nothing is opened or sent)
+        import wheel_osc
+        return wheel_osc.sdl_smoke(argv[1])
+    if argv[:1] == ["--rust-pcm-smoke"] and len(argv) > 1:    # win_smoke item `rust_pcm` (beta.26): with GSVR_RUST_PCM=1 the bundled gsvr_pcm library must load and mix byte-identically to the numpy / Python path
+        import unitygame
+        return unitygame.rust_pcm_smoke(argv[1])
+    if argv[:1] == ["--companion"] or (cli_default and argv[:1] not in (["--gui"], ["--selftest"], ["--update-check"], ["--diag"]) and argv[:1] != ["--gui-smoke"] and argv[:1] != ["--index-smoke"] and argv[:1] != ["--service-smoke"] and argv[:1] != ["--gtavc-smoke"]):
         import companion
         return companion.main(argv[1:] if argv[:1] == ["--companion"] else argv)
     if argv[:1] == ["--update-check"]:
@@ -313,6 +333,8 @@ def main(argv=None):
             print("private manifest: status=%s version=%s sha256=%s" % (r["status"], r.get("version"), (r.get("sha256") or "")[:16]))
         return 0
     import gui
+    if argv[:1] == ["--gui-smoke"] and len(argv) > 1:
+        return gui.gui_smoke(argv[1])
     if "--selftest" in argv:
         print("[rose_conv] frozen smoke")
         smoke = rose_smoke() and modules_smoke() and unity_smoke()

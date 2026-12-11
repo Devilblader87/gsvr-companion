@@ -13,8 +13,8 @@ Flow (GUI: automatic check on start + "Install" button; CLI: `gsvr-cli --update-
  3. stage   download + unpack into <install>/.gsvr-update/ (same volume → renames are atomic). Archive members are
             checked (no absolute paths, no "..", no links/devices, size limits). The archive must contain
             gsvr-manifest.txt whose header names the same version and platform.
- 4. swap    for every file in the new manifest: rename the existing file to <name>.gsvr-old (Windows allows
-            renaming a running .exe / loaded .dll, not overwriting it), then move the new file in. Files listed in
+ 4. swap    for every file in the new manifest: rename the existing file to <name>.gsvr-old (Windows sharing locks may require
+            a detached helper to wait for all running copies to exit), then move the new file in. Files listed in
             the OLD manifest but not in the new one are renamed away too. Any error → everything rolled back.
             Source installs only ever touch companion/ and tools/ and refuse to run inside a git checkout.
  5. restart the GUI relaunches itself (new exe / new gui.py) and exits; the next start deletes *.gsvr-old.
@@ -25,8 +25,8 @@ Auth: requests go out anonymously first; if the server answers 401/403/404 and a
 request is retried with `Authorization: token …`. The token is only ever sent to the configured server origin
 (also stripped on cross-origin redirects) and never logged or put into an error message.
 """
-import hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tarfile, time, urllib.error, urllib.parse
-import urllib.request, zipfile
+import errno, hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tarfile, time, urllib.error, urllib.parse
+import urllib.request, zipfile, tempfile
 
 import runtime
 from version import DEFAULT_UPDATE_BASE, REPO_NAME, REPO_OWNER, VERSION
@@ -42,6 +42,15 @@ SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class UpdateError(Exception):
+    pass
+
+
+class FilesLocked(UpdateError):
+    pass
+
+
+class DeferredUpdate(list):
+    """Relaunch arguments owned by the already-started helper."""
     pass
 
 
@@ -470,11 +479,13 @@ def apply(stage, root, kind, files, log=print, _fail_after=None):
                 if os.path.isdir(dst) and not os.path.islink(dst):
                     raise UpdateError(f"{rel} is a folder in the install, a file in the update")
                 backup = _backup_name(dst)
-                _retry(os.rename, dst, backup)  # works for a running exe / loaded dll on Windows
+                _retry(os.rename, dst, backup)  # may raise a Windows sharing violation
             done.append((dst, backup, False))
             try:
                 _retry(os.replace, src, dst)
-            except OSError:
+            except OSError as move_error:
+                if move_error.errno != errno.EXDEV:
+                    raise
                 shutil.copy2(src, dst)         # staging on another volume (should not happen)
             done[-1] = (dst, backup, True)
         keep = set(files)
@@ -493,17 +504,25 @@ def apply(stage, root, kind, files, log=print, _fail_after=None):
         os.replace(os.path.join(stage, MANIFEST), mp)
         done[-1] = (mp, mback, True)
     except Exception as e:                    # noqa: BLE001 — roll back whatever happened
+        rollback_ok = True
         for dst, backup, moved in reversed(done):
             try:
                 if moved and os.path.lexists(dst):
-                    os.remove(dst)
+                    rel = os.path.relpath(dst, root)
+                    src = os.path.join(stage, rel)
+                    os.makedirs(os.path.dirname(src), exist_ok=True)
+                    os.replace(dst, src)
                 if backup and os.path.lexists(backup):
                     os.rename(backup, dst)
             except OSError as re_:
+                rollback_ok = False
                 log(f"[update] rollback problem at {dst}: {re_}")
+        if rollback_ok and getattr(e, "winerror", None) in (32, 33):
+            raise FilesLocked(str(e)) from e
         if isinstance(e, UpdateError):
             raise
-        raise UpdateError(f"could not swap files ({type(e).__name__}: {e}) — old version restored") from None
+        raise UpdateError(f"could not swap files ({type(e).__name__}: {e}) — "
+                          + ("old version restored" if rollback_ok else "rollback incomplete; see log")) from None
     log(f"[update] {len(files)} files installed into {root}")
     return [d for d, _b, _m in done]
 
@@ -512,6 +531,8 @@ def cleanup_old(root=None, kind=None, retries=1, delay=0.5):
     """Delete *.gsvr-old leftovers of the last update and a stale staging dir. Returns the number removed."""
     root = os.path.abspath(root or runtime.install_root())
     kind = kind or runtime.install_kind()
+    if os.path.exists(os.path.join(root, STAGING, "pending")):
+        return 0
     shutil.rmtree(os.path.join(root, STAGING), ignore_errors=True)
     if kind == "source":                       # never walk anything but our own folders
         dirs = [(root, False)] + [(os.path.join(root, d), True) for d in SOURCE_DIRS]
@@ -553,8 +574,11 @@ def install(check, base=None, token=None, root=None, kind=None, client=None, log
         raise UpdateError(f"{root} is a git checkout — update it with git pull, not the self-updater")
     client = client or Client(base, token)
     staging = os.path.join(root, STAGING)
+    if os.path.exists(os.path.join(staging, "pending")):
+        raise UpdateError("An update is already waiting for GSVR to exit")
     shutil.rmtree(staging, ignore_errors=True)
     os.makedirs(staging)
+    deferred = False
     try:
         want = check.get("sha256") or parse_sha256_file(client.read(check["sha_url"], 4096).decode("utf-8", "replace"), check["asset"])      # a plug-in update source may carry the hash itself
         archive = os.path.join(staging, check["asset"])
@@ -565,9 +589,24 @@ def install(check, base=None, token=None, root=None, kind=None, client=None, log
         log(f"[update] SHA-256 ok ({got[:16]}…)")
         stage = extract(archive, os.path.join(staging, "new"))
         _ver, files = validate_stage(stage, check["version"], check["key"], kind)
-        apply(stage, root, kind, files, log=log)
+        pids = []
+        if runtime.WIN:
+            import update_processes
+            pids = update_processes.request_exit(root)
+        try:
+            apply(stage, root, kind, files, log=log)
+        except FilesLocked:
+            if not runtime.WIN:
+                raise
+            try:
+                start_helper(stage, root, kind, files, pids)
+            except OSError as e:
+                raise UpdateError(f"Cannot start the detached update helper: {e}") from e
+            deferred = True
+            return DeferredUpdate(relaunch_argv(root, kind))
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if not deferred:
+            shutil.rmtree(staging, ignore_errors=True)
     return relaunch_argv(root, kind)
 
 
@@ -591,3 +630,40 @@ def spawn_detached(argv, cwd=None):
         kw["start_new_session"] = True
     return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, close_fds=True, **kw)
+
+
+def start_helper(stage, root, kind, files, pids):
+    import update_processes
+    # The helper and its runtime must live outside the tree being replaced.
+    temp = tempfile.mkdtemp(prefix="gsvr-update-")
+    if kind == "frozen":
+        helper = os.path.join(temp, "gsvr-update-helper.exe")
+        shutil.copy2(os.path.join(stage, "gsvr-update-helper.exe"), helper)
+        argv = [helper]
+    else:
+        for name in ("update_helper.py", "update_processes.py", "updater.py", "runtime.py", "version.py"):
+            shutil.copy2(os.path.join(os.path.dirname(__file__), name), temp)
+        argv = [sys.executable, "-I", os.path.join(temp, "update_helper.py")]
+    parent = update_processes.identity(os.getpid())
+    if parent is None:
+        raise UpdateError("Cannot identify the updater process")
+    job = dict(root=root, stage=stage, kind=kind, files=files,
+               pids=pids + [parent], argv=relaunch_argv(root, kind))
+    path = os.path.join(temp, "job.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(job, f)
+    pending = os.path.join(root, STAGING, "pending")
+    with open(pending, "w", encoding="utf-8") as f:
+        f.write(path)
+    try:
+        proc = spawn_detached(argv + [path], cwd=temp)
+        deadline = time.monotonic() + 30
+        while not os.path.exists(path + ".ready"):
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                proc.terminate()
+                proc.wait(timeout=5)
+                raise UpdateError("Update helper could not start")
+            time.sleep(0.1)
+    except Exception:
+        os.remove(pending)
+        raise

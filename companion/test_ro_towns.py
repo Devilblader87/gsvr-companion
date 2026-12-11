@@ -19,6 +19,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "rose_conv"))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+import ro_warpcap as wc  # noqa: E402
 from ro_conv import api, culvert, dungeons, jobmaps, maps2, maps3, maps4a, maps4b, maps5, towns  # noqa: E402
 import rpg1 as P  # noqa: E402
 import ro_towns_warps as TW  # noqa: E402
@@ -47,10 +48,12 @@ class Table(unittest.TestCase):
     def test_table(self):
         self.assertEqual(towns.NAMES[:5], ("prontera", "prt_in", "prt_church", "prt_fild08", "izlude"))
         self.assertEqual(len(set(towns.NAMES)), len(towns.NAMES))
-        self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)          # w52: world ids 0..254 (GsvrRoMaps.MaxMaps 256, id 255 = lobby)
+        self.assertLessEqual(len(api.LEGACY_MAP_ORDER), towns.MAX_MAPS)  # w52: legacy world ids 0..254 (GsvrRoMaps.MaxMaps 256, id 255 = lobby); the additive registry is extended (docs/ro_map_limit.md)
         self.assertEqual(towns.MAX_MAPS, 255)
-        self.assertEqual(tuple(api.MAP_ORDER[:len(towns.NAMES)]), towns.NAMES)          # w37 integrate: the dungeons lane appends its maps after the towns (test_ro_dungeons.py)
-        self.assertEqual(tuple(api.MAP_ORDER[len(towns.NAMES):]), culvert.NAMES + dungeons.NAMES + jobmaps.NAMES + maps2.NAMES + maps3.NAMES + maps4a.NAMES + maps4b.NAMES + maps5.NAMES)          # w53: 62..74 maps3; w46: 51..62 maps2; w39: ids 27..30 culvert, 31..42 dungeons; w41: 43..49 job-test maps
+        self.assertEqual(tuple(api.LEGACY_MAP_ORDER[:len(towns.NAMES)]), towns.NAMES)          # w37 integrate: the dungeons lane appends its maps after the towns (test_ro_dungeons.py)
+        self.assertEqual(tuple(api.LEGACY_MAP_ORDER[len(towns.NAMES):]), culvert.NAMES + dungeons.NAMES + jobmaps.NAMES + maps2.NAMES + maps3.NAMES + maps4a.NAMES + maps4b.NAMES + maps5.NAMES)          # w53: 62..74 maps3; w46: 51..62 maps2; w39: ids 27..30 culvert, 31..42 dungeons; w41: 43..49 job-test maps
+        self.assertEqual(tuple(api.MAP_ORDER[:len(api.LEGACY_MAP_ORDER)]), api.LEGACY_MAP_ORDER)          # the legacy prefix never moves
+        self.assertTrue(all(api.is_extended(m) for m in api.MAP_ORDER[towns.MAX_MAPS:]))                  # every id above 254 is flagged extended
         for m, label, c, k in towns.WORLD:
             self.assertTrue(re.match(r"^[a-z0-9_]{1,32}$", m), m)
             self.assertTrue(label and k in ("town", "interior", "field"), m)
@@ -68,7 +71,7 @@ class Table(unittest.TestCase):
 
     def test_builder_copies(self):
         src = rd(ED, "GsvrSceneBuilder.Ragnarok.cs")
-        world = list(api.MAP_ORDER)          # w39: towns + culvert floors + dungeons
+        world = list(api.LEGACY_MAP_ORDER)          # w39: towns + culvert floors + dungeons; wave A appends the additive registry at build time (docs/ro_map_limit.md)
         self.assertEqual(builder_array(src, "RoMapNames", str), world)
         self.assertEqual(builder_array(src, "RoMapCluster"), towns.cluster_ids() + [culvert.ON_DEMAND] * (len(world) - len(towns.NAMES)))          # culvert + dungeons: ON DEMAND (-2)
         t, o = builder_array(src, "RoMapTerrNeed"), builder_array(src, "RoMapObjNeed")
@@ -77,7 +80,8 @@ class Table(unittest.TestCase):
         self.assertEqual(re.findall(r'"([^"]+)"', re.search(r"RoMapLabels\s*=\s*\{([^}]*)\}", src).group(1)),
                          [towns.LABEL[m] for m in towns.NAMES] + [culvert.LABEL[m] for m in culvert.NAMES] + [dungeons.LABEL[m] for m in dungeons.NAMES] + [jobmaps.LABEL[m] for m in jobmaps.NAMES] + [maps2.LABEL[m] for m in maps2.NAMES] + [maps3.LABEL[m] for m in maps3.NAMES] + [maps4a.LABEL[m] for m in maps4a.NAMES] + [maps4b.LABEL[m] for m in maps4b.NAMES] + [maps5.LABEL[m] for m in maps5.NAMES])          # the nav panel's names == the companion's labels
         self.assertEqual(re.findall(r'"([^"]+)"', re.search(r"RoClusterLabels\s*=\s*\{([^}]*)\}", src).group(1)), [towns.LABEL[c] if c != "morocc" else "Morroc" for c in towns.CLUSTERS])
-        self.assertIn("maps.mapCluster = RoMapCluster; maps.ramBudgetMB = RoRamBudgetMB; maps.onDemandBudgetMB = RoOnDemandBudgetMB;", src)
+        self.assertIn("RoAppendWaveA(ref mapNames, ref mapLabels, ref terrNeed, ref objNeed, ref mapClusters);", src)          # wave A: additive, legacy ids untouched
+        self.assertIn("maps.mapCluster = mapClusters; maps.ramBudgetMB = RoRamBudgetMB; maps.onDemandBudgetMB = RoOnDemandBudgetMB;", src)
         m = re.search(r"const float RoRamBudgetMB = (\d+)f;", src)
         self.assertTrue(m and 100 <= int(m.group(1)) <= 400)
 
@@ -86,7 +90,7 @@ class Table(unittest.TestCase):
         g = towns.links(warps)
         self.assertEqual({k: set(v) for k, v in towns.LINKS.items()}, {m: g.get(m, set()) for m in towns.NAMES})
         self.assertEqual(set(towns.LINKS), set(towns.NAMES))
-        self.assertLessEqual(len(warps), 512)                                 # GsvrRoMaps.MaxWarps
+        self.assertLessEqual(len(warps), wc.max_warps())                      # GsvrRoMaps.MaxWarps, read from the source
         # every map can be reached from the start map
         seen, q = {"prontera"}, collections.deque(["prontera"])
         while q:

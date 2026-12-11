@@ -7,6 +7,9 @@ converter `ro_conv`, or dropped in by hand (dev / test container). Nothing of th
 Request line:  [GSVR-REQ] ro=<name> [req=<id>]     <name> matches [a-z0-9_]{1,32}   (the first one: prontera)
 Container: RPG1 (the same 32 byte header as ROSE: magic RPG1, major 1, headerBytes, fileSize at offset 20) - validated by rose.validate.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import os
 import struct
 
@@ -39,7 +42,7 @@ def resolve(ro_dir, name):
 def validate(path):
     """-> size. FileNotFoundError when missing, RuntimeError (reason) when the RPG1 header is wrong / the file is too large."""
     with open(path, "rb") as fh:
-        size = os.fstat(fh.fileno()).st_size
+        size = cacheguard.stream_size(fh)
         if size > MAX_BYTES:
             raise RuntimeError(f"ro pack too large ({size} > {MAX_BYTES} bytes)")
         head = fh.read(rose.HEADER)

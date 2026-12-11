@@ -66,13 +66,16 @@ class T(unittest.TestCase):
         self.assertFalse(cachedir.move_cache(self.src, self.dst, cancel=cancel, log=quiet)[0])
         self.assertEqual(sorted(r for r, _s in cachedir.list_files(self.src)), sorted(["a.bin", os.path.join("mapdl", "b.bsp")]))
 
-    def test_cancel_midway_keeps_old(self):
+    def test_cancel_midway_then_resume(self):
         cancel = threading.Event()
         ok = cachedir.move_cache(self.src, self.dst, progress=lambda d, t: cancel.set(), cancel=cancel, log=quiet)[0]
         self.assertFalse(ok)
-        self.assertEqual(len(cachedir.list_files(self.src)), 2)
+        self.assertEqual(len(cachedir.list_files(self.src)) + len(cachedir.list_files(self.dst)), 2)     # every file complete in exactly one place
+        self.assertTrue(cachedir.move_cache(self.src, self.dst, log=quiet)[0])                           # resume
+        self.assertEqual(len(cachedir.list_files(self.src)), 0)
+        self.assertEqual(len(cachedir.list_files(self.dst)), 2)
 
-    def test_failure_midway_keeps_everything(self):
+    def test_failure_midway_loses_nothing(self):
         real = cachedir.shutil.copyfile
         calls = []
 
@@ -84,9 +87,26 @@ class T(unittest.TestCase):
         with mock.patch.object(cachedir.shutil, "copyfile", flaky):
             ok = cachedir.move_cache(self.src, self.dst, log=quiet)[0]
         self.assertFalse(ok)
-        with open(os.path.join(self.src, "a.bin"), "rb") as fh:
-            self.assertEqual(fh.read(), b"a" * 100)
-        self.assertEqual(len(cachedir.list_files(self.src)), 2)
+        self.assertEqual(len(cachedir.list_files(self.src)) + len(cachedir.list_files(self.dst)), 2)
+
+    def test_resume_skips_files_already_copied(self):
+        os.makedirs(self.dst, exist_ok=True)
+        with open(os.path.join(self.dst, "a.bin"), "wb") as fh:                                          # an earlier move got this far
+            fh.write(b"a" * 100)
+        real = cachedir.shutil.copyfile
+        copied = []
+        with mock.patch.object(cachedir.shutil, "copyfile", lambda a, b: (copied.append(a), real(a, b))[1]):
+            self.assertTrue(cachedir.move_cache(self.src, self.dst, log=quiet)[0])
+        self.assertEqual(len(copied), 1)
+        self.assertEqual(len(cachedir.list_files(self.src)), 0)
+
+    def test_move_check_refuses_vrchat_and_space(self):
+        self.assertEqual(cachedir.move_check(self.src, self.dst, running=lambda: True)[:2], (False, "vrchat"))
+        with mock.patch.object(cachedir, "free_bytes", lambda p: cachedir.MOVE_MARGIN_BYTES + 100000):
+            self.assertEqual(cachedir.move_check(self.src, self.dst, running=lambda: False)[:2], (True, ""))
+        with mock.patch.object(cachedir, "free_bytes", lambda p: cachedir.MOVE_MARGIN_BYTES - 1):
+            r = cachedir.move_check(self.src, self.dst, running=lambda: False)
+            self.assertEqual(r[:2], (False, "space"))
 
     def test_size_mismatch_detected(self):
         real = cachedir.shutil.copyfile

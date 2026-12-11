@@ -60,6 +60,16 @@ class Progress(unittest.TestCase):
         p.finish(True)
         self.assertEqual(self.feeds[-1], "@progress write 1 1")
 
+    def test_prefab_pass_has_its_own_stage_with_real_counts(self):
+        p = self.mk().start()
+        p.set("typetree load", 1, 1)
+        p.set("prefabs", 250, 1000)
+        self.assertIn("prefabs=10", self.feeds[0])
+        self.assertIn("@progress prefabs 250 1000", self.feeds)
+        self.assertIn("unity build unity.lethal.level3 prefabs %d%% (0 s)" % p.pct, self.lines)
+        self.assertGreater(p.pct, 2)                  # the bar moves inside the prefab pass instead of sitting at the typetree share
+        p.finish(True)
+
     def test_pct_is_monotonic_and_never_goes_back(self):
         p = self.mk().start()
         p.set("objects", 8, 8)

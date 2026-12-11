@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, 'rose_conv'))
+import ro_warpcap as wc  # noqa: E402
 from ro_conv import api, dungeons, maps2, maps3, maps4a, maps4a_data, mobsets, npcs, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
@@ -56,8 +57,8 @@ class Table(unittest.TestCase):
         self.assertEqual(tuple(api.MAP_ORDER[maps4a.MAPS4A_BASE:maps4a.MAPS4A_BASE + 12]), maps4a.NAMES)
         self.assertEqual([maps4a.world_id(m) for m in maps4a.NAMES], list(range(75, 87)))
         self.assertEqual(maps4a.MAPS4B_BASE, maps4a.MAPS4A_BASE + len(maps4a.NAMES))                # w55 integration: maps4b follows contiguously at 87 (no gap)
-        self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 110)
+        self.assertLessEqual(len(api.LEGACY_MAP_ORDER), towns.MAX_MAPS)                   # ids above 254 are extended (docs/ro_map_limit.md)
+        self.assertEqual(len(api.LEGACY_MAP_ORDER), 110)
         for n in maps4a.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps4a.AREA[n], maps4a.AREAS)
@@ -194,10 +195,27 @@ class Warps(unittest.TestCase):
         n = 0
         for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt', 'ro_maps4a_warps.txt', 'ro_maps4b_warps.txt', 'ro_maps5_warps.txt'):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
-        self.assertLessEqual(n, 768)                                                     # GsvrRoMaps.MaxWarps (512 -> 768 in this lane)
-        self.assertGreater(n, 512)
+        self.assertLessEqual(n, wc.max_warps())                                          # GsvrRoMaps.MaxWarps, read from the source
         self.assertEqual(n, 658)
-        self.assertIn('MaxWarps = 768;', rd(SC, 'GsvrRoMaps.cs'))
+
+    def test_capacity_2048_rows_and_2049_truncates_to_2048(self):
+        # LParseWarps already stops at max (`li < lines.Length && n < max`) and returns the stored count:
+        # 2048 rows fill the table, 2049 rows are truncated to 2048 (the last row is never stored).
+        limit = wc.max_warps()
+        self.assertEqual(limit, 2048)                                                     # the requested warp-table capacity
+        names = ['prontera', 'prt_fild08']
+
+        def table(rows):
+            return '\n'.join('prontera %d %d 1 1 prt_fild08 1 1 cap%d' % (i % 300, i // 300, i) for i in range(rows))
+
+        n, w, nm = wc.parse_warps(table(2048), names, limit)
+        self.assertEqual(n, 2048)
+        self.assertEqual(nm[2047], 'cap2047')
+        self.assertEqual(w[2047 * wc.WSTRIDE:2048 * wc.WSTRIDE], [0, 247, 6, 1, 1, 1, 1, 1])  # map, x, y, sx, sy, to, tx, ty
+        n, _w, nm = wc.parse_warps(table(2049), names, limit)
+        self.assertEqual(n, 2048)                                                         # clear stored-row count, no overflow
+        self.assertEqual(nm[2047], 'cap2047')
+        self.assertNotIn('cap2048', nm)                                                   # row 2049 is dropped
 
     def test_chains_are_real_hops(self):
         g = T.links_of(WARPS)
@@ -210,7 +228,7 @@ class Builder(unittest.TestCase):
     def test_builder_tables(self):
         src = rd(ED, 'GsvrSceneBuilder.Ragnarok.cs')
         names = builder_list(src, 'RoMapNames', True)
-        self.assertEqual(names, list(api.MAP_ORDER))
+        self.assertEqual(names, list(api.LEGACY_MAP_ORDER))                                # the static table keeps every legacy id; wave A appends the rest at build time
         b = maps4a.MAPS4A_BASE
         self.assertIn('RoMaps4aBase = %d' % b, src)
         self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + len(maps4a.NAMES)], [maps4a.LABEL[m] for m in maps4a.NAMES])

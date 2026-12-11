@@ -20,6 +20,12 @@ def short(self, n=0):
         tabs = {nb.tab(t, "text"): self.nametowidget(t) for t in nb.tabs()}
         import i18n
         T = {"Status": i18n.tr("tab.status"), "Spiele": i18n.tr("tab.games"), "Settings": i18n.tr("tab.settings")}
+        checks["Conversion speed label"] = any(str(w.cget("text")) == i18n.tr("speed.title")
+                                               for w in walk(self) if isinstance(w, ttk.Label))
+        checks["Conversion speed choices"] = any(tuple(w.cget("values")) == tuple(i18n.tr("speed." + v) for v in ("default", "eco", "balanced", "max"))
+                                                 for w in walk(self) if isinstance(w, ttk.Combobox))
+        checks["Back to Balanced"] = any(str(w.cget("text")) == i18n.tr("speed.back")
+                                          for w in walk(self) if isinstance(w, ttk.Button))
         checks["Worlds tab"] = i18n.tr("tab.worlds") in tabs
         for name in ("Status", "Spiele", "Settings"):
             tabs[name] = tabs[T[name]]

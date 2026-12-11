@@ -15,6 +15,9 @@ own placeholder for them). The converter runs as a subprocess (-X utf8 -I, stdin
 
 Cache key = holo-<mod>-<sha1 over (map name, bsp size, bsp mtime) of the listed maps>[:16]-<converter --version hash>.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import hashlib, os, shlex, struct, subprocess, sys, time
 
 import buildprog, runtime, steam
@@ -30,7 +33,7 @@ def validate_hologram(path):
     """GSPV sanity check (same arithmetic as GsvrHubHologram.cs ParseBundle and tools/previewpack.parse_bundle, without
     reading the floats) -> size. Raises RuntimeError with the reason."""
     try:
-        size = os.path.getsize(path)
+        size = cacheguard.size(path)
         with open(path, "rb") as fh:
             data = fh.read(HEADER + ENTRY * 256)
     except OSError as e:
@@ -113,6 +116,7 @@ class HoloBuilder:
             out[1:1] = ["-X", "utf8"]
         return out
 
+    @cacheguard.protected_build
     def build(self, cache_dir, mod, maps, game_root, log=print):
         """maps: [(name, bsp path)] (already resolved through the index). -> dict(path, size, key, cached, seconds, maps)."""
         t0 = time.monotonic()
@@ -153,7 +157,7 @@ class HoloBuilder:
         if r.returncode != 0:
             tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
             raise RuntimeError(f"hologram converter exit {r.returncode}: {tail[0][:200]}")
-        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        if not os.path.isfile(tmp) or cacheguard.size(tmp) == 0:
             raise RuntimeError("hologram converter produced no output")
         try:
             size = validate_hologram(tmp)

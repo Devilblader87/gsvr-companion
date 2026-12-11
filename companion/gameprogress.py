@@ -84,6 +84,26 @@ def cache_count(files, prefix, suffix=""):
     return sum(1 for f in files or () if str(f).lower().startswith(p) and str(f).lower().endswith(s))
 
 
+_HASH16 = re.compile(r"-([0-9a-f]{16})(?=-)")
+_IDX = [None, None, -1, None]            # (files object, its length) -> prefix index; one entry: every caller of one pass hands the same list
+
+
+def _prefix_index(files):
+    """{lower-case '<prefix>-' in front of a 16 hex input hash: [(full name, tail after '<hash>-')]} of a cache listing, built ONCE per listing.
+    pack_hit / map_hit used to regex-scan the whole listing for every job (jobs x files: ~1 s of CPU per 2 s pass with 800 jobs x 8600 files,
+    the companion burned a core and every other thread starved); now a job is one dict lookup + the same final check on its few candidates."""
+    if _IDX[0] is files and _IDX[2] == len(files):
+        return _IDX[3]
+    idx = {}
+    for f in files:
+        name = str(f)
+        low = name.lower()
+        for m in _HASH16.finditer(low):
+            idx.setdefault(low[:m.start() + 1], []).append((name, low[m.end() + 1:]))
+    _IDX[0], _IDX[2], _IDX[3] = files, len(files), idx
+    return idx
+
+
 def pack_hit(files, prefix, extension, version=""):
     """Match a complete converter pack, including optional version/post-pass suffixes.
 
@@ -93,6 +113,8 @@ def pack_hit(files, prefix, extension, version=""):
     tail = re.escape(str(version)) + r"(?:-[a-z0-9-]+)?" if version else r"[vs]-[a-z0-9-]+"
     pattern = re.compile(r"^" + re.escape(prefix) + r"[0-9a-f]{16}-" + tail
                          + re.escape(extension) + r"$", re.I)
+    if isinstance(files, list):
+        return any(pattern.fullmatch(name) for name, _t in _prefix_index(files).get(str(prefix).lower(), ()))
     return any(pattern.fullmatch(str(f)) for f in files or ())
 
 
@@ -268,8 +290,30 @@ def _nfsu2_tile_files(files):
     return len(names), total
 
 
+def nfsu2_failure_applicable(failure, entry, skipped=None):
+    """A remembered nfsu2 car/tune failure is applicable only while the capability index schedules that job.
+    Traffic / parts libraries have no tuning parts: old companions remembered exit-1 tune failures for them, which are
+    'not applicable' (the scheduler builds car + tune only for cars the install classifies as tuneable)."""
+    name = failure.get('name', '') if isinstance(failure, dict) else str(failure)
+    spec = name.replace('nfsu2/', 'nfsu2.').replace(' ', '.')
+    if spec in (skipped or ()):
+        return False
+    bits = spec.split('.')
+    if len(bits) != 3 or bits[0] != 'nfsu2' or bits[1] not in ('car', 'tune'):
+        return True
+    classes = (entry or {}).get('car_classes') or {}
+    if bits[2] not in classes:
+        return True                                        # unknown / older format: keep a real error
+    return (bits[1], bits[2]) in set(nfsu2.car_jobs(entry))
+
+
+def nfsu2_stale_failures(failures, entry, skipped=None):
+    """remembered nfsu2 failures that the capability index has established as not applicable -> forget them"""
+    return [f for f in (failures or ()) if not nfsu2_failure_applicable(f, entry, skipped)]
+
+
 def nfsu2_progress(index, files, cache_dir=None, versions=None, entry_data=None, tile_state=None, history=None,
-                   failures=None, paused=False, building=0, sizes=None, hold=""):
+                   failures=None, paused=False, building=0, sizes=None, hold="", skipped=None):
     """NFSU2. Everything is pre-converted: the 29 garage cars (car + tune pack), the event tracks, the city tiles (nfsprebuild.py) and the
     rooms + the cars outside the garage (preconvert.py)."""
     e = (index or {}).get(nfsu2.MOD) or {}
@@ -278,25 +322,37 @@ def nfsu2_progress(index, files, cache_dir=None, versions=None, entry_data=None,
     e = e or entry_data
     ver = (versions or {}).get(nfsu2.MOD)
     tracks = nfsu2.track_ids(e, cache_dir=cache_dir, version=ver)
-    cars = list(e.get("cars") or [])
+    skipped = dict(skipped or {})
+    classes = e.get('car_classes') or {}
+    for car, row in classes.items():
+        if row.get('not_buildable'):
+            skipped['nfsu2.car.' + car] = row['not_buildable']
+    jobs = [(kind, car) for kind, car in nfsu2.car_jobs(e) if 'nfsu2.' + kind + '.' + car not in skipped]
+    cars = list(dict.fromkeys(car for kind, car in jobs))
+
+    def car_ready(car):
+        return all(pack_hit(files, 'nfsu2-%s-%s-' % (kind, car), '.gsn') for kind, cid in jobs if cid == car)
+
     garage = [c for c in cars if c in nfsu2.GARAGE_CARS]
     other = [c for c in cars if c not in nfsu2.GARAGE_CARS]
     rooms = e.get("rooms") or []
     tile_state = tile_state or {}
 
     parts = {
-        "cars": part(garage, lambda c: pack_hit(files, "nfsu2-car-%s-" % c, ".gsn") and pack_hit(files, "nfsu2-tune-%s-" % c, ".gsn")),
+        "cars": part(garage, car_ready),
         "tracks": part(tracks, lambda t: pack_hit(files, "nfsu2-track-%s-" % t, ".gsn")),
     }
     tile_ready, _tile_cached = _nfsu2_tile_files(files)
     tile_total = max(int(tile_state.get("total") or 0), tile_ready)
     parts["tiles"] = [min(tile_ready, tile_total), tile_total]
     for k, v in (("rooms", part(rooms, lambda r: pack_hit(files, "nfsu2-room-%s-" % r, ".gsn"))),
-                 ("cars_more", part(other, lambda c: pack_hit(files, "nfsu2-car-%s-" % c, ".gsn") and pack_hit(files, "nfsu2-tune-%s-" % c, ".gsn")))):
+                 ("cars_more", part(other, car_ready))):
         if v[1]:
             parts[k] = v
 
-    failed = list((failures or {}).get("nfsu2", ()))
+    # Old versions persisted these errors; do not keep library/tune misses red
+    # after the new capability index has established that they are inapplicable.
+    failed = [f for f in (failures or {}).get("nfsu2", ()) if nfsu2_failure_applicable(f, e, skipped)]
     if tile_state.get("failed"):
         failed.append(failure_item("city tiles", "%d tile build(s) failed" % int(tile_state["failed"])))
 
@@ -315,7 +371,8 @@ def nfsu2_progress(index, files, cache_dir=None, versions=None, entry_data=None,
             eta_known = False
     eta = 0 if sum(remaining.values()) == 0 else (int(round(eta_sum)) if eta_known and eta_sum else -1)
     return entry("nfsu2", nfsu2.NAME, parts, failed, building=building, eta_s=eta, paused=paused, source="nfsu2", hold=hold,
-                 bytes_on_disk=cache_bytes(sizes, ("nfsu2-",)))
+                 bytes_on_disk=cache_bytes(sizes, ("nfsu2-",)),
+                 extra={"not_applicable": [{"name": k, "reason": v} for k, v in skipped.items()]})
 
 
 def _pack_progress(conv, state, kind_filter, files, prefix, suffix, failures=None, paused=False, building=0, history=None):
@@ -436,6 +493,8 @@ def map_hit(mod, name, files, version=""):
         return pack_hit(files, mod + "-" + name + "-", ".bin", version)
     p = ("war3-%s@" % name) if mod == "war3" else ("%s-%s-" % (mod, name))
     ext = ".gup" if mod == "ut2004" else ".bin"
+    if mod != "war3" and isinstance(files, list):
+        return any(n.lower().endswith(ext) for n, _t in _prefix_index(files).get(p.lower(), ()))
     for f in files or ():
         low = str(f).lower()
         if low.startswith(p.lower()) and low.endswith(ext):
@@ -493,7 +552,7 @@ def merge_plugin(entries, failures=None, paused=()):
 def build(index=None, cache_dir=None, cache_files=None, hl_versions=None, history=None, build_rows=None,
           rose_state=None, rose_conv=None, ro_state=None, ro_conv=None, nfsu2_state=None, nfsu2_tracks=None,
           nfsu2_versions=None, tile_state=None, unity_games=None, unity_scenes=None, unity_names=None,
-          failures=None, paused=(), plugin_entries=None, cache_sizes=None, holds=None, requested=None, unity_levels=None):
+          failures=None, paused=(), plugin_entries=None, cache_sizes=None, holds=None, requested=None, unity_levels=None, nfsu2_skipped=None):
     """Assemble the whole "game_progress" object. Everything not passed in is derived defensively (no game data needed).
     cache_sizes = {relative file name: bytes} (scan_cache); holds = {game id: "user" | "world" | "play"} (why background work waits)."""
     if cache_sizes is None:
@@ -508,7 +567,7 @@ def build(index=None, cache_dir=None, cache_files=None, hl_versions=None, histor
 
     # currently converting jobs (buildprog) per game family
     def jobs(pred):
-        return sum(1 for j in (build_rows or ()) if isinstance(j, dict) and pred(j))
+        return sum(1 for j in (build_rows or ()) if isinstance(j, dict) and j.get("state", "building") == "building" and pred(j))      # a job the scheduler holds (waiting / paused) is not converting
 
     hl_mods = set(mod for _a, (_n, mod) in steam.KNOWN_APPS.items())
     hl = hl_progress(index, top_files, hl_versions, history, failures, paused="hl" in paused,
@@ -517,10 +576,13 @@ def build(index=None, cache_dir=None, cache_files=None, hl_versions=None, histor
         rows["hl"] = hl
 
     if nfsu2_state is not None or nfsu2_tracks is not None or (index or {}).get(nfsu2.MOD):
-        n_build = (1 if (nfsu2_state or {}).get("current") else 0) + (1 if (nfsu2_tracks or {}).get("current") else 0) \
-            + (1 if (tile_state or {}).get("current") else 0) + jobs(lambda j: j.get("mod") == nfsu2.MOD)
+        # the managers' "current" and the converter rows of status.json "build" describe the SAME builds: count each build once (the larger number)
+        n_build = max((1 if (nfsu2_state or {}).get("current") else 0) + (1 if (nfsu2_tracks or {}).get("current") else 0)
+                      + max(1 if (tile_state or {}).get("current") else 0, int((tile_state or {}).get("running") or 0)),
+                      jobs(lambda j: j.get("mod") == nfsu2.MOD))
         row = nfsu2_progress(index, top_files, cache_dir, nfsu2_versions, None, tile_state, history, failures,
-                             paused="nfsu2" in paused, building=n_build, sizes=cache_sizes, hold=holds.get("nfsu2", ""))
+                             paused="nfsu2" in paused, building=n_build, sizes=cache_sizes, hold=holds.get("nfsu2", ""),
+                             skipped={**((nfsu2_state or {}).get("skipped") or {}), **(nfsu2_skipped or {})})
         if row is not None:
             rows["nfsu2"] = row
 

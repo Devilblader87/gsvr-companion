@@ -23,7 +23,8 @@ import collections, json, os, queue, shutil, socket, subprocess, sys, threading,
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                                            # -I drops the script dir from sys.path
-import cachedir, companion, gamereg, firstrun, firstrun_ui, games, plugins, tray as tray_mod, i18n, ui_theme, logwatch, modules, rofind, rosefind, runtime, steam, updater, updsched, worlds                                 # noqa: E402  (PORT_CANDIDATES, APP, default cache)
+import convert_speed
+import cachedir, companion, gamereg, firstrun, firstrun_ui, games, plugins, tray as tray_mod, i18n, ui_theme, logwatch, modules, rofind, rosefind, instance_guard, runtime, steam, updater, updsched, worlds                                 # noqa: E402  (PORT_CANDIDATES, APP, default cache)
 from i18n import tr                                                                   # noqa: E402
 import worlds as worlds_mod                                                          # noqa: E402  (argv: the local name worlds is the settings string)
 from version import DEFAULT_UPDATE_BASE, REPO_NAME, REPO_OWNER, VERSION                    # noqa: E402
@@ -34,12 +35,12 @@ NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0          # CREATE_NO_WI
 STATUS_TIMEOUT_S = 3.0      # status.json poll timeout (was 1 s: a busy companion flipped the headline to "Starting")
 GIL_SWITCH_S = 0.001        # GUI process: hand the GIL back to the Tk thread quickly (see run_gui)
 STATUS_MISSES_MAX = 3       # this many failed polls in a row before the last good status is dropped ("Starting")
-DEFAULT_SETTINGS = {"game_order": [], "worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "",
+DEFAULT_SETTINGS = {"convert_speed": convert_speed.DEFAULT, "game_order": [], "worlds": DEFAULT_WORLDS, "extra": "", "war3_root": "", "war3_maps": "", "hl_root": "",
                     "relay_url": "https://w3relay.heimserver.me", "map_autodownload": "on",
                     "update_base": DEFAULT_UPDATE_BASE, "update_token": "",
                     "auto_update_check": True, "tray_hint_shown": False, "channel": "stable", "auto_start": True,
                     "cache_dir": "", "rose_install": "", "ro_install": "", "vrchat_log_dir": "",
-                    "lang": "auto", "first_run_done": False, "view": "simple",
+                    "lang": "auto", "first_run_done": False, "view": "simple", "wheel_osc": False, "wheel_cal": {},
                     }                                                                                                  # cache_dir "" = default cache folder
 plugins.load_all()
 DEFAULT_SETTINGS.update(plugins.settings_defaults())      # settings of plug-in games (none in a public build)
@@ -199,6 +200,8 @@ class Controller:
         except (OSError, ValueError):
             pass
 
+        self.settings["convert_speed"] = convert_speed.normalize(self.settings.get("convert_speed"))
+
     def save_settings(self):
         p = settings_path()
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -234,6 +237,9 @@ class Controller:
 
     def argv(self):
         a = runtime.companion_argv()
+        level = convert_speed.normalize(self.settings.get("convert_speed"))
+        if convert_speed.is_level(level):          # saved DEFAULT = no flag: beta.19 policy
+            a += ["--convert-speed", level]
         worlds = self.settings.get("worlds", "").strip().replace(" ", "")
         # built-in worlds.py ids too (the private RO test world is not in the public worlds.txt)
         builtin = [v[0] for v in worlds_mod.WORLDS.values()]
@@ -252,6 +258,11 @@ class Controller:
                 a += [flag, v]
         for _g, extra in plugins.each_game("gui_args", self.settings):      # plug-in games: their command line options (plugins.py)
             a += list(extra or [])
+        if self.settings.get("wheel_osc"):                          # steering wheel -> VRChat OSC input (wheel_osc.py); calibration is kept here
+            a += ["--wheel-osc"]
+            cal = self.settings.get("wheel_cal")
+            if isinstance(cal, dict) and cal:
+                a += ["--wheel-cal", json.dumps(cal, separators=(",", ":"))]
         vlog = self.settings.get("vrchat_log_dir", "").strip()      # VRChat log folder override (Linux/Proton); empty = auto-detect
         if vlog:
             a += ["--vrchat-log-dir", vlog]
@@ -392,7 +403,10 @@ class Controller:
             if was_running:
                 self.start()
             return None
-        self.log("[update] installed %s — restarting" % info["latest"])
+        if isinstance(argv, updater.DeferredUpdate):
+            self.log("[update] " + tr("d.update_deferred"))
+        else:
+            self.log("[update] installed %s — restarting" % info["latest"])
         return argv
 
     # ---- GAME-FOLDERS ----
@@ -484,7 +498,7 @@ class Controller:
             if kind == "gsvr":
                 self.active_port = p
                 self.foreign.discard(p)
-                self._last_status, self._status_misses = d, 0
+                self._last_status, self._status_misses, self._last_ok_t = d, 0, time.monotonic()
                 return d
             if kind == "slow" and p == self.active_port:
                 slow = True                  # our companion is busy: not "another program", no other port to try
@@ -496,10 +510,12 @@ class Controller:
         # one slow / missed poll keeps the last good status (the headline stays "Running"); STATUS_MISSES_MAX in a row -> None
         last = self._last_status
         self._status_misses += 1
-        if last is not None and self._status_misses < STATUS_MISSES_MAX and (slow or self.running()):
-            self.log("[gui] status poll %s (%d in a row), keeping the last status" % ("slow" if slow else "missed",
-                                                                                     self._status_misses))
-            return dict(last, _stale=self._status_misses)
+        # a SLOW answer (the port accepts, the service is busy converting) never drops the status: the GUI shows "busy (last status N s old)" and keeps the
+        # data until the next good poll; only a port that stops answering at all is given up after STATUS_MISSES_MAX polls
+        if last is not None and (slow or (self._status_misses < STATUS_MISSES_MAX and self.running())):
+            if self._status_misses in (1, 2, 5, 10) or self._status_misses % 30 == 0:
+                self.log("[gui] status poll %s (%d in a row), keeping the last status" % ("slow" if slow else "missed", self._status_misses))
+            return dict(last, _stale=self._status_misses, _age=int(time.monotonic() - (getattr(self, "_last_ok_t", None) or time.monotonic())))
         self.active_port = None
         self._last_status = None
         return None
@@ -532,6 +548,27 @@ class Controller:
                 return json.loads(r.read(1 << 16).decode("utf-8", "replace"))
         except (OSError, ValueError):
             return None
+
+    def conversion_speed(self, level):
+        if level not in convert_speed.LEVELS and level != convert_speed.DEFAULT:
+            return False
+        if self.active_port is not None:
+            try:
+                req = urllib.request.Request("http://127.0.0.1:%d/conversion/speed?%s" %
+                                             (self.active_port, urllib.parse.urlencode({"level": level})),
+                                             data=b"", method="POST",
+                                             headers={"Host": "127.0.0.1", companion.GUI_HEADER: "1"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    if not json.loads(r.read(4096)).get("ok"):
+                        return False
+            except (OSError, ValueError):
+                return False
+        self.settings["convert_speed"] = level
+        try:
+            self.save_settings()
+        except OSError:
+            return False
+        return True
 
     def game_order(self, order):
         """Games list order = pre-conversion order: stored in gui.json and sent to the companion (POST /game/order, GUI header)"""
@@ -666,12 +703,53 @@ def fmt_eta(eta_s):
     return i18n.format_eta(eta_s)
 
 
+def convert_summary(st):
+    """status.json sched -> (text, pct, eta text) of the one honest line above the progress bars: how many workers really convert (pool + gtavc's own
+    processes), for which games, how many packs wait and WHY nothing runs when nothing does; None when there is nothing to say."""
+    sc = (st or {}).get("sched") or {}
+    if not sc.get("enabled") or "running_n" not in sc:
+        return None
+    run, wait, paused = int(sc.get("running_n") or 0), int(sc.get("waiting_n") or 0), int(sc.get("paused_n") or 0)
+    if not run and not wait and not paused:
+        return None
+    gp = ((st or {}).get("game_progress") or {}).get("games") or {}
+    tot = rdy = 0
+    eta = -1
+    for v in gp.values():
+        if isinstance(v, dict) and v.get("state") in ("building", "waiting", "waiting_world"):
+            tot += int(v.get("total") or 0)
+            rdy += int(v.get("ready") or 0)
+            if isinstance(v.get("eta_s"), (int, float)):
+                eta = max(eta, int(v["eta_s"]))
+    pct = int(100 * rdy / tot) if tot else 0
+    if run:
+        by = sc.get("by_game") or {}
+        games = ", ".join("%s %d" % (str(g).upper(), r["running"]) for g, r in sorted(by.items(), key=lambda kv: -kv[1].get("running", 0)) if r.get("running"))
+        text = tr("conv.sum_run", run=run, cap=max(int(sc.get("cap") or 1), run), games=games, wait=wait + paused)
+    else:
+        hold = sc.get("hold") or {}
+        why = next(iter(hold.values()), "")
+        key = {"idle only": "idle", "idle": "idle", "world": "world", "world active": "world", "play": "play", "loading": "loading",
+               "unowned": "unowned", "live request queued": "live"}.get(why, "")
+        text = tr("conv.sum_wait", wait=wait + paused, why=tr("conv.why." + key) if key else (why or "-"))
+    return text, pct, fmt_eta(eta if eta >= 0 else None)
+
+
 def build_rows(st):
-    """status.json "build" -> [(label, pct 0-100, eta text)] for the progress bars (empty list = idle / old companion)."""
+    """status.json "build" -> [(label, pct 0-100, eta text)] for the progress bars (empty list = idle / old companion).
+    First the honest summary line (workers / queue / why idle), then only the jobs that REALLY convert: a job the scheduler holds
+    (state waiting / paused) is no progress bar (it used to show as 'building 0 %' for hours)."""
     out = []
+    summ = convert_summary(st)
+    if summ is not None:
+        out.append(summ)
+    shown = 0
     for j in (st or {}).get("build") or ():
-        if not isinstance(j, dict):
+        if not isinstance(j, dict) or j.get("state", "building") != "building":
             continue
+        if shown >= 6:
+            break
+        shown += 1
         what = tr("kind." + j["kind"]) if j.get("kind") in KINDS else str(j.get("kind") or "?")
         who = j.get("name") if j.get("kind") in ("map", "war3") else j.get("mod")
         try:
@@ -685,6 +763,8 @@ def build_rows(st):
 
 def headline(st, running, fatal):
     """→ (lamp colour, one-line text) for the top of the window."""
+    if running and st and st.get("_stale", 0) >= 3:           # 1-2 slow polls keep "Running" (hysteresis), more = busy
+        return "orange", tr("head.busy", port=st.get("port", "?"), s=st.get("_age", 0))
     if running and st:
         return "green", tr("head.running", port=st.get("port", "?"))
     if running:
@@ -766,7 +846,8 @@ def queue_rows(st, order, local_games=None, memory=None, running=True):
         row = gp.get(reg.progress[0]) or {}
         exp = int(row.get("expected_bytes") or 0) if reg.parts is None else 0
         v = dict(v, pct=pct, paused=v["state"] == "paused", row_id=reg.progress[0], expected=exp,
-                 state_text=game_state_text(v), parts_text=part_summary(v["parts"]))
+                 state_text=game_state_text(v), parts_text=part_summary(v["parts"])
+                 + (" · not applicable %d" % len(row["not_applicable"]) if row.get("not_applicable") else ""))
         out.append(v)
     return out
 
@@ -813,12 +894,17 @@ def rose_status_text(st):
 
 
 def game_state_text(v):
-    """the one-line state of a registry view ("converting - 45 % - about 2 min left" only while a job really runs)"""
+    """the one-line state of a registry view ("converting - 45 % - about 2 min left" only while a job really runs; a held game
+    says WHY it waits: another game's world, the play heartbeat, a low disk)."""
     s = tr("gr.state." + v["state"])
     if v["state"] == "building":
         eta = fmt_eta(v["eta_s"] if v["eta_s"] >= 0 else None)
         if eta:
             s += " - " + eta
+    elif v["state"] == "waiting_world":
+        why = tr("gr.hold." + (v.get("hold") or "world"))
+        if why != "gr.hold." + (v.get("hold") or "world"):
+            s += " - " + why
     return s
 
 
@@ -895,6 +981,18 @@ def restart_argv(argv, advanced):
     return argv + ["--advanced"] if advanced else argv
 
 
+def relaunch_after_update(argv):
+    """Start the replacement GUI after handing the single-instance lock over.
+
+    `run_gui` is decorated: its lock is released only after it has fully returned. A
+    replacement spawned before that point would be classified as a duplicate, try to
+    focus the exiting owner and exit, leaving no window. Release first, then spawn.
+    """
+    instance_guard.release("gui")
+    return updater.spawn_detached(argv, cwd=runtime.install_root())
+
+
+@instance_guard.guarded("gui")
 def run_gui(sim=None):
     """sim = gui_sim.Sim (demo / screenshots / timing harness): simulated controller, games, VRChat, no tray, no network"""
     import tkinter as tk
@@ -1030,6 +1128,46 @@ def run_gui(sim=None):
     ttk.Label(top, text=tr("m.language") + ": ", style="Muted.TLabel").pack(side="right")
     btn_easy = ttk.Button(top, text=tr("fr.easy"), style="Link.TButton")     # back to the simple view
     btn_easy.pack(side="right", padx=(0, PX(14)))
+    speed_row = ttk.Frame(root, padding=(PX(16), 0))
+    speed_row.pack(fill="x")
+    ttk.Label(speed_row, text=tr("speed.title")).pack(side="left")
+    speed_choices = (convert_speed.DEFAULT,) + convert_speed.LEVELS
+    speed_var = tk.StringVar(value=tr("speed." + c.settings["convert_speed"]))
+    speed_box = ttk.Combobox(speed_row, state="readonly", width=22, textvariable=speed_var,
+                             values=[tr("speed." + v) for v in speed_choices])
+    speed_box.pack(side="left", padx=PX(8))
+    speed_badge = ttk.Label(speed_row, text=tr("speed.badge") if c.settings["convert_speed"] == "max" else "")
+    speed_badge.pack(side="left")
+    speed_notice = {"game": False, "pending": False}
+
+    def speed_select(level):
+        if speed_notice["pending"]:
+            return
+        if level == "max" and c.settings["convert_speed"] != "max":
+            if not messagebox.askyesno(tr("speed.title"), tr("speed.warning"), parent=root):
+                speed_var.set(tr("speed." + c.settings["convert_speed"]))
+                return
+        speed_notice["pending"] = True
+        bg(lambda: ui_q.put(("conversion_speed", (level, c.conversion_speed(level)))))
+
+    speed_box.bind("<<ComboboxSelected>>", lambda e: speed_select(speed_choices[speed_box.current()]))
+    speed_back = ttk.Button(speed_row, text=tr("speed.back"), command=lambda: speed_select(convert_speed.DEFAULT))
+    speed_back.pack(side="right")
+
+    def speed_status(st):
+        info = (st or {}).get("conversion") or {}
+        level = info.get("speed", c.settings["convert_speed"])
+        speed_var.set(tr("speed." + level))
+        speed_badge.configure(text=tr("speed.badge") if level == "max" else "")
+        tray.speed = level
+        running = level == "max" and bool(info.get("game_running"))
+        if running and not speed_notice["game"]:
+            speed_notice["game"] = True
+            if messagebox.askyesno(tr("speed.title"), tr("speed.game"), parent=root):
+                speed_select("balanced")
+        elif not running:
+            speed_notice["game"] = False
+
     top_line = tk.Frame(root, bg=C["line"], height=1)
 
     # ---- update banner (hidden until an update is found) ----
@@ -1170,8 +1308,10 @@ def run_gui(sim=None):
     gp_box.columnconfigure(0, weight=1)
     ttk.Label(gp_box, text=tr("gp.help") + "  " + tr("gr.order_help"), foreground=MUTED, wraplength=700, justify="left").grid(
         row=0, column=0, columnspan=6, sticky="w")
+    ttk.Label(gp_box, text=tr("gp.order_hint"), foreground=MUTED, wraplength=700, justify="left").grid(
+        row=1, column=0, columnspan=6, sticky="w", pady=(PX(2), 0))
     gp_rows_frame = ttk.Frame(gp_box)
-    gp_rows_frame.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(PX(6), 0))
+    gp_rows_frame.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(PX(6), 0))
     gp_rows_frame.columnconfigure(1, weight=1)
     gp_state = {"sig": None, "order": None}
 
@@ -1549,6 +1689,12 @@ def run_gui(sim=None):
 
     # ---- Settings tab ----
     se = scrollable(tr("tab.settings"), PX(14))
+    # ONE geometry manager per container: the Settings frame `se` is gridded below, so the hint rows live in their own pack frame (beta.20 packed them into `se` -> TclError at start)
+    se_hint = ttk.Frame(se)
+    se_hint.grid(row=0, column=0, columnspan=3, sticky="w")
+    ttk.Label(se_hint, text=tr("speed.warning"), wraplength=650).pack(anchor="w", pady=8)
+    if convert_speed.battery_hint():
+        ttk.Label(se_hint, text=tr("speed.laptop"), wraplength=650).pack(anchor="w", pady=8)
     worlds_var = tk.StringVar(value=c.settings.get("worlds", ""))
     extra_var = tk.StringVar(value=c.settings.get("extra", ""))
     base_var = tk.StringVar(value=c.settings.get("update_base", DEFAULT_UPDATE_BASE))
@@ -1725,7 +1871,7 @@ def run_gui(sim=None):
     ttk.Button(rose_btns, text=tr("g.auto_detect"), command=rose_detect).pack(side="left", padx=(4, 0))
     ttk.Button(gx, text=tr("g.build_all"), command=rose_build_all).grid(row=r + 2, column=2, sticky="w", padx=(6, 0))
     r += 3
-    r = 0
+    r = 1                                         # row 0 = se_hint
     relay_var = tk.StringVar(value=c.settings.get("relay_url", ""))
     dl_var = tk.StringVar(value=c.settings.get("map_autodownload", "on"))
     ttk.Label(se, text=tr("s.relay")
@@ -1753,6 +1899,74 @@ def run_gui(sim=None):
     ttk.Label(chf, text=tr("s.channel_hint"), foreground=MUTED).pack(side="left", padx=(10, 0))
     xf = ttk.Frame(se)
     xf.grid(row=r + 2, column=0, columnspan=3, sticky="w")
+    # ---- steering wheel over the companion (OSC): default off; live axis meter + calibration (wheel_osc.py, docs/wheel_support_design.md)
+    wheel_var = tk.BooleanVar(value=bool(c.settings.get("wheel_osc", False)))
+    wf = ttk.LabelFrame(xf, text=tr("s.wheel"), padding=PX(8))
+    wf.pack(anchor="w", fill="x", pady=(8, 0))
+    wheel_bars = {}
+
+    def wheel_post(path):
+        bg(lambda: ui_q.put(("wheel", c.rose_post(path))))
+
+    def wheel_toggle():
+        c.settings.update(wheel_osc=bool(wheel_var.get()))
+        try:
+            c.save_settings()
+        except OSError as e:
+            c.log("[gui] could not save settings: %s" % e)
+        if c.running():
+            wheel_post("/wheel/enable?on=%d" % (1 if wheel_var.get() else 0))
+    ttk.Checkbutton(wf, text=tr("s.wheel_on"), variable=wheel_var, command=wheel_toggle).pack(anchor="w")
+    ttk.Label(wf, text=tr("s.wheel_hint"), foreground=MUTED, wraplength=620, justify="left").pack(anchor="w")
+    for _role, _txt in (("steer", "s.wheel_steer"), ("throttle", "s.wheel_gas"), ("brake", "s.wheel_brake"), ("clutch", "s.wheel_clutch")):
+        _row = ttk.Frame(wf)
+        _row.pack(anchor="w", fill="x")
+        ttk.Label(_row, text=tr(_txt), width=14).pack(side="left")
+        _bar = ttk.Progressbar(_row, orient="horizontal", mode="determinate", maximum=100, length=260)
+        _bar.pack(side="left")
+        wheel_bars[_role] = _bar
+    wheel_lbl = ttk.Label(wf, text="", foreground=MUTED, wraplength=620, justify="left")
+    wheel_lbl.pack(anchor="w", pady=(4, 0))
+    _cb = ttk.Frame(wf)
+    _cb.pack(anchor="w", pady=(4, 0))
+    for _role, _txt in (("steer", "s.wheel_steer"), ("throttle", "s.wheel_gas"), ("brake", "s.wheel_brake"), ("clutch", "s.wheel_clutch"),
+                        ("shift_up", "s.wheel_up"), ("shift_down", "s.wheel_down")):
+        ttk.Button(_cb, text=tr(_txt), command=lambda r_=_role: wheel_post("/wheel/cal?role=" + r_)).pack(side="left", padx=(0, 4))
+    ttk.Button(_cb, text=tr("s.wheel_reset"), command=lambda: wheel_post("/wheel/cal?role=reset")).pack(side="left", padx=(8, 0))
+
+    def wheel_update(val):
+        """answer of POST /wheel/state: axis meter, status line, calibration -> settings (the companion is a separate process)"""
+        if not val:
+            for _b in wheel_bars.values():
+                _b["value"] = 0
+            wheel_lbl.configure(text=tr("s.wheel_state_off") if wheel_var.get() else "")
+            return
+        ax = val.get("axes") or {}
+        for _role, _b in wheel_bars.items():
+            v = float(ax.get(_role, 0.0))
+            _b["value"] = (v + 1.0) * 50.0 if _role == "steer" else v * 100.0
+        txt = val.get("state", "")
+        if val.get("device"):
+            txt = "%s - %s" % (val["device"], txt)
+        if val.get("calibrating"):
+            txt += " | " + tr("s.wheel_cal_now", r=val["calibrating"])
+        elif val.get("cal_msg"):
+            txt += " | " + val["cal_msg"]
+        wheel_lbl.configure(text=txt)
+        cal = val.get("cal")
+        if isinstance(cal, dict) and cal != c.settings.get("wheel_cal"):
+            c.settings.update(wheel_cal=cal)
+            try:
+                c.save_settings()
+            except OSError as e:
+                c.log("[gui] could not save settings: %s" % e)
+
+    def wheel_poll():
+        try:
+            if wheel_var.get() and c.running():
+                wheel_post("/wheel/state")
+        finally:
+            root.after(300, wheel_poll)
     for _k, _lbl, _var in xbool:
         ttk.Checkbutton(xf, text=tr(_lbl), variable=_var).pack(anchor="w")
     r += 1
@@ -1878,7 +2092,21 @@ def run_gui(sim=None):
         n = cachedir.cache_size(old)
         move = False
         if n > 0:
-            ans = messagebox.askyesnocancel("Cache folder", "Move the existing cache (%s) to the new folder?\n\n"
+            okm, why, need_more, free = cachedir.move_check(old, final)
+            if not okm:
+                if why == "vrchat":
+                    messagebox.showerror("Cache folder", "VRChat is running. Close VRChat first: moving the cache stops the companion.")
+                    return
+                if not messagebox.askyesno("Cache folder", "The existing cache cannot be moved: %s still has to be copied, the target drive has %s free "
+                                           "and a move needs that plus %s of margin.\n\nFree some space (or clean the old packs) and try again.\n\n"
+                                           "Use the new folder with an EMPTY cache instead? (the old cache stays in\n%s)"
+                                           % (cachedir.fmt_bytes(need_more), cachedir.fmt_bytes(free), cachedir.fmt_bytes(cachedir.MOVE_MARGIN_BYTES), old)):
+                    return
+                ans = False
+            else:
+                ans = None
+            if ans is None:
+              ans = messagebox.askyesnocancel("Cache folder", "Move the existing cache (%s) to the new folder?\n\n"
                                             "Yes = move it (the companion is stopped meanwhile and restarted afterwards)\n"
                                             "No = start empty in the new folder, the old cache stays in\n%s" % (cachedir.fmt_bytes(n), old))
             if ans is None:
@@ -1941,9 +2169,13 @@ def run_gui(sim=None):
         argv = restart_argv(argv, advanced)
         try:
             c.shutdown()
+            instance_guard.release("gui")
             subprocess.Popen(argv, cwd=runtime.install_root(), creationflags=NO_WINDOW)
         except OSError as e:
             c.log("[gui] restart failed: %s" % e)
+            if not instance_guard.active["gui"].acquire():
+                tray.stop()
+                root.destroy()
             return
         tray.stop()                                      # no ghost icon of the old process
         root.destroy()
@@ -1986,7 +2218,7 @@ def run_gui(sim=None):
     def show_main():
         root.configure(bg=root_bg)
         nb.pack(fill="both", expand=True, padx=PX(12), pady=(PX(8), PX(12)))
-        top.pack(fill="x", before=nb)
+        top.pack(fill="x", before=speed_row)
         top_line.pack(fill="x", before=nb)
         place_banner()
         fit_advanced()
@@ -2183,7 +2415,16 @@ def run_gui(sim=None):
         try:
             while True:
                 kind, val = ui_q.get_nowait()
-                if kind == "status":
+                if kind == "conversion_speed":
+                    level, ok = val
+                    speed_notice["pending"] = False
+                    speed_var.set(tr("speed." + c.settings["convert_speed"]))
+                    if not ok:
+                        messagebox.showerror(tr("speed.title"), tr("speed.failed"), parent=root)
+                    speed_badge.configure(text=tr("speed.badge") if c.settings["convert_speed"] == "max" else "")
+                    tray.speed = c.settings["convert_speed"]
+                elif kind == "status":
+                    speed_status(val)
                     if first.visible:                    # simple view on top: keep the status, redraw the tabs when they show
                         last_status["st"] = val
                     else:
@@ -2207,7 +2448,22 @@ def run_gui(sim=None):
                     banner_lbl.configure(text=val)
                 elif kind == "installed":
                     if val:
-                        updater.spawn_detached(val, cwd=runtime.install_root())
+                        if isinstance(val, updater.DeferredUpdate):
+                            messagebox.showinfo("GSVR", tr("d.update_deferred") + "\n\n" + tr("d.update_close_copies"), parent=root)
+                        else:
+                            try:
+                                relaunch_after_update(val)
+                            except OSError as e:
+                                c.log("[gui] restart after update failed: %s" % e)
+                                if not instance_guard.active["gui"].acquire():
+                                    tray.stop()
+                                    root.destroy()
+                                    return
+                                installing.clear()
+                                banner_lbl.configure(text=tr("d.update_failed", why=tr("tab.log")))
+                                btn_install.configure(state="normal")
+                                refresh_buttons()
+                                continue
                         tray.stop()
                         root.destroy()
                         return
@@ -2223,6 +2479,8 @@ def run_gui(sim=None):
                     rose_chk["busy"] = False
                     rose_chk["path"], rose_chk["text"] = val
                     rose_show()
+                elif kind == "wheel":
+                    wheel_update(val)
                 elif kind == "rose_applied":
                     if val is not None and not val.get("ok", False):
                         rose_lbl.configure(text=tr("g.not_usable", why=str(val.get("reason", ""))))
@@ -2306,12 +2564,24 @@ def run_gui(sim=None):
         else:
             root.iconify()
 
+    instance_guard.active["gui"].attach_gui(root, quit_app)
+
+    update_exit_event = None
+    if runtime.WIN:
+        import update_processes
+        update_exit_event = update_processes.event(runtime.install_root())
+
     def tray_pump():
+        if update_exit_event and update_processes.requested(update_exit_event):
+            quit_app()
+            return
         try:
             while True:
                 ev = tray.events.get_nowait()
                 if ev == "open":
                     show_window()
+                elif ev.startswith("speed:"):
+                    speed_select(ev.split(":", 1)[1])
                 elif ev == "quit":
                     quit_app()
                     return
@@ -2322,17 +2592,31 @@ def run_gui(sim=None):
         except tk.TclError:
             pass
     tray = sim.tray() if sim else tray_mod.Tray(tr("tray.tip"), tr("tray.open"), tr("tray.quit"))
+    tray.speed = c.settings["convert_speed"]
+    tray.speed_labels = [(v, tr("speed." + v)) for v in (convert_speed.DEFAULT,) + convert_speed.LEVELS]
+    tray.speed_title = tr("speed.title")
     tray.start()
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.after(300, tray_pump)
 
     c.log("[gui] GSVR companion %s (%s install, %s) in %s" % (VERSION, runtime.install_kind(), updater.platform_key(),
                                                             runtime.install_root()))
+    result_path = os.path.join(runtime.install_root(), ".gsvr-update-result.json")
+    if os.path.isfile(result_path):
+        try:
+            with open(result_path, encoding="utf-8") as result_file:
+                result = json.load(result_file)
+            if not result.get("ok"):
+                messagebox.showwarning("GSVR", tr("d.update_close_copies"), parent=root)
+            os.remove(result_path)
+        except (OSError, ValueError):
+            pass
     show_rows(status_rows(None))
     refresh_buttons()
     show_cache_path()
     pump_logs()
     poll_status()
+    wheel_poll()
     pump_ui()
     # the ROSE + Ragnarok Online rows of the Spiele table is detected when the Advanced view opens (leave_first_run): no second drive scan at start
     if c.settings.get("auto_update_check", True):
@@ -2373,6 +2657,43 @@ def run_gui(sim=None):
         sim.ready(leave_first_run=leave_first_run, nb=nb, tabs={"worlds": wd_tab, "status": st_tab, "games": gm_tab,
                                                                 "log": log_tab, "settings": se})
     root.mainloop()
+
+
+# ===================================================================================================== GUI smoke
+def gui_smoke(out_path):
+    """win_smoke item `gui` (gsvr-cli.exe --gui-smoke <out.json>): build the WHOLE window once (simulated controller: no disk, network, tray or
+    companion process; the single-instance guard is bypassed so a running companion does not hide a crash), select every notebook tab, close.
+    Any exception (e.g. a Tk geometry-manager mix) propagates -> rc != 0 and no output file. -> 0 ok / 1 too few tabs"""
+    import gui_sim
+    out = {"tabs": 0, "selected": 0, "titles": []}
+
+    class S(gui_sim.Sim):
+        def ready(self, leave_first_run, nb, tabs):
+            super().ready(leave_first_run, nb, tabs)
+            r = self.root
+
+            def walk():
+                ids = nb.tabs()
+                out["tabs"] = len(ids)
+                for t in ids:
+                    nb.select(t)
+                    r.update_idletasks()
+                    out["selected"] += 1
+                    out["titles"].append(nb.tab(t, "text"))
+                r.destroy()
+            r.after(400, walk)
+    import types
+    instance_guard.active["gui"] = types.SimpleNamespace(attach_gui=lambda *a, **k: None)
+    try:
+        getattr(run_gui, "__wrapped__", run_gui)(S("en", view="advanced"))
+    finally:
+        instance_guard.active.pop("gui", None)
+    ok = out["tabs"] >= 5 and out["selected"] == out["tabs"]
+    if ok:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(out, fh)
+    print("GUISMOKE %s tabs=%d selected=%d" % ("OK" if ok else "FAIL", out["tabs"], out["selected"]), flush=True)
+    return 0 if ok else 1
 
 
 # ===================================================================================================== selftest

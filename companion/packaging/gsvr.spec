@@ -25,10 +25,15 @@ if _miss:
     raise SystemExit("gsvr.spec: converter modules not bundled: " + ", ".join(_miss))
 # the W5+ engine tables and JASS compiler of w3pack_jvm.py: package tools/jvm (synced without its tests)
 JVM_FILES = sorted(f for f in os.listdir(os.path.join(TOOLS, "jvm")) if f.endswith(".py") and not f.startswith("test_"))
-COMPANION_MODULES = ["companion", "gui", "updater", "runtime", "version", "builder", "models", "prebuilt", "games", "steam",
-                     "vdf", "logwatch", "selftest_update", "war3", "mapshare", "csshare", "plugins", "cachedir", "buildsched", "gamekeys", "rose", "rosefind", "rosebuild", "ro", "rofind",
-                     "rose_conv_stub", "ro_conv_stub", "modules", "ed25519", "hostinfo", "i18n", "i18n_catalog", "i18n_catalog_worlds", "firstrun", "firstrun_ui", "ui_theme", "gui_sim", "tray", "updsched", "worlds", "saveio", "hl_sav",
-                     "vendor", "vendor.pack_sdk", "vendor.pack_sdk.layouts", "vendor.pack_sdk.nfs", "vendor.pack_sdk.unitytex"]    # --selftest runs one stub ROSE build in a child (gsvr-cli --run-rose-build)
+GTA_RW = [f for f in sorted(os.listdir(os.path.join(TOOLS, "gta_rw"))) if f.endswith(".py") and not f.startswith("test_")]    # GTA VC converter (tools/gtavc_pack.py) readers: package, not a flat tool
+try:                                         # beta.21: cache encryption is OPT-IN (GSVR_CACHE_ENCRYPT=1); the build works without it
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+except ImportError:
+    print("gsvr.spec: WARNING cryptography not installed - the opt-in cache encryption will be unavailable in this build")
+COMPANION_MODULES = ["cacheguard", "companion", "gui", "updater", "runtime", "version", "builder", "models", "prebuilt", "games", "steam",
+                     "vdf", "logwatch", "selftest_update", "war3", "mapshare", "csshare", "owncontent", "plugins", "cachedir", "buildsched", "gamekeys", "convequiv", "convequiv_table", "rose", "rosefind", "rosebuild", "ro", "rofind",
+                     "rose_conv_stub", "ro_conv_stub", "modules", "ed25519", "hostinfo", "cpusample", "cacheprune", "i18n", "i18n_catalog", "i18n_catalog_worlds", "firstrun", "firstrun_ui", "ui_theme", "gui_sim", "tray", "updsched", "worlds", "saveio", "hl_sav",
+                     "gtavc", "wheel_osc", "loadpkg", "oscgate", "vendor", "vendor.pack_sdk", "vendor.pack_sdk.layouts", "vendor.pack_sdk.nfs", "vendor.pack_sdk.unitytex"]    # --selftest runs one stub ROSE build in a child (gsvr-cli --run-rose-build)
 # w3pack.py decodes BLP (JPEG inside) with Pillow; the tools run via runpy, so PyInstaller must be told
 PILLOW_MODULES = ["PIL", "PIL.Image", "PIL.ImageChops", "PIL.JpegImagePlugin", "PIL.BlpImagePlugin",
                   "PIL.ImageFont", "PIL.ImageDraw", "PIL.TgaImagePlugin", "PIL.PngImagePlugin"]   # HUD / menu fonts, previews
@@ -99,6 +104,35 @@ UMODEL_DIR = os.path.join(TOOLS, "umodel")
 UMODEL_DATAS = [(os.path.join(UMODEL_DIR, f), "tools/umodel") for f in ("umodel.exe", "SDL2.dll", "LICENSE.txt") if os.path.isfile(os.path.join(UMODEL_DIR, f))]
 if sys.platform == "win32" and not any(os.path.basename(d[0]) == "umodel.exe" for d in UMODEL_DATAS) and not os.environ.get("GSVR_ALLOW_NO_UMODEL"):
     raise SystemExit("gsvr.spec: tools/umodel/umodel.exe missing (run companion/packaging/stage_umodel.sh) - UT2004 packs would have no weapon / bot models")
+# Steering wheel -> OSC (wheel_osc.py) loads SDL2 through ctypes INSIDE the x64 companion process: it needs the x64 SDL2.dll (tools/sdl2/SDL2.dll, staged by
+# companion/packaging/stage_umodel.sh), placed next to the executable (_internal/SDL2.dll) where wheel_osc looks first. The SDL2.dll of umodel is 32 bit
+# (umodel.exe is x86) and must not be used here: ctypes refuses it (WinError 193) and the feature would only ever report "no SDL2".
+SDL2_X64 = os.path.join(TOOLS, "sdl2", "SDL2.dll")
+
+
+def _pe_machine(path):
+    import struct
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+        off = struct.unpack_from("<I", head, 60)[0]
+        return struct.unpack_from("<H", head, off + 4)[0] if head[:2] == b"MZ" and head[off:off + 4] == b"PE\0\0" else None
+    except (OSError, struct.error):
+        return None
+
+
+WHEEL_DATAS = [(SDL2_X64, ".")] if _pe_machine(SDL2_X64) == 0x8664 else []
+if sys.platform == "win32" and not WHEEL_DATAS and not os.environ.get("GSVR_ALLOW_NO_SDL2"):
+    raise SystemExit("gsvr.spec: tools/sdl2/SDL2.dll missing or not x64 (run companion/packaging/stage_umodel.sh) - 'Lenkrad \u00fcber Companion' would report no SDL2")
+# Optional C kernel of the navigation traces (tools/gstrace.py): _internal/tools/native/gstrace.dll when tools/native/build.sh made one (mingw-w64 in
+# CT171, see tools/ct171_build.sh). Without it - or without GSVR_NATIVE_TRACE=1 - the converter runs the Python reference; the pack bytes are the same.
+_GSTRACE = os.path.join(TOOLS, "native", "gstrace.dll" if sys.platform == "win32" else "gstrace.so")
+NATIVE_DATAS = [(_GSTRACE, "tools/native")] if os.path.isfile(_GSTRACE) and (sys.platform != "win32" or _pe_machine(_GSTRACE) == 0x8664) else []
+# Optional Rust PCM kernel (companion/unitygame.py _pcm_from_wav, opt-in GSVR_RUST_PCM=1): tools/native/gsvr_pcm.dll from tools/native/build_rust.sh dll (CT171: rustup + windows-gnu target).
+# Same staging rule as gstrace: bundled only when present and x64; without it (or without the flag) the converter runs numpy, same bytes.
+_GSVRPCM = os.path.join(TOOLS, "native", "gsvr_pcm.dll" if sys.platform == "win32" else ("gsvr_pcm.dylib" if sys.platform == "darwin" else "gsvr_pcm.so"))
+if os.path.isfile(_GSVRPCM) and (sys.platform != "win32" or _pe_machine(_GSVRPCM) == 0x8664):
+    NATIVE_DATAS = NATIVE_DATAS + [(_GSVRPCM, "tools/native")]
 ICON = os.path.join(SPEC_DIR, "gsvr.ico")                # optional: drop a gsvr.ico here
 icon = ICON if os.path.isfile(ICON) else None
 
@@ -108,11 +142,16 @@ a = Analysis(
     binaries=UNITY_BINARIES,
     datas=[(os.path.join(TOOLS, f), "tools") for f in TOOL_FILES] + [(os.path.join(TOOLS, "jvm", f), "tools/jvm")
                                                                     for f in JVM_FILES]
+          + [(os.path.join(ROOT, "common", "ui", "feng_ui.py"), "common/ui")]      # nfsu2.feng.all: tools/nfsu2_ui_pack.py imports it from <bundle>/common/ui
+          + [(os.path.join(TOOLS, "gta_rw", f), "tools/gta_rw") for f in GTA_RW]
+          + [(os.path.join(TOOLS, "gta_scm", f), "tools/gta_scm") for f in ("__init__.py", "format.py", "opcodes.json")]
+          + [(os.path.join(TOOLS, "gta_rw", "opcodes.json"), "tools/gta_rw"),
+             (os.path.join(TOOLS, "gtavc_world", "wanted_profile.json"), "tools/gtavc_world")]
           + [(os.path.join(TOOLS, f), "tools") for f in ("nfsu2_SOURCE.txt",) if os.path.isfile(os.path.join(TOOLS, f))]   # cache key of the nfsu2 packs (nfsu2.source_version)
-          + PLUGIN_DATAS + UMODEL_DATAS
+          + PLUGIN_DATAS + UMODEL_DATAS + WHEEL_DATAS + NATIVE_DATAS
           + [(os.path.join(COMP, "README.md"), ".")] + ROSE_DATA + UNITY_DATAS + UNITY_PROFILES + ([(ICON, ".")] if icon else []),   # gsvr.ico: tray + window icon at runtime (ui_theme.icon_path)
-    hiddenimports=COMPANION_MODULES + [os.path.splitext(f)[0] for f in TOOL_FILES]
-                  + ["jvm"] + ["jvm." + os.path.splitext(f)[0] for f in JVM_FILES if f != "__init__.py"] + ["tkinter", "tkinter.ttk",
+    hiddenimports=["feng_ui"] + COMPANION_MODULES + [os.path.splitext(f)[0] for f in TOOL_FILES]
+                  + ["jvm"] + ["jvm." + os.path.splitext(f)[0] for f in JVM_FILES if f != "__init__.py"] + ["gta_scm", "gta_scm.format"] + ["gta_rw"] + ["gta_rw." + os.path.splitext(f)[0] for f in GTA_RW if f != "__init__.py"] + ["tkinter", "tkinter.ttk",
                                                                                     "tkinter.messagebox"] + PILLOW_MODULES + MUSIC_MODULES + ROSE_MODULES + RO_MODULES + UNITY_HIDDEN + PLUGIN_HIDDEN,
     hookspath=[],
     runtime_hooks=[],
@@ -133,4 +172,11 @@ gui = EXE(pyz, a.scripts, utf8, exclude_binaries=True, name="GSVR", console=Fals
           upx=False, strip=False, debug=False, bootloader_ignore_signals=False, disable_windowed_traceback=False)
 cli = EXE(pyz, a.scripts, utf8, exclude_binaries=True, name="gsvr-cli", console=True, icon=icon,
           upx=False, strip=False, debug=False)
-coll = COLLECT(gui, cli, a.binaries, a.datas, strip=False, upx=False, name="GSVR")
+# Independent one-file worker: its Python DLL and base_library.zip are extracted
+# outside the installation, so even a locked installed runtime can be replaced.
+helper_a = Analysis([os.path.join(COMP, "update_helper.py")], pathex=[COMP],
+                    binaries=[], datas=[], hiddenimports=[], hookspath=[],
+                    runtime_hooks=[], excludes=["tkinter"], noarchive=False)
+helper = EXE(PYZ(helper_a.pure), helper_a.scripts, helper_a.binaries, helper_a.datas,
+             name="gsvr-update-helper", console=False, upx=False, strip=False)
+coll = COLLECT(helper, gui, cli, a.binaries, a.datas, strip=False, upx=False, name="GSVR")

@@ -91,11 +91,11 @@ class JobParse(unittest.TestCase):
             self.assertEqual(snap(j)["name"], "Maps/x.w3x")
 
     def test_public_compact_and_capped(self):
-        js = [self.t.job("map", "valve", "m%d" % i) for i in range(7)]
+        js = [self.t.job("map", "valve", "m%d" % i) for i in range(buildprog.MAX_JOBS + 3)]
         pub = self.t.public()
         self.assertEqual(len(pub), buildprog.MAX_JOBS)
         self.assertEqual(sorted(pub[0]), ["eta_s", "kind", "mod", "name", "pct", "stage", "state"])
-        self.assertLess(len(json.dumps(pub)), 600)
+        self.assertLess(len(json.dumps(pub)), 150 * buildprog.MAX_JOBS)
         for j in js:
             self.t.finish(j)
         self.assertEqual(self.t.public(), [])

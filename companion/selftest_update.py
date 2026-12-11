@@ -731,6 +731,10 @@ def test_converter_low_priority():
 def run_all(game_root=None):
     tmp = tempfile.mkdtemp(prefix="gsvr-upd-")
     try:
+        import unittest
+        import test_update_locked
+        locked = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(test_update_locked))
+        check(locked.wasSuccessful(), "locked update and detached helper regression tests")
         test_versions()
         test_bundled_tools()
         test_converter_low_priority()

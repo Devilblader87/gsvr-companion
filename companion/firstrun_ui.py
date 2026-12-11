@@ -435,6 +435,9 @@ class FirstRun:
         self.w["cta"].pack(fill="x", pady=(px(16), 0))
         self.draw_cta(m)
 
+        tk.Label(body, text=tr("fr.personal_use"), bg=C["bg"], fg=C["muted"], font=self.f(10),
+                 anchor="w", justify="left", wraplength=px(740)).pack(fill="x", pady=(px(12), 0))
+
         # footer
         tk.Frame(body, bg=C["line"], height=1).pack(fill="x", pady=(px(14), px(12)))
         foot = tk.Frame(body, bg=C["bg"])

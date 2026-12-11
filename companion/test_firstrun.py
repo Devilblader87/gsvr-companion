@@ -142,13 +142,14 @@ class Progress(Base):
         packs["izlude"]["state"] = "missing"                       # a normal pack missing still counts
         self.assertFalse(firstrun.rose_progress(rb)[2])
 
-    def test_pack_rows_mark_ondemand(self):
+    def test_pack_rows_do_not_mark_prebuilt_packs_on_demand(self):
+        """standing rule 2026-12-07: every pack (also ro_conv NO_PREBUILD) is prebuilt, so no row is excluded from the progress"""
         import types
         import rosebuild
         conv = types.SimpleNamespace(PACKS={"a": {}, "b": {}}, NO_PREBUILD=frozenset({"b"}), VERSION="1")
         m = rosebuild.Manager(tempfile.mkdtemp(), conv=conv, log=lambda *_: None, autoload=False, isolate=False)
         rows = m._pack_rows()
-        self.assertTrue(rows["b"].get("ondemand"))
+        self.assertTrue(rows["b"].get("ondemand"))                 # Bestandsschutz: the legacy status field stays byte-identical for old worlds / the compat replay (the pack is still prebuilt, last)
         self.assertNotIn("ondemand", rows["a"])
 
     def test_rose_progress(self):

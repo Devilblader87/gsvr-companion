@@ -1,0 +1,18 @@
+[package]
+name = "gsvr_pcm"
+version = "0.1.0"
+edition = "2021"
+description = "PCM mono mix + box rate reduction of companion/unitygame.py::_pcm_from_wav (opt-in, byte-identical to the numpy / Python path)"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

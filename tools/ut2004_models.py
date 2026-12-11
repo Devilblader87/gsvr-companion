@@ -19,6 +19,8 @@ UU = 0.02
 VAT_TOOLS = os.environ.get("GSVR_VAT_TOOLS", os.path.dirname(os.path.abspath(__file__)))   # vat_baker.py + vat_adapters.py are vendored next to this file (copy of gsvr-frameworks common/vat-animation/tools); missing = pose snapshots as before
 VAT_ON = os.environ.get("GSVR_UT2_VAT", "1") != "0"
 FX_ON = os.environ.get("GSVR_UT2_PEFX", "1") != "0"
+VAT_WEAPONS = os.environ.get("GSVR_UT2_VAT_WEAPONS", "0") == "1"   # ut2004pack-12: first-person weapons as pose snapshots (static meshes, the path of packs 1-6); the VAT viewmodels arrived EXPLODED / shredded in the real VRChat client
+                                                                   # (Stefan 2026-12-08, parts displaced, slivers) while the Mac ClientSim proof looked right. Bots keep VAT. =1 brings the VAT weapons back for the runtime fix.
 
 
 # Per asset: two RGBA32 textures, at most 2048 x 4096 and 16 MiB combined.
@@ -107,6 +109,12 @@ def _rot_quat(d):
     import ut2004_pack as up
     r = (int(d.get("Pitch", 0)), int(d.get("Yaw", 0)), int(d.get("Roll", 0))) if isinstance(d, dict) else (0, 0, 0)
     return up.quat(up.unity_matrix(up.rot_matrix(r)))
+
+
+def weapon_pivot(wp):
+    """PlayerViewPivot (rotator of the first-person mesh in view space) -> Unity quaternion xyzw; identity when the class has none.
+    The first-person meshes are NOT all authored barrel-forward (Flak_1st has Yaw 16884 = 93 deg, Rocket Roll 1000, Shock Pitch -1000): the engine turns the mesh by this pivot."""
+    return [round(c, 5) for c in _rot_quat(wp.get("PlayerViewPivot"))]
 
 
 def parse_upl(path):
@@ -212,11 +220,32 @@ class ModelLib:
             required = names - {"Dummy02"} if name == "FatLinkGun" and os.path.basename(c) == "LinkGun.psa" else names
             if a is not None and required <= set(a["bones"]):
                 anim = a; break
+        if anim is None:
+            anim = self.partial_anim(psk, cand)
         texs, scale = [], 1.0
         r = us.lookup_cls(self.inst, path, "SkeletalMesh")
         if r is not None:
             texs, scale = self.mesh_header(*r)
         return psk, anim, texs, scale
+
+    def partial_anim(self, psk, cand):
+        """ut2004pack-12: no animation file covers EVERY bone of the mesh (FatLinkGun has an extra 'Dummy02' that LinkGun.psa lacks -> the first-person Link Gun was baked in its REST pose:
+        1-2 m below the view, no idle / fire). Take the file that covers the root bone and the most bones (>= 60 %, the mesh's own name first, then the larger file); bones without a track
+        keep their rest transform (frame_locals)."""
+        names = [b[0] for b in psk["bones"]]
+        best = None
+        for c in cand:
+            a = self.psa.get(c)
+            if a is None:
+                continue
+            have = set(a["bones"])
+            cov = sum(1 for n in names if n in have) / max(1, len(names))
+            if names[0] not in have or cov < 0.6:
+                continue
+            key = (cov, 1 if os.path.basename(c)[:-4].lower() == os.path.basename(cand[0])[:-4].lower() else 0, os.path.getsize(c))
+            if best is None or key > best[0]:
+                best = (key, a)
+        return best[1] if best else None
 
     def mesh_header(self, p, i):
         """SkeletalMesh export -> (Textures [Package.Group.Name], MeshScale x) (ULodMesh: after the bounds: version, vertex count, Verts[], Textures[], MeshScale xyz)"""
@@ -261,9 +290,11 @@ class ModelLib:
         except (ValueError, KeyError, IndexError) as ex:
             self.log("ut2004 vat %s skipped: %s" % (pname, ex)); return None
         mats = [self.mat(skins.get(s) or (texs[s] if s < len(texs) else None), "%s_%d" % (matkey, k)) for k, s in enumerate(rig["slots"])]   # one material per submesh even when two slots share a texture
-        if mats != list(range(mats[0], mats[0] + len(mats))):          # shared / cached materials: clone each into a fresh consecutive record (the loader links one range per asset)
-            import copy
-            mats = [self.pb.add_material(("vatclone", matkey, k), lambda m=self.pb.mats[m]: copy.deepcopy(m)) for k, m in enumerate(mats)]
+        # ut2004pack-12: ALWAYS clone. Converter.material() dedupes by texture (the 'wpnvat:..' key is not part of the identity), so a single-material weapon (AssaultRifle, ShieldGun, Minigun, Rocket)
+        # shared its record with the attachment / pickup / map meshes of the same texture; the loader swaps the VAT template into the asset's record range and binds the VAT textures there ->
+        # every other user of that record drew with the VAT shader and the wrong vertex data (shredded / exploded parts). Multi-material weapons were cloned only by accident (non consecutive range).
+        import copy
+        mats = [self.pb.add_material(("vatclone", matkey, k), lambda m=self.pb.mats[m]: copy.deepcopy(m)) for k, m in enumerate(mats)]
         if mats != list(range(mats[0], mats[0] + len(mats))):
             self.log("ut2004 vat %s: materials not consecutive %s, pose path" % (pname, mats)); return None
         mid = self.pb.add_mesh(("lib", "vat", key), lambda: bk["mesh"])
@@ -324,6 +355,7 @@ class ModelLib:
     def weapon(self, w, v):
         wp = v.get("weapon", {})
         meta = dict(offset=[round(c, 4) for c in _u(_vec(wp.get("PlayerViewOffset")))], fov=float(wp.get("DisplayFOV", 90.0)), snd={})
+        meta["pivot"] = weapon_pivot(wp)
         mesh = wp.get("Mesh")
         modes = v.get("modes") or []
         if mesh:
@@ -340,7 +372,7 @@ class ModelLib:
                     if sq and sq not in cm.values():
                         cm["fire%d" % k] = sq
                 cm, loops, animations = animation_clips(anim, cm, weapon=w)
-                vclips = self.vat_prefab("ut2/w1/" + w, ("w1", mesh), psk, anim, cm, loops, ds, self.skins_of(wp), texs, "wpnvat:" + w, step=2) if cm else None
+                vclips = self.vat_prefab("ut2/w1/" + w, ("w1", mesh), psk, anim, cm, loops, ds, self.skins_of(wp), texs, "wpnvat:" + w, step=2) if cm and VAT_WEAPONS else None
                 if vclips:
                     meta["w1"] = "ut2/w1/" + w; meta["poses"] = []; meta["vat"] = vclips
                     meta["animations"] = animations; meta["vat_budget"] = self.vat_budget

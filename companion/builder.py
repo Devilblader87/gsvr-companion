@@ -11,10 +11,13 @@ Default template is auto-detected from `pack.py --help`:
   + if help has --game-root:  --game-root {game_root}
   + if help has --mod:        --mod {mod}
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import re
 import hashlib, os, shlex, shutil, struct, subprocess, sys
 
-import buildprog, gamekeys, runtime
+import buildprog, convequiv, gamekeys, runtime
 
 MAX_PACK = 100 * 1024 * 1024      # VRChat string/byte download limit
 
@@ -25,7 +28,7 @@ def validate_pack(path):
     (same arithmetic as unity/Assets/GoldSrcVR/Scripts/GsvrPackLoader.cs); for GSV3 additionally the section
     directory (count, 4-byte aligned entries that lie inside the file, MODL present)."""
     try:
-        size = os.path.getsize(path)
+        size = cacheguard.size(path)
         with open(path, "rb") as fh:
             head = fh.read(64)
     except OSError as e:
@@ -235,7 +238,8 @@ class Converter:
             if "--mod " in self.help or "--mod\n" in self.help or "--mod MOD" in self.help:
                 template += " --mod {mod}"
         self.template = template
-        self.version = self._version()
+        self.raw_version = self._version()              # hash of this build's converter sources
+        self.version = convequiv.canonical(os.path.basename(self.converter), self.raw_version)      # = the oldest byte-identical version: a pure speed-up keeps the packs
         self.zfix = zfix_version(os.path.dirname(self.converter))
         if self.zfix:
             self.version += "-" + self.zfix
@@ -273,6 +277,7 @@ class Converter:
             out[1:1] = ["-X", "utf8"]
         return out
 
+    @cacheguard.protected_build
     def build(self, cache_dir, mod, mapname, bsp, game_root, mod_dir, log=print, extra=()):
         """-> dict(path, size, sha1, key, cached, seconds). Raises RuntimeError on failure.
         extra = more converter arguments appended to the command (the tram pack: --only-model); the caller then also
@@ -289,9 +294,21 @@ class Converter:
             bsp_sha = hashlib.sha1(bsp.encode("utf-8") + b"\0" + raw).hexdigest()
         key = f"{mod}-{mapname}-{bsp_sha[:16]}-{self.version}"
         final = os.path.join(cache_dir, key + ".bin")
-        if os.path.isfile(final) and os.path.getsize(final) > 0:
-            return dict(path=final, size=os.path.getsize(final), key=key, cached=True,
+        if os.path.isfile(final) and cacheguard.size(final) > 0:
+            return dict(path=final, size=cacheguard.size(final), key=key, cached=True,
                         seconds=round(time.monotonic() - t0, 3))
+        # a pack a byte-identical converter version wrote under its own key (a build from before the equivalence row existed, e.g.
+        # beta.24 after its navigation speed-up) is the same file: adopt it under the canonical key instead of converting again
+        suffix = self.version[len(self.version.split("-z")[0]):]
+        for alias in convequiv.aliases(os.path.basename(self.converter), self.version[:len(self.version) - len(suffix)]):
+            other = os.path.join(cache_dir, f"{mod}-{mapname}-{bsp_sha[:16]}-{alias}{suffix}.bin")
+            try:
+                if os.path.isfile(other) and cacheguard.size(other) > 0:
+                    os.replace(other, final)
+                    log(f"cache: {os.path.basename(other)} adopted as {key}.bin (byte-identical converter version)")
+                    return dict(path=final, size=cacheguard.size(final), key=key, cached=True, seconds=round(time.monotonic() - t0, 3))
+            except OSError:
+                continue
         tmp = os.path.join(cache_dir, key + ".tmp")
         argv = self.argv(bsp=bsp, out=tmp, mod=mod, map=mapname, game_root=game_root, mod_dir=mod_dir)
         argv += list(extra)
@@ -309,7 +326,7 @@ class Converter:
         if r.returncode != 0:
             tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
             raise RuntimeError(f"converter exit {r.returncode}: {tail[0][:200]}")
-        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        if not os.path.isfile(tmp) or cacheguard.size(tmp) == 0:
             raise RuntimeError("converter produced no output")
         try:
             size = validate_pack(tmp)
@@ -318,6 +335,6 @@ class Converter:
             raise RuntimeError(f"converter output rejected: {e}")
         if self.zfix:
             zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout)
-            size = os.path.getsize(tmp)
+            size = cacheguard.size(tmp)
         os.replace(tmp, final)
         return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))

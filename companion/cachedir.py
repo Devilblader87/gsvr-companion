@@ -100,9 +100,41 @@ def cache_size(root):
     return sum(s for _r, s in list_files(root)) if os.path.isdir(root) else 0
 
 
+MOVE_MARGIN_BYTES = 10 << 30       # a move needs the cache size + this much free on the target drive (the cache keeps growing, Windows needs room)
+
+
+def vrchat_running():
+    """VRChat process present? An unreadable process list counts as running (the safe answer for a move)."""
+    import subprocess, sys
+    try:
+        if sys.platform == "win32":
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq VRChat.exe", "/NH"], capture_output=True, text=True, errors="replace", timeout=10,
+                               creationflags=0x08000000)
+            return "vrchat.exe" in (r.stdout or "").lower()
+        r = subprocess.run(["pgrep", "-f", "VRChat"], capture_output=True, text=True, timeout=10)
+        return bool((r.stdout or "").strip())
+    except Exception:                                   # noqa: BLE001
+        return True
+
+
+def move_check(src, dst, running=vrchat_running):
+    """-> (ok, reason, needed_bytes, free_bytes): may the cache in `src` be moved to `dst` now? Refuses while VRChat runs and when the target drive
+    lacks the cache size + MOVE_MARGIN_BYTES (what is already in dst from an interrupted earlier move counts as moved)."""
+    need = cache_size(src)
+    have = cache_size(dst) if os.path.isdir(dst) else 0
+    need_more = max(0, need - have)
+    free = free_bytes(dst)
+    if running():
+        return False, "vrchat", need_more, free
+    if free is not None and free < need_more + MOVE_MARGIN_BYTES:
+        return False, "space", need_more, free
+    return True, "", need_more, free
+
+
 def move_cache(src, dst, progress=None, cancel=None, log=print):
-    """Copy src -> dst file by file and verify every size; only when ALL copies are verified are the old files deleted.
-    Cancel or any failure leaves the old cache completely intact (partial copies in dst are harmless cache files).
+    """Copy src -> dst file by file; every copy is verified by size, and only then the old file is deleted (per file). Resumable: a file that is
+    already in dst with the right size (an interrupted earlier move) is not copied again, its old copy is just removed. Cancel / any failure
+    stops at once: every file is complete in src OR in dst, never half (copies go to *.moving first).
     Returns (ok, bytes_done, bytes_total)."""
     if not os.path.isdir(src):
         return True, 0, 0
@@ -116,27 +148,27 @@ def move_cache(src, dst, progress=None, cancel=None, log=print):
         os.makedirs(dst, exist_ok=True)
         for rel, size in files:
             if cancel is not None and cancel.is_set():
-                log("[cache] move cancelled - old cache kept in %s" % src)
+                log("[cache] move cancelled - the rest stays in %s (run the move again to continue)" % src)
                 return False, done, total
             a, b = os.path.join(src, rel), os.path.join(dst, rel)
             os.makedirs(os.path.dirname(b), exist_ok=True)
-            part = b + ".moving"
-            shutil.copyfile(a, part)
-            if os.path.getsize(part) != size or os.path.getsize(a) != size:
-                os.remove(part)
-                raise OSError("size mismatch for %s" % rel)
-            os.replace(part, b)
+            if not (os.path.isfile(b) and os.path.getsize(b) == size):
+                part = b + ".moving"
+                shutil.copyfile(a, part)
+                if os.path.getsize(part) != size or os.path.getsize(a) != size:
+                    os.remove(part)
+                    raise OSError("size mismatch for %s" % rel)
+                os.replace(part, b)
+            try:
+                os.remove(a)                            # verified: the old copy goes now
+            except OSError as e:
+                log("[cache] could not delete old %s: %s" % (rel, e))
             done += size
             if progress:
                 progress(done, total)
     except OSError as e:
-        log("[cache] move failed: %s - old cache kept in %s" % (e, src))
+        log("[cache] move failed: %s - nothing is lost, the rest stays in %s (run the move again to continue)" % (e, src))
         return False, done, total
-    for rel, _s in files:                   # everything verified -> now remove the old files
-        try:
-            os.remove(os.path.join(src, rel))
-        except OSError as e:
-            log("[cache] could not delete old %s: %s" % (rel, e))
     for dp, _dn, _fn in os.walk(src, topdown=False):
         if dp != src and not os.listdir(dp):
             try:

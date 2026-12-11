@@ -95,7 +95,7 @@ class Tables(unittest.TestCase):
             self.assertTrue(api.pack_version(g).startswith("ro-npc-"))
         self.assertEqual(api.PREBUILD_ORDER[:4], ("prontera", "roui", "roefx", "npc_prontera"))   # the start town's NPCs right after the interface + effects (w43 integrate)
         order = rosebuild.prebuild_order(mc, list(mc.PACKS))
-        self.assertEqual([n for n in order if n not in api.AUDIO_PACKS], list(api.PREBUILD_ORDER))
+        self.assertEqual([n for n in order if n not in api.AUDIO_PACKS and n not in api.NO_PREBUILD], list(api.PREBUILD_ORDER))
         self.assertEqual(api.warm_after("npc_geffen"), [])
 
 

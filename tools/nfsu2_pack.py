@@ -13,6 +13,7 @@ Vendored into the goldsrc repo as tools/nfsu2_pack.py with its readers (tools/nf
   nfsu2_pack.py build events all  --game-root <install> --out events.json    event catalogue (JSON: kind, name, laps, route, grid, barriers, outline)
   nfsu2_pack.py check pack.gsn [--json]      validate + summary (exit 1 on error)
   nfsu2_pack.py --version
+  nfsu2_pack.py index --game-root <install>   # geometry IDs + original-data car capabilities
 Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as the companion's buildprog).
 
 ── GSN1 layout ── little endian, every section 4-byte aligned
@@ -89,9 +90,9 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
 """
 import array, hashlib, json, math, os, struct, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls, nfsu2_physics    # noqa: E402
+import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls, nfsu2_physics, shared_atlas    # noqa: E402
 
-VERSION = "nfsu2pack-17"       # 17: negotiated MPHY v2 Drift curves (--mphy-v2); v1 and plain packs unchanged. 16: car packs carry the additive MPHY section (per-race-type handling adjustments extracted from the player's own SPEED2.EXE, nfsu2-mode-physics; no change to any existing section); 15: room: the rims (PLATFORMBASE) of the unused DISC02 / DISC03 are not emitted (stray collidable pedestals beside the turntable); 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
+VERSION = "nfsu2pack-18"       # 18: original traffic bodies/tyres, capability index and exit-3 skips; player bytes unchanged. 17: negotiated MPHY v2 Drift curves (--mphy-v2); v1 and plain packs unchanged. 16: car packs carry the additive MPHY section (per-race-type handling adjustments extracted from the player's own SPEED2.EXE, nfsu2-mode-physics; no change to any existing section); 15: room: the rims (PLATFORMBASE) of the unused DISC02 / DISC03 are not emitted (stray collidable pedestals beside the turntable); 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
@@ -942,6 +943,9 @@ def spoiler_mount(parts, car):
 def build_tune(root, cid, paint=(200, 20, 30)):
     car = cid.upper()
     gb = open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
+    # Reject inapplicable requests before touching shared tuning libraries.
+    tuning.catalog(gb, car)
+    db = paints.PartDB(gb)
     parts = ug2geom.parse(open(find_dir(root, 'CARS', car, 'GEOMETRY.BIN'), 'rb').read())
     spl = ug2geom.parse(open(find_dir(root, 'CARS', 'SPOILER', 'GEOMETRY.BIN'), 'rb').read())
     spl_by = {p['name']: p for p in spl}
@@ -951,7 +955,7 @@ def build_tune(root, cid, paint=(200, 20, 30)):
         if f.upper().startswith('GEOMETRY_') and f.upper().endswith('.BIN'):
             ps = ug2geom.parse(open(os.path.join(wdir, f), 'rb').read())
             libs[f[9:-4].upper()] = {p['hash'] for p in ps}; libparts[f[9:-4].upper()] = {p['name']: p for p in ps}
-    cat = tuning.catalog(gb, car, {p['hash'] for p in parts}, {p['hash'] for p in spl}, libs)
+    cat = tuning.catalog(gb, car, {p['hash'] for p in parts}, {p['hash'] for p in spl}, libs, db=db)
     ow = carparts.own_wheels(parts, car)
     wp = ow['front_wheel']
     radius = max(abs(wp['bmax'][0]), abs(wp['bmin'][0])) if wp else 0.33
@@ -2063,9 +2067,142 @@ def check_path_nodes(spec, nodes, route):
     return "tile %s: only %d path nodes (short road spur); building the tile anyway" % (spec, len(nodes))
 
 
-def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, origin=None):
+# ── shared city atlas (tools/shared_atlas.py; docs/nfsu2_city_atlas.md) ──
+CITY_ATLAS_REV = 1                 # part of the negotiated cache keys ("-ca1"): bump when the layout or the render changes
+CITY_ATLAS_GUTTER, CITY_ATLAS_MIPS, CITY_ATLAS_MAX_SIDE = 8, 8, 8192
+CITY_ATLAS_MAX_BYTES = 88 * 1024 * 1024          # DXT5 + mips of the atlas pack (MAX_PACK is 100 MB)
+# max texture px per use category (0 road / terrain, 1 structures, 2 props, 3 far ring only); the first scheme that fits the atlas wins (all 4 are
+# native size for the typical facade: the city's textures are 256 px and smaller, a few strips 512 / 1024). Sky 512 and the marker 128 never shrink.
+CITY_ATLAS_CAPS = [(512, 512, 256, 128), (512, 512, 128, 64), (512, 256, 128, 64), (256, 256, 128, 64), (256, 128, 64, 32)]
+CITY_SKY_PX, CITY_MARKER_PX = 512, 128
+
+
+def texture_packs(root, buf, mpacks):
+    """textures of a track / tile build in lookup order (first definition of a key wins): stream TPKs, LOC4DYNTEX, the marker's, GLOBALB, GlobalTexturesNA."""
+    packs = tpk.read_raw_packs(buf)
+    try: packs += tpk.read_pack_cached(find_dir(root, 'TRACKS', 'LOC4DYNTEX.BIN'), version=VERSION)   # T6: decoded container cached per install
+    except (OSError, FileNotFoundError, ValueError): pass
+    packs += mpacks
+    try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read())
+    except (OSError, FileNotFoundError): pass
+    # nfsu2-globaltex: GLOBAL/GlobalTexturesNA.bin holds the shared billboard / ad textures (ADS_*), referenced by every region's stream
+    # models but not in the stream TPKs.  Fallback source after the track / region packs (first definition of a key still wins).
+    try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GlobalTexturesNA.bin'), 'rb').read())
+    except (OSError, FileNotFoundError): pass
+    return packs
+
+
+class CityAtlas:
+    """The shared texture atlas of one city region: the layout (plan) + what the geometry packs need to use it (cls, skip, keymap) + the source
+    textures for rendering it. Built by city_atlas_plan() from sizes and flags only - no pixel is decoded here."""
+    pass
+
+
+def city_atlas_plan(root, reg, buf=None, parts=None, secs=None, byh=None, packs=None, marker=None, sky=None):
+    """-> CityAtlas for region `reg` (letter): every texture any streaming-tile model of the region can use, in ONE layout. Deterministic:
+    the same install gives the same layout in the atlas pack and in every tile pack (both call this). Raises AtlasFull when no scheme fits."""
+    import shared_atlas
+    reg = reg.upper()
+    if buf is None: buf = open(find_dir(root, 'TRACKS', 'STREAML4R%s.BUN' % reg), 'rb').read()
+    if parts is None: parts = ug2geom.parse(buf)
+    if byh is None:
+        byh = {}
+        for p in parts:
+            if p['verts'] and p['idx']: byh.setdefault(p['hash'], p)
+    if secs is None: secs = scenery.sections(buf)
+    if marker is None: marker, mpacks = marker_model(root)
+    else: mpacks = []
+    if packs is None: packs = texture_packs(root, buf, mpacks)
+    cat = {}
+    def mark(p, c):
+        if p is None: return
+        for k in p['slots']: cat[k] = min(cat.get(k, 9), c)
+    for sec in secs:                                  # the use category of every texture, from every instance of the region (select_instances' rules without the distances)
+        for it in sec['insts']:
+            if it['flags'] & scenery.HIDDEN: continue
+            name, hA, hB, hZ, _r = sec['infos'][it['info']]
+            nu = name.upper()
+            if nu.startswith('SKYDOME'): continue
+            bb = it['bb']; dx, dy, dz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
+            struct_ = nu.startswith(STRUCT_PREFIX) or (max(dx, dy) > 12.0 and not nu.startswith('XT_'))
+            c0 = 0 if nu.startswith(('TRN', 'TEMP', 'ZPM')) else (1 if struct_ else 2)
+            mark(byh.get(hA) or byh.get(hB), c0); mark(byh.get(hB), c0)
+            if dz >= FAR_MIN_H and nu.startswith(('XB', 'TRN', 'PAN', 'UC')):
+                mark(byh.get(hZ) or (byh.get(hB) if not nu.startswith('TRN') else None) or (byh.get(hA) if nu.startswith('XB') else None), 3)
+    fixed = {}                                         # sky / marker textures: fixed size, never shrunk
+    if marker is not None:
+        for k in marker['slots']: fixed[k] = CITY_MARKER_PX
+    if sky is None: sky = next((trackdata.world_part(p) for p in parts if p.get('name') == 'SKYDOME' and p['verts'] and p['idx']), None)
+    keymap = {}
+    if sky is not None:
+        byname = {}
+        for t in packs:
+            if 'pix' in t: byname.setdefault(t['name'].upper(), t['key'])
+        names = {t['key']: t['name'].upper() for t in packs if 'pix' in t}
+        for k in sky['slots']:
+            n = SKY_NIGHT.get(names.get(k, ''), None)
+            if n and n in byname: keymap[k] = byname[n]
+        for k in sky['slots']: fixed[keymap.get(k, k)] = max(fixed.get(keymap.get(k, k), 0), CITY_SKY_PX)
+    want = set(cat) | set(fixed)
+    by = {}
+    for t in packs:                                    # first pack wins, exactly like texture_set
+        if 'pix' in t and t['key'] in want and t['key'] not in by: by[t['key']] = t
+    ca = CityAtlas(); ca.cls = {}; ca.skip = set(); ca.keymap = keymap; ca.tex = {}
+    for k, t in sorted(by.items()):
+        nm = t['name'].upper()
+        if nm.startswith('SHD_') or any(w in nm for w in SKIP_TEX): ca.skip.add(k); continue
+        ca.cls[k] = tex_class(t); ca.tex[k] = t
+    plan = None
+    for si, caps in enumerate(CITY_ATLAS_CAPS):
+        sizes = {}
+        for k, t in ca.tex.items():
+            lim = fixed[k] if k in fixed else caps[cat.get(k, 0)]
+            sizes[k] = shared_atlas.fit_size(t['w'], t['h'], lim)
+        try:
+            plan = shared_atlas.plan_atlas(sizes, CITY_ATLAS_GUTTER, CITY_ATLAS_MAX_SIDE, CITY_ATLAS_MAX_SIDE)
+        except shared_atlas.AtlasFull:
+            continue
+        if plan.W * plan.H * 4 // 3 + 4096 > CITY_ATLAS_MAX_BYTES: plan = None; continue      # DXT5 1 B / texel + the mip chain
+        ca.scheme = si; break
+    if plan is None: raise AtlasFull("city textures do not fit a %d atlas of %d MB" % (CITY_ATLAS_MAX_SIDE, CITY_ATLAS_MAX_BYTES >> 20))
+    ca.plan = plan; ca.rects = plan.rects
+    return ca
+
+
+def build_city_atlas(root, reg, out_stats=None):
+    """the atlas pack of region `reg` (nfsu2.catlas.<r>): a GSN1 pack without geometry (kind 2) that carries the DXT5 atlas (ATLB, up to 8192 px) and its
+    layout id (CAID). Level 0 passes the source DXT1 / DXT5 blocks through where the texture keeps its size."""
+    ca = city_atlas_plan(root, reg)
+    plan = ca.plan
+    progress('textures', 0, 1)
+    texs = {}
+    for n, (k, t) in enumerate(sorted(ca.tex.items())):
+        try: texs[k] = (t['w'], t['h'], tex_rgba(t, False, ca.cls[k]))
+        except Exception: pass                         # noqa: BLE001 - one undecodable texture is filled grey, never a failed pack
+        if n % 64 == 0: progress('textures', n + 1, len(ca.tex))
+    progress('atlas', 0, 1)
+    W, H, levels = shared_atlas.render_atlas(plan, texs, CITY_ATLAS_MIPS, downscale)
+    del texs
+    big = {k: max(plan.sizes[k]) for k in plan.sizes}   # passthrough only where the texture was not shrunk
+    srcs = {k: t for k, t in ca.tex.items() if t.get('fmt') in (0x22, 0x26)}
+    pblocks, pmask = atlas_passthrough_blocks(srcs, plan.rects, W, H, CITY_ATLAS_GUTTER, ca.cls, big, 1 << 30) if srcs else (None, None)
+    bcache = {}
+    for i in range(len(levels)):                      # one level at a time: the RGBA levels (250 MB for level 0) are dropped as soon as they are encoded
+        levels[i] = dxt.encode_dxt5(levels[i], max(1, W >> i), max(1, H >> i), bcache, pblocks if i == 0 else None, pmask if i == 0 else None)
+    n_pass = int(sum(pmask)) if pmask else 0
+    del pblocks, pmask, bcache
+    progress('atlas', 1, 1)
+    g = Geo()
+    pk = {'kind': KIND_ROOM, 'geo': g, 'atlas': (W, H, levels), 'atlas_dxt5': True, 'caid': shared_atlas.caid_section(plan), 'name': 'city atlas ' + reg.lower(),
+          'stats': {'tris': 0, 'textures': len(plan.rects), 'atlas': '%dx%d' % (W, H), 'atlas_scheme': ca.scheme, 'atlas_caps': list(CITY_ATLAS_CAPS[ca.scheme]),
+                    'skipped_textures': len(ca.skip), 'passthrough_blocks': n_pass, 'layout': plan.ident.hex()}}
+    return pk
+
+
+def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, origin=None, catlas=False):
     """route (nfsu2_city tiles): a closed xy walk over the road pieces of a streaming tile replaces the event lap (spec = region letter + any 4 digits,
-    no start line / minimap); origin = (x, y, z) NFS world point that becomes Unity (0, 0, 0) so all tiles of the city share one frame."""
+    no start line / minimap); origin = (x, y, z) NFS world point that becomes Unity (0, 0, 0) so all tiles of the city share one frame.
+    catlas (tiles only, negotiated catlas=1): no atlas of its own - the rectangles come from the region's shared city atlas (city_atlas_plan) and the pack carries CAID."""
     reg, ev = spec[0].upper(), spec[1:]
     closed = True; rinfo = None
     if REC is not None and route is None: REC.track_ident(reg, ev)
@@ -2194,84 +2331,86 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     O = tuple(origin) if origin is not None else (sx, sy, sz)
     # textures: stream TPKs + LOC4DYNTEX (compressed) + InGameCommon / GLOBALB raw TPKs
     marker, mpacks = marker_model(root)
-    packs = tpk.read_raw_packs(buf)
-    try: packs += tpk.read_pack_cached(find_dir(root, 'TRACKS', 'LOC4DYNTEX.BIN'), version=VERSION)   # T6: decoded container cached per install
-    except (OSError, FileNotFoundError, ValueError): pass
-    packs += mpacks
-    try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read())
-    except (OSError, FileNotFoundError): pass
-    # nfsu2-globaltex: GLOBAL/GlobalTexturesNA.bin holds the shared billboard / ad textures (ADS_*), referenced by every region's stream
-    # models but not in the stream TPKs.  Fallback source after the track / region packs (first definition of a key still wins).
-    try: packs += tpk.read_raw_packs(open(find_dir(root, 'GLOBAL', 'GlobalTexturesNA.bin'), 'rb').read())
-    except (OSError, FileNotFoundError): pass
-    # per texture size limit + shrink category: 0 road / terrain (max_px), 1 structures (max_px), 2 props (max_px / 2), 3 far ring only (max_px / 4),
-    # sky 512 and the marker 128 never shrink. The atlas (RGBA32 + 3 mips) gets what the geometry leaves of PACK_BUDGET; categories shrink
-    # in the order far -> props -> structures -> road until it fits.
-    lim = {}; cat = {}
-    def want(k, px, c):
-        if lim.get(k, 0) < px: lim[k] = px
-        cat[k] = min(cat.get(k, 9), c)
-    for w in keep:
-        nm = w['name'].upper()
-        c = 0 if nm.startswith(('TRN', 'TEMP', 'ZPM')) else (1 if w['tier'] == 0 else 2)
-        for k in w['slots']: want(k, max_px if c < 2 else max(16, max_px // 2), c)
-    for w, _nu in farl:
-        for k in w['slots']: want(k, max(16, max_px // 4), 3)
-    if marker is not None:
-        for k in marker['slots']: want(k, 128, -1)
-    sky = next((trackdata.world_part(p) for p in parts if p.get('name') == 'SKYDOME' and p['verts'] and p['idx']), None)
-    keymap = {}
-    if sky is not None:
-        byname = {}
-        for t in packs:
-            if 'pix' in t: byname.setdefault(t['name'].upper(), t['key'])
-        names = {t['key']: t['name'].upper() for t in packs if 'pix' in t}
-        for k in sky['slots']:
-            n = SKY_NIGHT.get(names.get(k, ''), None)
-            if n and n in byname: keymap[k] = byname[n]
-        for k in sky['slots']: want(keymap.get(k, k), 512, -1)
-    cls = {}
-    texs, skip = texture_set(packs, set(lim), max_px, 'textures', cls)
-    srcs = {}
-    seen = set()
-    for t in packs:                                          # DXT1 / DXT5 sources that may go through the atlas unchanged (no decode/re-encode)
-        k = t.get('key')
-        if 'pix' in t and k in texs and k not in seen:       # first pack wins, exactly like texture_set's by{}
-            seen.add(k)
-            if t.get('fmt') in (0x22, 0x26): srcs[k] = t
-    n_texs = len(texs)
-    if route is None:                                        # nfsu2pack-12: one generated white texel for the vertex-coloured preview markers
-        texs[PREVIEW_MARKER_TEX] = (8, 8, bytes((255, 255, 255, 255)) * 64)
-        cls[PREVIEW_MARKER_TEX] = CL_OPAQUE
-    if os.environ.get('NFSU2_ATLAS_DEBUG'):
-        import collections as _c
-        dd = _c.Counter((cat.get(k), min(lim[k], max(t[0], t[1]))) for k, t in texs.items())
-        print('atlas debug', sorted(dd.items()), file=sys.stderr)
-    progress('atlas', 0, 1)
-    geo_bytes = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w in keep) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl) \
-        + len(quads) * (4 * 44 + 2 * 12) + (len(sky['verts']) * 44 if sky else 0) + 300000
-    max_h = 4096
-    if os.environ.get("NFSU2_GEO_DEBUG"): print("geo", round(geo_bytes / 1048576, 1), "MB near", len(keep), "far", len(farl), "quads", len(quads), file=sys.stderr)
-    abytes = lambda W_, H_: W_ * H_ * 4 // 3                   # DXT5 = 1 B / texel, + the mip chain
-    budget = PACK_BUDGET if geo_bytes + abytes(TRACK_MAX_W, 1024) <= PACK_BUDGET else min(PACK_MAX_LONG, geo_bytes + abytes(TRACK_MAX_W, 1024))
-    while max_h > 256 and geo_bytes + abytes(TRACK_MAX_W, max_h) > budget: max_h -= 256
-    shrink = None; shrink_i = None
-    for shrink_i, sch in enumerate(ATLAS_SHRINK):
-        big = {k: (v if cat.get(k, 0) < 0 else max(8, v // sch[cat.get(k, 0)])) for k, v in lim.items()}
-        try:
-            W, H, levels, rects = pack_atlas(texs, max_px, big=big, max_w=TRACK_MAX_W, max_h=max_h, gutter=TRACK_GUTTER, mips=TRACK_MIPS); shrink = sch; break
-        except AtlasFull:
-            continue
-    if shrink is None: raise AtlasFull("track textures do not fit a %d x %d atlas" % (TRACK_MAX_W, max_h))
-    progress('atlas', 1, 2)
-    if REC is not None: REC.atlas_shrink(shrink_i)
-    pblocks, pmask = atlas_passthrough_blocks(srcs, rects, W, H, TRACK_GUTTER, cls, big, max_px) if srcs else (None, None)
-    if REC is not None: REC.texture_decisions(texs.keys(), W, H, pmask, TRACK_GUTTER)
-    bcache = {}      # one block cache across the mip levels: a downscaled level repeats blocks of the level above
-    # level 0 may pass source DXT1 / DXT5 blocks through; the mips are still built from the same RGBA levels as before.
-    levels = [dxt.encode_dxt5(lv, max(1, W >> i), max(1, H >> i), bcache, pblocks if i == 0 else None, pmask if i == 0 else None)
-              for i, lv in enumerate(levels)]     # nfsu2pack-10: DXT5 atlas (section ATLB)
-    progress('atlas', 2, 2)
+    packs = texture_packs(root, buf, mpacks)
+    if catlas:                                              # shared city atlas: the layout comes from sizes + flags of the whole region, no pixel decoded
+        if route is None: raise ValueError('catlas needs a city tile (route)')
+        if REC is not None: raise ValueError('--record-recipe does not support catlas tiles')
+        sky = next((trackdata.world_part(p) for p in parts if p.get('name') == 'SKYDOME' and p['verts'] and p['idx']), None)
+        ca = city_atlas_plan(root, reg, buf, parts, secs, byh, packs, marker, sky)
+        rects, cls, skip, keymap = ca.rects, ca.cls, ca.skip, ca.keymap
+        W, H, levels, shrink = ca.plan.W, ca.plan.H, None, CITY_ATLAS_CAPS[ca.scheme]
+        lim = {}; texs = {}; n_texs = len(rects)
+        geo_bytes = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w in keep) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl) \
+            + len(quads) * (4 * 44 + 2 * 12) + (len(sky['verts']) * 44 if sky else 0) + 300000
+    else:
+        # per texture size limit + shrink category: 0 road / terrain (max_px), 1 structures (max_px), 2 props (max_px / 2), 3 far ring only (max_px / 4),
+        # sky 512 and the marker 128 never shrink. The atlas (RGBA32 + 3 mips) gets what the geometry leaves of PACK_BUDGET; categories shrink
+        # in the order far -> props -> structures -> road until it fits.
+        lim = {}; cat = {}
+        def want(k, px, c):
+            if lim.get(k, 0) < px: lim[k] = px
+            cat[k] = min(cat.get(k, 9), c)
+        for w in keep:
+            nm = w['name'].upper()
+            c = 0 if nm.startswith(('TRN', 'TEMP', 'ZPM')) else (1 if w['tier'] == 0 else 2)
+            for k in w['slots']: want(k, max_px if c < 2 else max(16, max_px // 2), c)
+        for w, _nu in farl:
+            for k in w['slots']: want(k, max(16, max_px // 4), 3)
+        if marker is not None:
+            for k in marker['slots']: want(k, 128, -1)
+        sky = next((trackdata.world_part(p) for p in parts if p.get('name') == 'SKYDOME' and p['verts'] and p['idx']), None)
+        keymap = {}
+        if sky is not None:
+            byname = {}
+            for t in packs:
+                if 'pix' in t: byname.setdefault(t['name'].upper(), t['key'])
+            names = {t['key']: t['name'].upper() for t in packs if 'pix' in t}
+            for k in sky['slots']:
+                n = SKY_NIGHT.get(names.get(k, ''), None)
+                if n and n in byname: keymap[k] = byname[n]
+            for k in sky['slots']: want(keymap.get(k, k), 512, -1)
+        cls = {}
+        texs, skip = texture_set(packs, set(lim), max_px, 'textures', cls)
+        srcs = {}
+        seen = set()
+        for t in packs:                                          # DXT1 / DXT5 sources that may go through the atlas unchanged (no decode/re-encode)
+            k = t.get('key')
+            if 'pix' in t and k in texs and k not in seen:       # first pack wins, exactly like texture_set's by{}
+                seen.add(k)
+                if t.get('fmt') in (0x22, 0x26): srcs[k] = t
+        n_texs = len(texs)
+        if route is None:                                        # nfsu2pack-12: one generated white texel for the vertex-coloured preview markers
+            texs[PREVIEW_MARKER_TEX] = (8, 8, bytes((255, 255, 255, 255)) * 64)
+            cls[PREVIEW_MARKER_TEX] = CL_OPAQUE
+        if os.environ.get('NFSU2_ATLAS_DEBUG'):
+            import collections as _c
+            dd = _c.Counter((cat.get(k), min(lim[k], max(t[0], t[1]))) for k, t in texs.items())
+            print('atlas debug', sorted(dd.items()), file=sys.stderr)
+        progress('atlas', 0, 1)
+        geo_bytes = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w in keep) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl) \
+            + len(quads) * (4 * 44 + 2 * 12) + (len(sky['verts']) * 44 if sky else 0) + 300000
+        max_h = 4096
+        if os.environ.get("NFSU2_GEO_DEBUG"): print("geo", round(geo_bytes / 1048576, 1), "MB near", len(keep), "far", len(farl), "quads", len(quads), file=sys.stderr)
+        abytes = lambda W_, H_: W_ * H_ * 4 // 3                   # DXT5 = 1 B / texel, + the mip chain
+        budget = PACK_BUDGET if geo_bytes + abytes(TRACK_MAX_W, 1024) <= PACK_BUDGET else min(PACK_MAX_LONG, geo_bytes + abytes(TRACK_MAX_W, 1024))
+        while max_h > 256 and geo_bytes + abytes(TRACK_MAX_W, max_h) > budget: max_h -= 256
+        shrink = None; shrink_i = None
+        for shrink_i, sch in enumerate(ATLAS_SHRINK):
+            big = {k: (v if cat.get(k, 0) < 0 else max(8, v // sch[cat.get(k, 0)])) for k, v in lim.items()}
+            try:
+                W, H, levels, rects = pack_atlas(texs, max_px, big=big, max_w=TRACK_MAX_W, max_h=max_h, gutter=TRACK_GUTTER, mips=TRACK_MIPS); shrink = sch; break
+            except AtlasFull:
+                continue
+        if shrink is None: raise AtlasFull("track textures do not fit a %d x %d atlas" % (TRACK_MAX_W, max_h))
+        progress('atlas', 1, 2)
+        if REC is not None: REC.atlas_shrink(shrink_i)
+        pblocks, pmask = atlas_passthrough_blocks(srcs, rects, W, H, TRACK_GUTTER, cls, big, max_px) if srcs else (None, None)
+        if REC is not None: REC.texture_decisions(texs.keys(), W, H, pmask, TRACK_GUTTER)
+        bcache = {}      # one block cache across the mip levels: a downscaled level repeats blocks of the level above
+        # level 0 may pass source DXT1 / DXT5 blocks through; the mips are still built from the same RGBA levels as before.
+        levels = [dxt.encode_dxt5(lv, max(1, W >> i), max(1, H >> i), bcache, pblocks if i == 0 else None, pmask if i == 0 else None)
+                  for i, lv in enumerate(levels)]     # nfsu2pack-10: DXT5 atlas (section ATLB)
+        progress('atlas', 2, 2)
     g = Geo()
     emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
     emit_world_parts(g, keep, rects, skip, ROLE_ADD, recentre=O, classes=cls)
@@ -2352,12 +2491,12 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     roles = lambda r: sum(m[3] for m in g.meshes if m[4] == r) // 3
     dname = 'L4R%s event %s' % (reg, ev)
     if rc and rc.get('info') and rc['info'].get('name'): dname = rc['info']['name']      # the event's display name (NAME line 2, shown on the track board)
-    return {'kind': KIND_TRACK, 'geo': g, 'atlas': (W, H, levels), 'atlas_dxt5': True, 'path': path, 'trak': trak, 'name': dname, 'mapt': mapt,
+    return {'kind': KIND_TRACK, 'geo': g, **({'caid': shared_atlas.caid_section(ca.plan)} if catlas else {'atlas': (W, H, levels), 'atlas_dxt5': True}), 'path': path, 'trak': trak, 'name': dname, 'mapt': mapt,
             'rspn': rspn, 'grid': rc['grid'] if rc else None, 'race': rc['race'] if rc else None, 'rspd': rc['rspd'] if rc else None,
             'stats': {'tris': len(g.idx) // 3, 'render_tris': roles(ROLE_WORLD), 'collide_tris': len(gt) + len(wt),
                       'ground_tris': len(gt), 'wall_tris': len(wt), 'synthetic_ground_tris': len(synth), 'synthetic_ground_missing': synth_missing,
                       'textures': n_texs, 'missing_textures': len(set(lim) - set(texs) - skip),
-                      'atlas': '%dx%d' % (W, H), 'atlas_shrink': list(shrink), 'geo_estimate_mb': round(geo_bytes / 1048576, 1), 'objects': len(keep),
+                      'atlas': ('shared %dx%d' if catlas else '%dx%d') % (W, H), 'atlas_shrink': list(shrink), 'geo_estimate_mb': round(geo_bytes / 1048576, 1), 'objects': len(keep),
                       'instances': ist, 'event_walls_dropped': n_ev_walls, 'event_walls': len(ev_walls) - len(ev_on_path), 'event_walls_on_path': len(ev_on_path),
                       'event_barrier_groups': sorted(bnames[i] for i in ev_ids), 'collision_regions': collision_regions, 'barrier_walls': len(walls), 'barrier_walls_on_path': len(on_path),
                       'dropped_roof': dropped, 'nodes': len(pts3), 'lap_m': round(total, 1), 'start_line_m': round(s_line, 1), 'closed': closed,
@@ -2505,6 +2644,7 @@ def encode(pk, spec):
     if 'atlas' in pk:
         W, H, levels = pk['atlas']
         sec.append((b'ATLB' if pk.get('atlas_dxt5') else b'ATLS', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
+    if pk.get('caid'): sec.append((b'CAID', pk['caid'], 1))                     # shared city atlas: layout id of the atlas this pack belongs to / contains (tools/shared_atlas.py)
     if pk.get('catl'):
         W, H, levels = pk['catl']
         sec.append((b'CATL', struct.pack('<3i', W, H, len(levels)) + b''.join(levels), len(levels)))
@@ -2581,9 +2721,11 @@ def decode(b):
         if t in secs:
             o, s, c = secs[t]; W, H, mips = struct.unpack_from('<3i', b, o)
             if t == 'ATLB':          # DXT5: whole 4 x 4 blocks per level (a level below 4 px still holds one block)
-                if not (8 <= W <= 4096 and 8 <= H <= 4096 and W % 4 == 0 and H % 4 == 0 and 1 <= mips <= 8) or \
+                lim = 8192 if 'CAID' in secs else 4096         # the shared city atlas (CAID) may be 8192 px; every other pack keeps the 4096 limit
+                if not (8 <= W <= lim and 8 <= H <= lim and W % 4 == 0 and H % 4 == 0 and 1 <= mips <= 8) or \
                         12 + sum(max(1, (W >> l) // 4) * max(1, (H >> l) // 4) * 16 for l in range(mips)) != s: raise ValueError("atlas size")
             elif not (8 <= W <= 4096 and 8 <= H <= 4096 and 1 <= mips <= 8) or 12 + sum((W >> l) * (H >> l) * 4 for l in range(mips)) != s: raise ValueError("atlas size")
+    if 'CAID' in secs and (secs['CAID'][1] != 16 or secs['CAID'][2] != 1): raise ValueError("CAID size")
     if 'SHDW' in secs:
         o, sz, _c = secs['SHDW']
         if kind != KIND_CAR or sz < 24: raise ValueError("SHDW size")
@@ -2729,7 +2871,7 @@ def build_events(root):
     return {'v': EVENTS_VERSION, 'converter': VERSION, 'events': evs}
 
 
-SPEC_KINDS = {'car': KIND_CAR, 'room': KIND_ROOM, 'track': KIND_TRACK, 'tune': KIND_TUNE, 'city': 10, 'tile': 3, 'events': 11}     # city / tile: open city (nfsu2_city.py): GSC1 index / streaming tile (GSN1 kind 3)
+SPEC_KINDS = {'car': KIND_CAR, 'room': KIND_ROOM, 'track': KIND_TRACK, 'tune': KIND_TUNE, 'city': 10, 'tile': 3, 'events': 11, 'catlas': 2}     # city / tile: open city (nfsu2_city.py): GSC1 index / streaming tile (GSN1 kind 3)
 
 
 def valid_id(kind, ident):
@@ -2740,6 +2882,7 @@ def valid_id(kind, ident):
     if kind == 'city': return re.match(r'^[abcdfghr]$', ident) is not None
     if kind == 'tile': return re.match(r'^[abcdfghr][0-9]{1,4}$', ident) is not None        # region letter + tile index of the city plan
     if kind == 'events': return ident == 'all'
+    if kind == 'catlas': return re.match(r'^[abcdfghr]$', ident) is not None      # the shared city atlas of a region (nfsu2.catlas.<r>)
     return False
 
 
@@ -2755,10 +2898,11 @@ def _init_caches():
     tpk.BLOB_CACHE_DIR = os.path.join(base, 'blobs') if base else None
 
 
-def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None, mphy=False):
+def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None, mphy=False, catlas=False):
     global REC
     if kind not in SPEC_KINDS or not valid_id(kind, ident): raise ValueError("bad pack spec %s.%s" % (kind, ident))
     if record and kind not in ('track', 'tile'): raise ValueError("--record-recipe supports track and tile packs only")
+    if catlas and kind != 'tile': raise ValueError("--catlas applies to city tile packs only")
     if record and __name__ == '__main__':
         # nfsu2_city imports "nfsu2_pack"; as a script this file is __main__, so alias it to keep one
         # module (and one REC) between the tile planner and the track builder.
@@ -2776,6 +2920,14 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
         d = json.loads(data)
         st = {'bytes': len(data), 'seconds': round(time.time() - t0, 2), 'name': 'events', 'events': len(d['events']), 'ok': sum(e['ok'] for e in d['events'])}
         print(json.dumps(st)); return st
+    if kind == 'catlas':                              # the shared city atlas pack (docs/nfsu2_city_atlas.md)
+        pk = build_city_atlas(root, ident[0])
+        data = encode(pk, 'nfsu2.catlas.%s' % ident); decode(data)
+        with open(out + '.part', 'wb') as fh: fh.write(data)
+        os.replace(out + '.part', out)
+        progress('write', 1, 1)
+        st = dict(pk['stats']); st.update(bytes=len(data), seconds=round(time.time() - t0, 2), name=pk['name'])
+        print(json.dumps(st)); return st
     if kind in ('city', 'tile'):                      # open city (docs/city.md): the planner lives in nfsu2_city.py
         import nfsu2_city
         plan = nfsu2_city.build_plan(root, ident[0], progress=progress)
@@ -2788,7 +2940,7 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
             ti = int(ident[1:])
             if ti >= len(plan['tiles']): raise ValueError("tile %d: the city plan has %d tiles" % (ti, len(plan['tiles'])))
             _use_recorder(_rec)                    # record the tile build only, not build_plan's graph_z
-            st = nfsu2_city.build_tile(root, plan, ti, out, min(max_px, 128)); st.update(seconds=round(time.time() - t0, 2), name='city %s tile %d' % (ident[0], ti))
+            st = nfsu2_city.build_tile(root, plan, ti, out, min(max_px, 128), catlas=catlas); st.update(seconds=round(time.time() - t0, 2), name='city %s tile %d' % (ident[0], ti))
         if record: st['recipe_bytes'] = REC.write(record)
         progress('write', 1, 1); print(json.dumps(st)); return st
     if vinyl and kind != 'car': raise ValueError("--vinyl applies to car packs only")
@@ -2810,6 +2962,12 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
 
 
 def main(argv):
+    if argv[:1] == ['index']:
+        import argparse
+        ap = argparse.ArgumentParser(); ap.add_argument('cmd'); ap.add_argument('--game-root', required=True)
+        a = ap.parse_args(argv)
+        classes = carparts.classify(a.game_root)
+        print(json.dumps({'cars': list(classes), 'car_classes': classes}, sort_keys=True)); return 0
     if argv[:1] == ['--version']:
         print("%s-r%d" % (VERSION, PACK_REV)); return 0
     if argv[:1] == ['mphy-add'] and len(argv) >= 3:       # mphy-add <plain.gsn> <car> --game-root <install> --out <file>: serve-time MPHY for a pre-built plain car pack
@@ -2846,16 +3004,30 @@ def main(argv):
         ap.add_argument('--vinyl-colour', action='append', default=[], metavar='R,G,B', help='VINYL_COLOUR0_0 .. _3 slot (repeat up to 4x; missing slots repeat the last)')
         ap.add_argument('--record-recipe', default=None, metavar='FILE', help='T2: record the analysis decisions of this track/tile build into a GRC1 recipe')
         ap.add_argument('--mphy-v2', action='store_true', help='include version 2 Drift assist curves (requires mphy=2 negotiation)')
+        ap.add_argument('--catlas', action='store_true', help='city tile only: no atlas of its own, UV rectangles into the shared city atlas (nfsu2.catlas.<r>; negotiated catlas=1)')
         ap.add_argument('--mphy', action='store_true', help='car pack only: add the additive MPHY section (race-type handling from the install\'s SPEED2.EXE; negotiated by the world, default off)')
         a = ap.parse_args(argv)
         vin = None
         if a.vinyl:
             try: vin = {'id': a.vinyl, 'group': a.vinyl_group, 'colours': vinyls.parse_colours(a.vinyl_colour)}
             except ValueError as e: ap.error(str(e))
-        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe, 2 if a.mphy_v2 else a.mphy)
+        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe, 2 if a.mphy_v2 else a.mphy, a.catlas)
         return 0
     print(__doc__); return 2
 
 
+def cli(argv):
+    # Also used by the frozen runpy entry point: never rely on PyInstaller's dialog.
+    try:
+        return main(argv)
+    except carparts.NotApplicable as ex:
+        print('not applicable: ' + str(ex), file=sys.stderr, flush=True)
+        return 3
+    except Exception:
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        return 1
+
+
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(cli(sys.argv[1:]))

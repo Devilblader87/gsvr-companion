@@ -57,20 +57,88 @@ def packages(buf):
 
 
 def _chunks(b, p, e):
-    while p + 8 <= e:
+    if p < 0 or e > len(b) or p > e:
+        raise ValueError('invalid FEng chunk range')
+    while p < e:
+        if e - p < 8:
+            raise ValueError('truncated FEng chunk header')
         t = b[p:p + 4]; s, = struct.unpack_from('<I', b, p + 4)
+        if s > e - p - 8:
+            raise ValueError('truncated FEng chunk '+repr(t))
         yield t, p + 8, s
         p += 8 + s
 
 
 def _tags(b, p, e):
-    while p + 4 <= e:
+    if p < 0 or e > len(b) or p > e:
+        raise ValueError('invalid FEng tag range')
+    while p < e:
+        if e - p < 4:
+            raise ValueError('truncated FEng tag header')
         t = b[p:p + 2].decode('latin1'); s, = struct.unpack_from('<H', b, p + 2)
+        if s > e - p - 4:
+            raise ValueError('truncated FEng tag '+t)
         yield t, b[p + 4:p + 4 + s]
         p += 4 + s
 
 
 def _u32(d): return struct.unpack_from('<I', d)[0]
+
+
+def parse_responses(d):
+    """PC 54D1D0: Mi message, MC count, Ri opcode, Rs string/Ru uint, Rt extra.
+    Keep response order (including branches); it is executable order, not a set.
+    Unknown tags are retained for diagnostics, never interpreted as button links.
+    """
+    messages = []
+    msg = response = None
+    for tag, value in _tags(d, 0, len(d)):
+        if tag in ('Mi', 'MC', 'Ri', 'Ru', 'Rt') and len(value) != 4:
+            raise ValueError('invalid response '+tag)
+        if tag == 'Mi':
+            msg = dict(message=_u32(value), responses=[], unknown=[])
+            messages.append(msg)
+            response = None
+        elif msg is None:
+            raise ValueError('response tag before Mi')
+        elif tag == 'MC':
+            if 'count' in msg:
+                raise ValueError('duplicate MC')
+            msg['count'] = _u32(value)
+        elif tag == 'Ri':
+            response = dict(type=_u32(value), param=0, extra=0)
+            msg['responses'].append(response)
+        elif tag in ('Ru', 'Rs', 'Rt'):
+            if response is None:
+                raise ValueError('response parameter before Ri')
+            if tag == 'Rs':
+                if not value or value[-1] != 0:
+                    raise ValueError('unterminated Rs')
+                response['param'] = value.split(b'\0', 1)[0].decode('latin1')
+            else:
+                response['extra' if tag == 'Rt' else 'param'] = _u32(value)
+        else:
+            msg['unknown'].append(dict(tag=tag, hex=value.hex()))
+    for msg in messages:
+        if msg.get('count') != len(msg['responses']):
+            raise ValueError('MC response count mismatch')
+    return messages
+
+
+def parse_targets(d):
+    """Targ: Tc count, Mt = message hash followed by recipient object GUIDs."""
+    targets, count = [], None
+    for tag, value in _tags(d, 0, len(d)):
+        if tag == 'Tc' and len(value) == 4 and count is None:
+            count = _u32(value)
+        elif tag == 'Mt' and len(value) >= 4 and len(value) % 4 == 0:
+            words = list(struct.unpack('<%dI' % (len(value)//4), value))
+            targets.append(dict(message=words[0], objects=words[1:]))
+        else:
+            raise ValueError('invalid Targ tag '+tag)
+    if count != len(targets):
+        raise ValueError('Tc target count mismatch')
+    return targets
 
 
 def parse_objdata(d):
@@ -92,7 +160,13 @@ def parse_script(d):
             if sc['hash'] == 0x1744b3: sc['name'] = 'INIT'
         elif t == 'Sc': sc['chain'] = _u32(v)
         elif t == 'FI':
-            cur = {'param_type': v[0], 'param_size': v[1], 'interp': v[2], 'action': v[3], 'length': struct.unpack_from('<I', v, 4)[0]}
+            if len(v) != 8:
+                raise ValueError('invalid FI')
+            length = int.from_bytes(v[4:7], 'little')
+            if length & 0x800000: length -= 0x1000000
+            offset = int.from_bytes(v[7:8], 'little', signed=True)
+            cur = {'param_type': v[0], 'param_size': v[1], 'interp': v[2], 'action': v[3], 'length': length,
+                   'offset': offset, 'field': DATA_FIELDS.get(offset, ('dword%d' % offset,))[0]}
             sc['tracks'].append(cur)
         elif t == 'To' and cur is not None:
             cur['offset'] = _u32(v); cur['field'] = DATA_FIELDS.get(cur['offset'], ('dword%d' % cur['offset'],))[0]
@@ -104,6 +178,8 @@ def parse_script(d):
             cur['base'] = keys[0][1] if keys else None
             cur['keys'] = keys[1:]                      # delta keys, relative to the base (inferred)
         elif t == 'EV':
+            if len(v) % 12:
+                raise ValueError('invalid EV')
             for k in range(len(v) // 12): sc['events'].append(list(struct.unpack_from('<3I', v, k * 12)))
     return sc
 
@@ -124,8 +200,12 @@ def track_value(tr, t=0):
 
 
 def parse_package(raw):
-    b = raw; pk = {'objects': [], 'resources': [], 'buttons': None}
+    b = raw; pk = {'objects': [], 'resources': [], 'buttons': None, 'responses': [], 'targets': []}
+    if not b:
+        raise ValueError('empty FEng package')
     _t, p0, s0 = next(_chunks(b, 0, len(b)))
+    if _t != b'FEn\xe7' or p0 + s0 != len(b):
+        raise ValueError('invalid FEng root')
     names = b''
     for t, p, s in _chunks(b, p0, p0 + s0):
         if t == b'PkHd':
@@ -143,6 +223,8 @@ def parse_package(raw):
                         if rtyp == 1: r['tex_key'] = tex_key(nm)
                         if rtyp == 2: r['font'] = nm.rsplit('.', 1)[0].lower()
                         pk['resources'].append(r)
+        elif t == b'PkgR': pk['responses'].extend(parse_responses(b[p:p+s]))
+        elif t == b'Targ': pk['targets'].extend(parse_targets(b[p:p+s]))
         elif t == b'Obj\xcc':
             for t2, p2, s2 in _chunks(b, p, p + s):
                 if t2 == b'Butn': pk['buttons'] = _u32(b[p2:p2 + 4])
@@ -151,7 +233,7 @@ def parse_package(raw):
 
 
 def _parse_obj(b, p, e, pk):
-    o = {'scripts': [], 'messages': 0}
+    o = {'scripts': [], 'messages': 0, 'responses': []}
     for t, q, s in _chunks(b, p, e):
         d = b[q:q + s]
         if t == b'ObjD':
@@ -172,7 +254,9 @@ def _parse_obj(b, p, e, pk):
                 elif tg == 'SH': o['label_hash'] = _u32(v)
                 elif tg == 'Sb': o['buffer_len'] = _u32(v)
         elif t == b'Scrp': o['scripts'].append(parse_script(d))
-        elif t == b'MsgR': o['messages'] = sum(1 for tg, _v in _tags(d, 0, len(d)) if tg == 'Mi')
+        elif t == b'MsgR':
+            o['responses'].extend(parse_responses(d))
+            o['messages'] = len(o['responses'])
     return o
 
 
@@ -191,6 +275,53 @@ def _qrot(q, v):
     x, y, z, w = q; vx, vy, vz = v
     tx, ty, tz = 2 * (y * vz - z * vy), 2 * (z * vx - x * vz), 2 * (x * vy - y * vx)
     return [vx + w * tx + (y * tz - z * ty), vy + w * ty + (z * tx - x * tz), vz + w * tz + (x * ty - y * tx)]
+
+
+def _signed_perm(m, eps=1e-3):
+    """2x2 matrix (rows) -> True when every row/column has exactly one non-zero entry (axis-aligned: flips, 90-degree turns, scales)."""
+    z = [[abs(v) < eps for v in row] for row in m]
+    return (z[0][0] != z[0][1]) and (z[1][0] != z[1][1]) and (z[0][0] == z[1][1])
+
+
+def _mul2(a, b):
+    return [[a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+            [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]]]
+
+
+def rot2(q):
+    """Quaternion -> 2D matrix (columns = images of the x and y axes; +y down, the same convention layout() uses for parents)."""
+    ex, ey = _qrot(q, [1, 0, 0]), _qrot(q, [0, 1, 0])
+    m = [[ex[0], ey[0]], [ex[1], ey[1]]]
+    return [[(round(v) if abs(v - round(v)) < 1e-4 else v) for v in row] for row in m]    # exact quarter turns / mirrors
+
+
+def frames(pk):
+    """-> {guid: dict(pos=[x,y] centre in 640x480 screen px, chain=2x2 matrix applying to the object's own geometry, child=2x2 matrix for its children)}.
+    Parent size is a scale for groups, a parent rotation turns the whole subtree (composed along the full ancestor chain, unlike layout()).
+    chain/child stay None-free: callers test axis alignment with axis_aligned()."""
+    objs = {o['guid']: o for o in pk['objects'] if 'guid' in o}
+    st = {g: init_state(o) for g, o in objs.items()}
+    out = {}
+
+    def go(g, depth=0):
+        if g in out: return out[g]
+        o, s = objs[g], st[g]
+        pos = s.get('position', [0, 0, 0]); par = o.get('parent')
+        if par in objs and depth < 32:
+            pf = go(par, depth + 1); cp, tp = pf['child'], pf['pos0']
+        else:
+            cp, tp = [[1.0, 0.0], [0.0, 1.0]], [0.0, 0.0]
+        own = _mul2(cp, rot2(s.get('rotation', [0, 0, 0, 1])))
+        size = s.get('size', [1, 1, 1])
+        sc = [[size[0], 0.0], [0.0, size[1]]] if o.get('type') == 'group' else [[1.0, 0.0], [0.0, 1.0]]
+        res = dict(pos0=[tp[0] + cp[0][0] * pos[0] + cp[0][1] * pos[1], tp[1] + cp[1][0] * pos[0] + cp[1][1] * pos[1]],
+                   chain=own, child=_mul2(own, sc))
+        res['pos'] = [res['pos0'][0] + SCREEN_W / 2, res['pos0'][1] + SCREEN_H / 2]
+        out[g] = res
+        return res
+
+    for g in objs: go(g)
+    return out
 
 
 def layout(pk, strings=None):
@@ -236,14 +367,14 @@ def layout(pk, strings=None):
 
 
 # ───────────────────────── language string table (chunk 0x39000) ─────────────────────────
-def string_table(buf):
+def string_table(buf, encoding='cp1252', errors='replace'):
     """-> {label hash: text}. Body: u32 ?, u32 count, u32 hash table offset, u32 strings offset (both from the body start); entries (u32 hash, u32 offset) sorted by hash."""
     for _d, off, cid, size, _k in walk(buf):
         if cid != 0x39000: continue
         bo = off + 8; _x, n, ho, so = struct.unpack_from('<4I', buf, bo); out = {}
         for i in range(n):
             h, o = struct.unpack_from('<II', buf, bo + ho + i * 8)
-            s = bo + so + o; e = buf.index(b'\0', s); out[h] = buf[s:e].decode('cp1252', 'replace')
+            s = bo + so + o; e = buf.index(b'\0', s); out[h] = buf[s:e].decode(encoding, errors)
         return out
     return {}
 
@@ -268,7 +399,11 @@ def parse_font(c):
     _sz, ver, u8a, n, uc, ue, _u10, line_h, go, ko = struct.unpack_from('<HHHHHHHHII', f, 4)
     defc, = struct.unpack_from('<I', f, 0x24); itw, ith = struct.unpack_from('<ff', f, 0x40)
     tw, th = (int(round(1 / itw)) if itw else 0), (int(round(1 / ith)) if ith else 0)
+    if go > len(f) or n > (len(f) - go) // 16 or ko > len(f) - 4:
+        raise ValueError('unsupported/truncated font tables: ' + name)
     nk, = struct.unpack_from('<I', f, ko)
+    if nk > (len(f) - ko - 4) // 4:
+        raise ValueError('unsupported/truncated font kerning: ' + name)
     kern = [struct.unpack_from('<HbB', f, ko + 4 + i * 4) for i in range(nk)]
     glyphs = {}
     for i in range(n):

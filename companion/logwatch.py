@@ -13,6 +13,9 @@ import glob, os, re, sys, time
 REQ = re.compile(r"\[GSVR-REQ\]\s+(.*?)\s*$")
 SAVEIO = re.compile(r"\[GSVR-SAVEIO\]\s+(.*?)\s*$")      # saveio.py: export chunks (long lines, parsed there)
 WORLD = re.compile(r"Joining (wrld_[0-9A-Za-z\-]+)")
+LOAD = re.compile(r"\[GSVR-LOAD\]\s+state=(loading|complete)(?:\s+world=(wrld_[0-9A-Za-z\-]+))?")     # universal: every GSVR world announces its loading phase
+WHEEL_DRIVE = re.compile(r"\[GSVR-WHEEL\]\s+drive=([01])\b")                                              # wheel-input: enter / leave the driver seat (one line per change)
+LOAD_GTA = re.compile(r"\[GSVR-GTA\]\s+(loading|load complete)\b")                                      # the GTA VC world's own lines (same meaning)
 
 
 VRC_APPID = "438100"
@@ -169,6 +172,15 @@ def parse_line(line):
     m = SAVEIO.search(line)
     if m:
         return ("saveio", m.group(1))
+    m = WHEEL_DRIVE.search(line)
+    if m:
+        return ("wheeldrive", m.group(1) == "1")
+    m = LOAD.search(line)
+    if m:
+        return ("load", (m.group(1), m.group(2)))
+    m = LOAD_GTA.search(line)
+    if m:
+        return ("load", ("loading" if m.group(1) == "loading" else "complete", None))
     m = REQ.search(line)
     if m:
         cmd = {}

@@ -24,12 +24,17 @@ ITEM_HLMODELS, ITEM_WEAPONS = "gr.item.hlmodels", "gr.item.weapons"
 HL_MODS = ("valve", "gearbox", "bshift", "svencoop", "ricochet", "dmc", "tfc", "dod")
 CS_MODS = ("cstrike", "czero")
 
+PRECONVERT_PLAN = "plan"                  # preconvert.plan() creates one background job per pack (the default)
+PRECONVERT_MANAGER = "manager"            # the game's own manager prebuilds every pack on detection (ROSE / RO); same holds / rows
+PRECONVERT_UNCONVERTIBLE = "unconvertible"  # nothing can be prebuilt from the install; `preconvert_reason` says why (audit)
+
 
 class Game:
     """descriptor. id = the registry id (also the status.json game_progress row id unless `progress` says otherwise)."""
 
     def __init__(self, id, name, mods=(), installs=(), world=None, progress=(), parts=None, on_demand=False, labels=None,
-                 name_labels=None, default_label=ITEM_PACK, cache_prefixes=(), unity=None):
+                 name_labels=None, default_label=ITEM_PACK, cache_prefixes=(), unity=None, preconvert=PRECONVERT_PLAN,
+                 preconvert_reason=""):
         self.id, self.name = id, name
         self.mods = tuple(mods)                      # spec / build-job base ids that belong to this game ("cstrike", "nfsu2", "unity.cloverpit" ...)
         self.installs = tuple(installs)              # ids in status.json "games" (the GAME-FOLDERS list) that mean "this game is installed"
@@ -42,13 +47,15 @@ class Game:
         self.default_label = default_label
         self.cache_prefixes = tuple(cache_prefixes)  # cache file name prefixes whose sizes count as this game's cache
         self.unity = unity                           # unity.<game> id of a Unity game
+        self.preconvert = preconvert                 # plan | manager | unconvertible (the universal pre-convert contract)
+        self.preconvert_reason = preconvert_reason   # why an unconvertible game cannot be prebuilt (audit / test)
 
 
 REGISTRY = (
     Game("rose", "ROSE Online", mods=("rose",), installs=("rose",), world="rose", labels={"map": ITEM_ZONE, "models": ITEM_ZONE},
-         default_label=ITEM_ZONE, cache_prefixes=("rose/rose__",)),
+         default_label=ITEM_ZONE, cache_prefixes=("rose/rose__",), preconvert=PRECONVERT_MANAGER),
     Game("ro", "Ragnarok Online", mods=("ro",), installs=("ro",), world="ro", labels={"map": ITEM_MAP, "models": ITEM_MAP},
-         default_label=ITEM_MAP, cache_prefixes=("ro/ro__",)),
+         default_label=ITEM_MAP, cache_prefixes=("ro/ro__",), preconvert=PRECONVERT_MANAGER),
     Game("hl", "Half-Life / GoldSrc", mods=HL_MODS, installs=HL_MODS, world="hl", progress=("hl",), parts=HL_MODS, on_demand=False,
          labels={"map": ITEM_MAP, "models": ITEM_HLMODELS, "hologram": ITEM_HOLO}, default_label=ITEM_MAP,
          cache_prefixes=tuple(p + m + "-" for m in HL_MODS for p in ("", "models-", "holo-"))),
@@ -145,6 +152,9 @@ def jobs_of(game, st):
 
 
 # ---------------------------------------------------------------------------------------------------- last request memory
+import requestids
+
+
 def note_requests(memory, st, now):
     """remember the world's latest request per game (GUI side, from the slots status.json carries). memory: {game id: {...}}"""
     if not isinstance(st, dict):
@@ -169,8 +179,12 @@ def note_requests(memory, st, now):
         cur = memory.get(gid)
         name = spec.split("/", 1)[1] if "/" in spec else spec
         rec = {"name": name, "kind": kind, "state": state, "size": size or 0, "seconds": secs, "error": err or "", "req": req, "t": now,
-               "label": label_key(g, {"kind": kind, "name": name})}
-        if cur is None or (cur.get("name"), cur.get("state"), cur.get("error")) != (rec["name"], rec["state"], rec["error"]):
+               "label": label_key(g, {"kind": kind, "name": name}), "spec": spec}
+        records = memory.setdefault("_requests", {})
+        records[requestids.storage_key(kind, spec, req)] = rec
+        while len(records) > 128:
+            del records[min(records, key=lambda key: records[key].get("t", 0))]
+        if cur is None or (cur.get("kind"), cur.get("name"), cur.get("req"), cur.get("state"), cur.get("error")) != (kind, rec["name"], req, rec["state"], rec["error"]):
             memory[gid] = rec
         else:
             cur["t"] = now
@@ -192,6 +206,8 @@ def load_memory(cache_dir):
     if not isinstance(d, dict):
         return {}
     out = {}
+    if isinstance(d.get("_requests"), dict):
+        out["_requests"] = {k: v for k, v in d["_requests"].items() if isinstance(v, dict)}
     for gid, r in d.items():
         if get(gid) is not None and isinstance(r, dict) and r.get("name"):
             out[gid] = {k: r.get(k) for k in ("name", "kind", "state", "size", "seconds", "error", "req", "t", "label")}
@@ -295,11 +311,12 @@ def view(st, local_games=None, memory=None, running=True):
             building.append({"label": label_key(g, j), "name": str(j.get("name") or j.get("mod") or "?"), "pct": pct,
                              "eta_s": eta if isinstance(eta, (int, float)) and eta >= 0 else -1})
         v = {"id": g.id, "name": g.name, "found": found, "root": root, "world": world_key(g), "ready": 0, "total": 0, "bytes": 0,
-             "parts": {}, "ondemand_parts": {}, "on_demand": g.on_demand, "building": building, "eta_s": -1,
+             "parts": {}, "ondemand_parts": {}, "on_demand": g.on_demand, "building": building, "eta_s": -1, "hold": "",
              "last": (memory or {}).get(g.id), "error": "", "failed_n": 0, "failed_items": []}
         if prog is not None:
             v.update(ready=prog["ready"], total=prog["total"], bytes=prog["bytes"], parts=prog["parts"], ondemand_parts=prog["ondemand_parts"],
-                     on_demand=prog["on_demand"], failed_n=len(prog["failed_items"]), failed_items=prog["failed_items"])
+                     on_demand=prog["on_demand"], failed_n=len(prog["failed_items"]), failed_items=prog["failed_items"],
+                     hold=prog["hold"])
             if prog["failed_items"]:
                 f = prog["failed_items"][-1]
                 v["error"] = "%s: %s" % (f.get("name") or "?", f.get("reason") or "?")

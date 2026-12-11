@@ -46,7 +46,10 @@ def run_sim(lang_switch):
 
     popen = mock.Mock()
     i18n.set_lang("en")
-    with mock.patch.object(gui.subprocess, "Popen", popen):
+    # Guard.acquire identifies the process via subprocess; keep the real module for that
+    # call while the restart's Popen is mocked (patching gui.subprocess.Popen is global).
+    with mock.patch.object(gui.subprocess, "Popen", popen), \
+            mock.patch.object(gui.instance_guard, "identity", return_value=[os.getpid(), "test", "now"]):
         gui.run_gui(S("en", view="simple"))
     out["argv"] = popen.call_args[0][0] if popen.called else None
     return out

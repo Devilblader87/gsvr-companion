@@ -28,7 +28,7 @@ import ut2004_assets as ua                               # noqa: E402
 import ut2004_light as lt                                # noqa: E402
 import ut2004_sm                                         # noqa: E402
 
-VERSION = "ut2004pack-10"
+VERSION = "ut2004pack-12"
 LIGHT_EDGE_M = 1.0                                         # static meshes: faces with longer edges are split before the vertex-light bake
 UU = 0.02                                                # metres per Unreal unit (pawn 44 uu radius ~ 0.88 m x 2 = 1.76 m; +-5 %)
 MAX_MESH_VERTS = 60000
@@ -518,6 +518,8 @@ class Converter:
         base = self.sm_dense[key]
         lg = self.lighter
         n = len(base["v"])
+        if n == 0:                                           # a static mesh without vertices (an empty export): nothing to light, no centre to average (was ZeroDivisionError)
+            return self.pb.add_mesh(("sm",) + key, lambda: self.sm_cache[key])
         wp = []
         for v in base["v"]:
             lp = (v[2] / UU * scale[0], v[0] / UU * scale[1], v[1] / UU * scale[2])           # Unity local metres -> UE local (x, y, z) x scale

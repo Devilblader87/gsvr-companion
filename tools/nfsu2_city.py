@@ -567,7 +567,7 @@ def track_min_gap(track, cars, steps=240):
 TILE_FAR = 250.0      # far-ring radius of a tile pack (m); the event packs use 700 m, too heavy for a streamed section
 
 
-def build_tile(root, plan, ti, out, max_px=128):
+def build_tile(root, plan, ti, out, max_px=128, catlas=False):
     """build streaming tile `ti` of the plan into a GSN1 track pack at `out` (same loader as the event packs; TRAK[6..8] = the city origin, so the
     tile is placed at Unity (0, 0, 0)). Returns the pack stats."""
     import nfsu2_pack as P
@@ -575,8 +575,8 @@ def build_tile(root, plan, ti, out, max_px=128):
     if P.REC is not None: P.REC.tile_plan(plan, ti)       # T2: tile edge indices + region plan hash
     # '<region>0000' is only build_track's pseudo spec (no race header / event route: the tile route is passed explicitly);
     # it is not a catalogue event (the event chunk starts at 4000). A 2-node cell-border spur is padded inside build_track.
-    pk = P.build_track(root, plan['region'].lower() + '0000', max_px, plan['margin'], far=TILE_FAR, route=route, origin=plan['origin'])
-    spec = 'nfsu2.city.%s.%d' % (plan['region'].lower(), ti)
+    pk = P.build_track(root, plan['region'].lower() + '0000', max_px, plan['margin'], far=TILE_FAR, route=route, origin=plan['origin'], catlas=catlas)
+    spec = 'nfsu2.tile.%s%d' % (plan['region'].lower(), ti)      # the identity the world asks for (GsvrNfsPack.LPackMatches compares the NAME line with the request spec)
     data = P.encode(pk, spec); P.decode(data)
     with open(out + '.part', 'wb') as fh: fh.write(data)
     os.replace(out + '.part', out)

@@ -308,13 +308,20 @@ def pick_keys(P, n, kmax, tol):
         return worst
     keys = [0, n - 1]
     tol2 = tol * tol
+    seg = {}                                   # (a, b) -> (worst error, first frame that has it); a segment only changes when a key splits it
     while len(keys) < kmax:
         we, wf = 0.0, None
         for a, b in zip(keys, keys[1:]):
-            for f in range(a + 1, b):
-                e = err(a, b, f)
-                if e > we:
-                    we, wf = e, f
+            s = seg.get((a, b))
+            if s is None:
+                se, sf = 0.0, None
+                for f in range(a + 1, b):
+                    e = err(a, b, f)
+                    if e > se:
+                        se, sf = e, f
+                s = seg[(a, b)] = (se, sf)
+            if s[0] > we:                      # strict: the first segment (in key order) with the maximum wins, as before
+                we, wf = s
         if wf is None or we < tol2:
             break
         keys.append(wf)

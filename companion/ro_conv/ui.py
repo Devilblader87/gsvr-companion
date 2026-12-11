@@ -263,7 +263,7 @@ def build(name, folder, out_path, progress=None, cancel=None, log=None, icons=No
     vfs = Vfs(folder)
     warns = list(vfs.errors)
     tick('ui', 0.2)
-    from .api import MAP_ORDER
+    from .api import LEGACY_MAP_ORDER as MAP_ORDER  # preserve existing roui bytes/revision; expansion needs a separate atlas
     secs = ui_sections(vfs, warns, icons, MAP_ORDER, folder)
     if not secs:
         raise BuildError('no interface pieces in the client data')

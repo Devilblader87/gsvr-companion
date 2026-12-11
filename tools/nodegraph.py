@@ -54,6 +54,8 @@ import heapq, math, os, struct, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import parpool
+
 VERSION = 16                     # [obs CGraph::FLoadGraph] graph file version
 MAX_NODES = 1024                 # [obs CGraph::AllocNodes / CNodeEnt::Spawn]
 MAX_NODE_LINKS = 128             # [obs CGraph::LinkVisibleNodes]
@@ -354,72 +356,149 @@ def place_nodes(W, nodes):
         n["peek"][2] = z
 
 
-def link_visible(W, nodes, log):
-    """→ total links, or 0 when a node exceeds the link cap (the build fails)."""
-    total = 0
+NODE_ENV = "GSVR_NODE_WORKERS"     # workers for link + walk only; falls back to the navigation setting (parpool.ENV)
+NODE_POOL_MIN = 48                 # fewer nodes: a pool start (Windows: a new process per worker) costs more than it saves
+
+
+def node_workers(explicit=None, nav=None):
+    """--node-workers > env GSVR_NODE_WORKERS > --nav-workers > env GSVR_NAV_WORKERS > 1 (None = let parpool read its own env)."""
+    if explicit is not None:
+        return max(1, int(explicit))
+    env = os.environ.get(NODE_ENV, "")
+    if env.strip():
+        try:
+            return max(1, int(env))
+        except ValueError:
+            return 1
+    return nav
+
+
+def _pool_workers(workers, n_nodes):
+    """Small graphs stay in one process (same bytes either way; this is only about not paying a pool start for nothing)."""
+    return 1 if n_nodes < NODE_POOL_MIN else workers
+
+
+def link_visible(W, nodes, log, workers=None):
+    """→ total links, or 0 when a node exceeds the link cap (the build fails).
+
+    Every node's ordered pair scan is independent (World.trace only reads the map), so the nodes are traced as one
+    parallel batch and merged in node index order: link order, entity ids and the cap check stay the sequential ones."""
     N = len(nodes)
-    for i, a in enumerate(nodes):
-        a["links"] = []
-        oa = tuple(a["origin"])
-        for j, b in enumerate(nodes):
-            if i == j or (a["info"] ^ b["info"]) & 7:
-                continue
-            ob = tuple(b["origin"])
-            f, hit, ss, _al = W.trace(0, oa, ob)
-            if ss:
-                continue
-            ent = -1
-            if f < 1.0:
-                f2, hit2, _s2, _a2 = W.trace(0, ob, oa)
-                if hit < 0 or hit != hit2:
-                    continue                  # world (or two different blockers): no link
-                ent = hit
-            a["links"].append(dict(dst=j, ent=ent, info=0, weight=0.0))
-            total += 1
-            if len(a["links"]) == MAX_NODE_LINKS:
-                log(f"nodegraph: node {i} has NodeLinks > MAX_NODE_INITIAL_LINKS - graph build failed")
-                return 0
-            if total > N * MAX_NODE_LINKS:
-                log("nodegraph: TotalLinks > MAX_NODE_INITIAL_LINKS * NUMNODES - graph build failed")
-                return 0
+    pool = parpool.WorkerPool(_pool_workers(workers, N), _link_init, (W, nodes), log=log)
+    try:
+        res = pool.map(_link_one, range(N))
+    finally:
+        pool.close()
+    total = 0
+    for i, (links, tr) in enumerate(res):
+        nodes[i]["links"] = links
+        if pool.pooled:
+            W.ntrace += tr
+        total += len(links)
+        if len(links) == MAX_NODE_LINKS:
+            log(f"nodegraph: node {i} has NodeLinks > MAX_NODE_INITIAL_LINKS - graph build failed")
+            return 0
+        if total > N * MAX_NODE_LINKS:
+            log("nodegraph: TotalLinks > MAX_NODE_INITIAL_LINKS * NUMNODES - graph build failed")
+            return 0
     return total
 
 
-def validate_walks(W, nodes):
+_LINK_W = _LINK_NODES = None
+
+
+def _link_init(W, nodes):
+    global _LINK_W, _LINK_NODES
+    _LINK_W, _LINK_NODES = W, nodes
+
+
+def _link_one(i):
+    """LinkVisibleNodes for one source node (the original loop body), traced on the worker's read-only copy."""
+    W, nodes = _LINK_W, _LINK_NODES
+    a = nodes[i]
+    links = []
+    t0 = W.ntrace
+    oa = tuple(a["origin"])
+    for j, b in enumerate(nodes):
+        if i == j or (a["info"] ^ b["info"]) & 7:
+            continue
+        ob = tuple(b["origin"])
+        f, hit, ss, _al = W.trace(0, oa, ob)
+        if ss:
+            continue
+        ent = -1
+        if f < 1.0:
+            f2, hit2, _s2, _a2 = W.trace(0, ob, oa)
+            if hit < 0 or hit != hit2:
+                continue                  # world (or two different blockers): no link
+            ent = hit
+        links.append(dict(dst=j, ent=ent, info=0, weight=0.0))
+        if len(links) == MAX_NODE_LINKS:
+            break
+    return links, W.ntrace - t0
+
+
+def validate_walks(W, nodes, workers=None):
+    """Walk validation per node. Every link and hull is independent (W.walk only reads the map); one parallel batch
+    gives the same per-node surviving links / order / hull bits as the sequential loop."""
+    pool = parpool.WorkerPool(_pool_workers(workers, len(nodes)), _walk_init, (W, nodes))
+    try:
+        res = pool.map(_walk_one, range(len(nodes)))
+    finally:
+        pool.close()
     rejected = 0
-    for n in nodes:
-        src = tuple(n["origin"])
-        water = bool(n["info"] & NODE_WATER)
-        keep = []
-        for L in n["links"]:
-            d = nodes[L["dst"]]
-            dst = tuple(d["origin"])
-            info = 0xF
-            skip = False
-            for h in range(3):
-                if skip and h in (1, 2):
-                    continue
-                if not W.walk(src, dst, WALK_HULLS[h], water):
-                    if h == 0:
-                        info &= ~7; skip = True
-                    elif h == 1:
-                        info &= ~6; skip = True
-                    else:
-                        info &= ~4
-            a = (src[0], src[1], src[2] + 32.0)
-            pk = d["peek"]
-            b = (pk[0], pk[1], pk[2] + 32.0)
-            f, _h, ss, _al = W.trace(2, a, b)
-            if ss or f < 1.0:
-                info &= ~8
-            L["info"] = info
-            if info:
-                keep.append(L)
-            else:
-                rejected += 1
-        # the game copies the last link over a rejected one; the surviving order is the same set, so keep order
-        n["links"] = swap_remove_order(n["links"], keep)
+    for i, (keep, rej, tr) in enumerate(res):
+        nodes[i]["links"] = keep
+        if pool.pooled:
+            W.ntrace += tr
+        rejected += rej
     return rejected
+
+
+_WALK_W = _WALK_NODES = None
+
+
+def _walk_init(W, nodes):
+    global _WALK_W, _WALK_NODES
+    _WALK_W, _WALK_NODES = W, nodes
+
+
+def _walk_one(idx):
+    W, nodes = _WALK_W, _WALK_NODES
+    n = nodes[idx]
+    src = tuple(n["origin"])
+    water = bool(n["info"] & NODE_WATER)
+    keep = []
+    rejected = 0
+    t0 = W.ntrace
+    for L in n["links"]:
+        d = nodes[L["dst"]]
+        dst = tuple(d["origin"])
+        info = 0xF
+        skip = False
+        for h in range(3):
+            if skip and h in (1, 2):
+                continue
+            if not W.walk(src, dst, WALK_HULLS[h], water):
+                if h == 0:
+                    info &= ~7; skip = True
+                elif h == 1:
+                    info &= ~6; skip = True
+                else:
+                    info &= ~4
+        a = (src[0], src[1], src[2] + 32.0)
+        pk = d["peek"]
+        b = (pk[0], pk[1], pk[2] + 32.0)
+        f, _h, ss, _al = W.trace(2, a, b)
+        if ss or f < 1.0:
+            info &= ~8
+        L["info"] = info
+        if info:
+            keep.append(L)
+        else:
+            rejected += 1
+    # the game copies the last link over a rejected one; the surviving order is the same set, so keep order
+    return swap_remove_order(n["links"], keep), rejected, W.ntrace - t0
 
 
 def swap_remove_order(links, keep):
@@ -651,8 +730,9 @@ def route_table(nodes, hull, cap, ent_cls):
     return bytes(out)
 
 
-def build(path=None, C=None, log=print):
-    """Map → graph dict (nodes, links, tables, slots) or None (no nodes / failed build)."""
+def build(path=None, C=None, log=print, workers=None):
+    """Map → graph dict (nodes, links, tables, slots) or None (no nodes / failed build).
+    workers > 1 parallelises LinkVisibleNodes and the walk validation (deterministic batches, same bytes)."""
     import navgen
     t0 = time.time()
     if C is None:
@@ -662,12 +742,12 @@ def build(path=None, C=None, log=print):
         return None
     W = World(C)
     place_nodes(W, nodes)
-    total = link_visible(W, nodes, log)
+    total = link_visible(W, nodes, log, workers)
     if total == 0:
         log(f"nodegraph: {len(nodes)} nodes, no links - no graph")
         return None
     t1 = time.time()
-    walk_rej = validate_walks(W, nodes)
+    walk_rej = validate_walks(W, nodes, workers)
     t2 = time.time()
     inline_rej = reject_inline(nodes)
     nodes, _new = sort_nodes(nodes)
@@ -958,6 +1038,7 @@ def main():
     ap.add_argument("--out", help="write the raw NODG section")
     ap.add_argument("--probe", help="write harness expectations (node origins, paths, path lengths)")
     ap.add_argument("--nod", action="store_true", help="use the game's maps/graphs/<map>.nod when it matches")
+    ap.add_argument("--workers", type=int, help="trace/link/walk processes (default: GSVR_NAV_WORKERS or 1)")
     a = ap.parse_args()
     g = None
     if a.nod:
@@ -966,7 +1047,7 @@ def main():
         nod = find_nod(a.bsp)
         g = load_nod(nod, C.ents) if nod else None
     if g is None:
-        g = build(a.bsp)
+        g = build(a.bsp, workers=a.workers)
     if g is None:
         print("no graph")
         return 1

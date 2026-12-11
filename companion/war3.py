@@ -17,6 +17,9 @@ are matched by content, not by name: key "sha-<first 16 hex of the SHA-256>" —
 hash (+ display name + a link to the original page). The hashes are cached (path, size, mtime) in
 <cache dir>/war3_fan_sha.json; a fan map is converted with the newest install as the game data.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import hashlib, json, os, sys
 
 import runtime, steam
@@ -333,7 +336,7 @@ def build_index(own, fan_dirs=None, cache_dir=None):
                     skipped += 1                     # CASC name without a safe key: not servable
                 continue                             # MPQ ("Wintermaul V1.51.w3x"): the Maps scan indexes it by content
             if inst["kind"] == "mpq":
-                size = os.path.getsize(path) if os.path.isfile(path) else 0
+                size = cacheguard.size(path) if os.path.isfile(path) else 0
                 d = os.path.relpath(os.path.dirname(path), inst["root"]).replace("\\", "/")
                 claimed.add(_norm(path))
             else:                                    # CASC: the folder below maps\ like the game's list
@@ -510,11 +513,13 @@ def previews(index_entry, cache_dir=None, log=print):
     pre = os.path.join(index_entry.get("game_root") or "", "war3__previews.bin")
     if all(m.get("dir") == "prebuilt" for k, m in maps.items() if k != "__glue") and os.path.isfile(pre):
         return pre
+    source = cacheguard.fingerprint(index_entry.get("game_root"))
     h = hashlib.sha1()
     for k in sorted(maps):
         h.update(("%s|%s|%s\n" % (k, maps[k].get("path"), maps[k].get("size"))).encode("utf-8"))
     out = os.path.join(cache_dir or ".", "war3-previews-%s.bin" % h.hexdigest()[:16])
     if os.path.isfile(out):
+        cacheguard.protect(out, source)
         return out
     mod = _info_mod()
     ent_roots = {m.get("root") for m in maps.values() if m.get("root")}
@@ -542,6 +547,7 @@ def previews(index_entry, cache_dir=None, log=print):
     with open(out + ".tmp", "wb") as fh:
         fh.write(data)
     os.replace(out + ".tmp", out)
+    cacheguard.protect(out, source)
     return out
 
 

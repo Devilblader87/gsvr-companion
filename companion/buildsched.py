@@ -9,24 +9,30 @@ Priorities (what a job is, set by the producer with scope(kind, game); the effec
              A NEWER live request supersedes an older one: the older job is paused (process jobs) or asked to stop at its next checkpoint
              (in-process jobs, attach_inproc + checkpoint), so a live request never waits behind a stale one.
   P2 "hint"  what the current world needs next: next=, warm=1 models (next music track), nfstrack=, hub portal prewarm=.
-  P3 "bg" of the game being played (the remaining packs), throttled: not while play=1, a pause between two jobs while VRChat is busy.
+  P3 "bg" of the selected game (the remaining packs): no new start while its world is active or a live request is queued;
+             otherwise throttled with a pause between jobs while VRChat is busy.
   P4 "bg" of any OTHER game: only when idle (VRChat not running, or the player is in the hub) and only for games the player owns,
              most / last played game first.
-Worker limit (comp-parallel, 2026-12-04): while VRChat is NOT running and the PC is idle, several converter subprocesses may run at once:
-  workers = max(1, min(cpu_count - 2, free_RAM_GB / 1.5, 6))
-While VRChat runs (outside the hub), a play= heartbeat is valid, RAM is low / unknown or CPU is unknown: 1 worker (the old
-behaviour). The limit is re-read every 30 s (WorkerRule) and it is an ADMISSION limit: when it falls, running converters finish, no new
-job starts above it. A P1 job may still pause worse jobs while it is the one that is waited for (as before).
+Worker limit (comp-parallel, 2026-12-04; comp-pool 2026-12-07): while VRChat is NOT running and the PC is idle, every
+background build of every game (pre-convert plan, NFS garage / tracks / tiles) shares one pool:
+   workers = min(scheduler worker rule, BG_WORKERS_MAX = 4)      (1 while a VR world / play= runs, 2 under 16 GB RAM)
+The worker rule itself is max(1, min(cpu_count - 2, free_RAM_GB / 1.5, 6)). While VRChat runs (outside the hub), a play=
+heartbeat is valid, RAM is low / unknown or CPU is unknown: 1 worker (the old behaviour). The limit is re-read every 30 s
+(WorkerRule) and it is an ADMISSION limit: when it falls, running converters finish, no new job starts above it. A P1 job may
+still pause worse jobs while it is the one that is waited for (as before).
 The per-child memory cap (runtime.limit_child_memory) stays where it was: buildprog.run applies it to every child.
 
 World changes (live-progress, 2026-12-05): set_world() is called when the VRChat world changes. Jobs of the PREVIOUS world are demoted to
 background and paused (process: SIGSTOP / NtSuspendProcess; in-process converter: it stops at its next checkpoint()), so the current
 world's live request gets the single converter slot while VRChat runs. The demoted build resumes later - nothing is lost. An in-process
-converter (unitygame.CompanionBuilder) registers with begin() + attach_inproc() and calls checkpoint() from its progress callback.
+converter (unitygame.CompanionBuilder) registers with begin() + attach_inproc(); its progress callback and conversion loops call checkpoint().
+Live request receipts are tracked by (kind, spec, req), before the worker takes them. After 10 s without a converter start,
+the watchdog publishes a warning in status.json sched.warnings and the decision log; cache hits / errors retire the receipt.
 
 Every decision is one log line + the last ones in status.json "sched":
   sched: P1 nfsu2.track.a4122 (live) preempts P3 ro.prt_fild05 (paused 34%)
 Stdlib only. Disabled (a pass-through) until configure() gives it an environment, so tools / tests that call buildprog.run are unchanged."""
+import convert_speed
 import contextlib, math, os, signal, subprocess, sys, threading, time
 
 P1, P2, P3, P4 = 1, 2, 3, 4
@@ -36,9 +42,12 @@ CAP_PLAYING = 1
 MAX_WORKERS = 6             # never more converter subprocesses than this, whatever the CPU / RAM say
 CPU_RESERVE = 2             # leave two cores for VRChat / the companion itself
 RAM_PER_WORKER_GB = 1.5     # free RAM one converter may use (a city tile / track peaks around 0.9 GB)
+BG_WORKERS_MAX = 4          # comp-pool: the shared background pool never exceeds four builds ...
+BG_SMALL_RAM_GB = 16.0      # ... and at most two on a machine with less than 16 GB installed RAM
 WORKER_TTL_S = 30.0         # re-read cpu / free RAM / VRChat this often
 P3_GAP_S = 3.0              # throttle: pause between two P3 starts while VRChat is busy (not idle)
 POLL_S = 0.25               # a waiting begin() re-evaluates this often (idle / play state change without an event)
+LIVE_START_TIMEOUT_S = 10.0
 LOG_KEEP = 12               # last decisions kept for status.json
 
 WAITING, RUNNING, PAUSED, DONE = "waiting", "running", "paused", "done"
@@ -100,7 +109,9 @@ class Env:
     game_now() = game id of the current world (None: no world); owned(game); rank(game) = order of P4 games (lower = played more / later).
     workers() = the current worker limit (WorkerRule); the companion supplies it, a test may pin it, None = 1 (old behaviour)."""
 
-    def __init__(self, playing=None, idle=None, game_now=None, owned=None, rank=None, workers=None, world=None):
+    def __init__(self, playing=None, idle=None, game_now=None, owned=None, rank=None, workers=None, world=None, ram_total=None, speed=None, loading=None):
+        self.speed = speed
+        self.loading = loading or (lambda: False)   # callable -> the current world announced '[GSVR-LOAD] state=loading' and has not completed yet (universal convention)
         self.playing = playing or (lambda: False)
         self.idle = idle or (lambda: False)
         self.game_now = game_now or (lambda: None)
@@ -108,6 +119,7 @@ class Env:
         self.rank = rank or (lambda game: 0)
         self.workers = workers                      # callable -> current worker limit (WorkerRule in the companion); None = 1
         self.world = world or (lambda: None)        # callable -> current world key (worlds.WORLDS key; None when no allowed world)
+        self.ram_total = ram_total                  # callable -> installed RAM GB (None = hostinfo); <16 GB caps the pool at 2
 
 
 def idle_state(playing, vrchat_running, in_hub):
@@ -140,6 +152,10 @@ class ProcessProbe:
                 self.val = True
             self.at = now
         return self.val
+
+
+CAP_LOG_STEP = 2                  # a worker limit change is logged at once only when it moved by this much since the last logged value
+CAP_LOG_EVERY_S = 600.0            # ... a smaller change at most this often
 
 
 # ---- worker limit (comp-parallel) ----------------------------------------------------------------------------------------
@@ -176,11 +192,44 @@ def free_ram_gb():
         return None
 
 
+def total_ram_gb():
+    """installed RAM in GB (hostinfo; -1 / a failing read = unknown -> None)"""
+    try:
+        import hostinfo
+        mb = hostinfo.HOST.public().get("ram_total_mb")
+        mb = float(mb)
+        return mb / 1024.0 if mb >= 0 else None
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def background_worker_limit(worker_limit, total_ram=None, playing=False, vr_world=False):
+    """Size of the shared background pool: min(worker limit, BG_WORKERS_MAX = 4).
+
+    One while a VR world runs / the play= heartbeat is valid (a live request always has absolute priority), and at
+    most two on a machine under BG_SMALL_RAM_GB installed RAM. A missing / broken reading stays at the worker limit
+    (the scheduler's own conservative rule already answered 1 there)."""
+    if playing or vr_world:
+        return 1
+    try:
+        n = max(1, min(int(worker_limit), BG_WORKERS_MAX))
+    except (TypeError, ValueError):
+        return 1
+    if total_ram is not None:
+        try:
+            if float(total_ram) < BG_SMALL_RAM_GB:
+                n = min(n, 2)
+        except (TypeError, ValueError):
+            pass
+    return n
+
+
 class WorkerRule:
     """The worker limit of the scheduler, cached for `ttl` seconds (30 s by default): cpu_count, free RAM and whether VRChat runs
     are re-read on every refresh, never on every dispatch. Tests supply a fake clock + fake readings/process table."""
 
-    def __init__(self, clock=time.monotonic, ttl=WORKER_TTL_S, cpu=None, free=None, vrchat=None, max_workers=MAX_WORKERS):
+    def __init__(self, clock=time.monotonic, ttl=WORKER_TTL_S, cpu=None, free=None, vrchat=None, max_workers=MAX_WORKERS, speed=None):
+        self.speed = speed
         self.clock, self.ttl, self.max_workers = clock, ttl, max_workers
         self._cpu = cpu or cpu_count
         self._free = free or free_ram_gb
@@ -195,8 +244,19 @@ class WorkerRule:
             return default
 
     def refresh(self):
-        self.value = worker_count(self._read(self._cpu, None), self._read(self._free, None),
-                                  bool(self._read(self._vrchat, True)), self.max_workers)
+        level = None
+        if self.speed is not None:
+            try:
+                level = self.speed()
+            except Exception:                               # noqa: BLE001 - a broken settings read = the conservative answer
+                level = None
+        if convert_speed.is_level(level):
+            self.value = convert_speed.workers(level, self._read(self._cpu, None),
+                                               self._read(self._free, None), total_ram_gb())
+        else:
+            # DEFAULT / unset: beta.19 policy, including 1 while VRChat (or another game) runs.
+            self.value = worker_count(self._read(self._cpu, None), self._read(self._free, None),
+                                      bool(self._read(self._vrchat, True)), self.max_workers)
         self.at = self.clock()
         return self.value
 
@@ -251,6 +311,59 @@ class Scheduler:
         self._tls = threading.local()
         self._waitlogged = set()
         self._cap_last = None
+        self._cap_logged, self._cap_logged_at = None, None     # last LOGGED worker limit + its clock (see _cap_log_due)
+        self.requests = {}
+        self.externals = {}             # game -> converters an own-process builder (gtavc) runs outside the pool: shown in status, never admitted here
+
+    def request(self, kind, spec, req):
+        """Record receipt, before a worker can block on background work."""
+        if not self.enabled:
+            return
+        with self.cv:
+            self.requests.setdefault((kind, spec, req), {"at": self.clock(), "started": False, "warning": None})
+
+    def note_external_start(self, kind, spec_prefix):
+        """a live request is being served by an in-process / own-process builder that never takes a converter slot (gtavc): mark it started (no 10 s
+        'waiting for a converter slot' warning, no 'live request queued' hold of other games' background builds that never ends)"""
+        if not self.enabled:
+            return
+        with self.cv:
+            for (k, spec, _req), record in self.requests.items():
+                if k == kind and spec.startswith(spec_prefix):
+                    record["started"] = True
+                    record["warning"] = None
+            self.cv.notify_all()
+
+    def request_done(self, kind, spec, req):
+        with self.cv:
+            self.requests.pop((kind, spec, req), None)
+            self.cv.notify_all()
+
+    def _started(self, w):
+        if w.kind != LIVE:
+            return
+        self._log("%s starts (live)" % self._name(w))
+        identity = getattr(w, "request", None)
+        for (kind, spec, req), record in self.requests.items():
+            if (kind, spec, req) == identity:
+                record["started"] = True
+                record["warning"] = None
+
+    def _watchdog(self):
+        for (kind, spec, req), record in self.requests.items():
+            if not record["started"] and record["warning"] is None and self.clock() - record["at"] >= LIVE_START_TIMEOUT_S:
+                record["warning"] = "LIVE %s %s req=%s has not started within 10 s; waiting for a converter slot" % (kind, spec, req)
+                self._log(record["warning"])
+
+    def _background_hold(self, game):
+        with self.cv:
+            if any(not r["started"] for r in self.requests.values()):
+                return "live request queued"
+        current = self.env.game_now()
+        # Unity worlds may identify the whole engine; concrete jobs use unity.<game>.
+        if self._world_now() is not None and current is not None and (game == current or game.startswith(current + ".")):
+            return "world active"
+        return None
 
     # -- configuration
     def configure(self, env, log=None):
@@ -260,6 +373,15 @@ class Scheduler:
             if log is not None:
                 self.log_fn = log
             self.cv.notify_all()
+
+    def speed_changed(self):
+        """Resize admission immediately; already running work drains without cancellation."""
+        with self.cv:
+            if self.env is not None and self.env.speed is not None:
+                for w in self.works:
+                    if w.proc is not None and w.state != DONE:
+                        convert_speed.set_priority(w.proc, self.env.speed())
+            self.poke()
 
     def poke(self):
         """the player state changed (play=, world): re-evaluate now"""
@@ -318,7 +440,9 @@ class Scheduler:
             return
         with self.cv:
             w.coop = threading.Event()
-            w.coop.set()
+            if w.state != PAUSED:
+                w.coop.set()
+            self._started(w)
             if pauser is not None:
                 w.coop_pauser = pauser
             self._dispatch()
@@ -340,13 +464,16 @@ class Scheduler:
 
     # -- labels (thread local, like buildprog.cancel_scope)
     @contextlib.contextmanager
-    def scope(self, kind, game=None):
+    def scope(self, kind, game=None, request=None):
+        previous_request = getattr(self._tls, "request", None)
+        self._tls.request = request
         prev = getattr(self._tls, "label", None)
         self._tls.label = (kind, game)
         try:
             yield
         finally:
             self._tls.label = prev
+            self._tls.request = previous_request
 
     def label(self):
         return getattr(self._tls, "label", None) or (LIVE, None)
@@ -366,25 +493,67 @@ class Scheduler:
         env = self.env
         if p <= P2:
             return True
+        if start and self._background_hold(w.game):
+            return False
         if env.playing():
             return False
         if p == P3:
             if start and not env.idle() and now - self.last_p3_end < P3_GAP_S:
                 return False
             return True
+        if env.game_now() == "gtavc":                                           # the GTA VC world is current: other games' pre-converts stay paused (its tiles need the slot)
+            return False
         return bool(env.idle()) and bool(env.owned(w.game))                      # P4
 
     def cap(self):
-        """current admission limit: 1 while playing / not idle; otherwise the worker rule (default 1 when the env has none)"""
+        """current admission limit of the shared pool: 1 while a VR world runs / playing / not idle; otherwise the
+        background pool size = min(scheduler worker limit, 4), 2 on a machine under 16 GB RAM."""
         env = self.env
+        if env is not None and not env.playing() and getattr(env, "loading", lambda: False)():
+            return max(CAP_PLAYING, min(8, (os.cpu_count() or 4) - 2))     # the current world is loading (universal '[GSVR-LOAD]' convention): converters may use the PC
         if env is None or env.playing() or not env.idle():
             return CAP_PLAYING
         if env.workers is None:
             return CAP_PLAYING
         try:
-            return max(CAP_PLAYING, int(env.workers()))
+            workers = env.workers()
         except Exception:                                   # noqa: BLE001 - a broken probe = the conservative single worker
             return CAP_PLAYING
+        ram = None
+        if getattr(env, "ram_total", None) is not None:
+            try:
+                ram = env.ram_total()
+            except Exception:                               # noqa: BLE001
+                ram = None
+        if ram is None:
+            ram = total_ram_gb()
+        level = None
+        if env.speed is not None:
+            try:
+                level = env.speed()
+            except Exception:                               # noqa: BLE001 - a broken settings read = the conservative single worker
+                level = None
+        if convert_speed.is_level(level):
+            return max(1, int(workers))
+        return background_worker_limit(workers, ram)
+
+    def background_headroom(self):
+        """free slots of the shared background pool right now: cap minus every admitted job (running / a waiting job that
+        may start now). The pre-convert worker and the NFS garage / track / tile managers all start through begin(), so
+        they share this one number. None when the scheduler is disabled (the caller then uses its own worker count)."""
+        if not self.enabled or self.env is None:
+            return None
+        with self.cv:
+            if self.env.playing():
+                return 0
+            now = self.clock()
+            used = 0
+            for w in self.works:
+                if w.state == RUNNING:
+                    used += 1
+                elif w.state == WAITING and self._eligible(w, now, True):
+                    used += 1                      # it will take the next slot before a new job
+            return max(0, self.cap() - used)
 
     def _key(self, w):
         p = self.prio(w)
@@ -438,15 +607,25 @@ class Scheduler:
         w.paused_at = None
         w.state = RUNNING
 
+    def _cap_log_due(self, cap, now):
+        """log a worker limit change only when it moved by CAP_LOG_STEP or more since the last LOGGED value, or (smaller moves) at most once per
+        CAP_LOG_EVERY_S - the limit itself is untouched (11 <-> 12 flapping every 30-60 s no longer fills the log)"""
+        if self._cap_logged is None or abs(cap - self._cap_logged) >= CAP_LOG_STEP:
+            return True
+        if cap == self._cap_logged:
+            return False                                        # flapped back to the logged value: nothing new to say
+        return now - self._cap_logged_at >= CAP_LOG_EVERY_S
+
     def _dispatch(self):
         """caller holds cv. Idempotent: pauses what must not run, admits / resumes what may, preempts worse jobs."""
         if not self.enabled or self.env is None:
             return
         now = self.clock()
+        self._watchdog()
         active = lambda: [x for x in self.works if x.state == RUNNING]            # noqa: E731
         # 1. running background work that is not allowed now (play=1, left idle, game no longer owned) -> pause
         for w in list(active()):
-            if w.proc is not None and not self._eligible(w, now, False):
+            if (w.proc is not None or w.coop is not None) and not self._eligible(w, now, False):
                 why = "play=1" if self.env.playing() else "not idle"
                 if self._pause(w, None, now):
                     self._log("%s (paused %s: %s)" % (self._name(w), w.pct_text(), why))
@@ -455,7 +634,9 @@ class Scheduler:
         #    starts nothing above the new limit.
         cap = self.cap()
         if cap != self._cap_last:
-            self._log("worker limit %d%s" % (cap, "" if self._cap_last is None else " (was %d)" % self._cap_last))
+            if self._cap_log_due(cap, now):
+                self._log("worker limit %d%s" % (cap, "" if self._cap_logged is None else " (was %d)" % self._cap_logged))
+                self._cap_logged, self._cap_logged_at = cap, now
             self._cap_last = cap
         if any((x.proc is not None or x.coop is not None) and self.prio(x) == P1 for x in active()):
             while True:
@@ -518,6 +699,7 @@ class Scheduler:
             self.seq += 1
             w = Work(wid, game or lg or game_id(wid), kind, self.seq, pct_fn, cancel_check,
                      world if world is not None else self._world_now())
+            w.request = getattr(self._tls, "request", None)
             self.works.append(w)
             if kind == LIVE:
                 w.state, w.t_start = RUNNING, self.clock()
@@ -541,6 +723,9 @@ class Scheduler:
             return
         with self.cv:
             w.proc = proc
+            self._started(w)
+            if self.env is not None and self.env.speed is not None:
+                convert_speed.set_priority(proc, self.env.speed())
             self._dispatch()
 
     def finish(self, w):
@@ -573,15 +758,20 @@ class Scheduler:
         return w is not None and w.state == PAUSED
 
     # -- a live request for work that is already queued / running as background: it becomes that priority
-    def boost(self, match, kind=LIVE):
+    def boost(self, match, kind=LIVE, request=None):
         """the world asks for exactly the pack a background job builds (wait_same): that job takes the priority of the request. -> count"""
         n = 0
+        request = request or getattr(self._tls, "request", None)
         with self.cv:
             for w in self.works:
                 if w.id == match or w.id.startswith(match + "."):
+                    if request is not None:
+                        w.request = request
                     if (kind == LIVE and w.kind != LIVE) or (kind == HINT and w.kind == BG):
                         w.kind = kind
                         n += 1
+                    if request is not None and (w.proc is not None or w.coop is not None):
+                        self._started(w)
             if n:
                 self._log("P%d %s boosted (%s request for the pack it builds)" % (P1 if kind == LIVE else P2, match, KIND_NAMES[kind]))
                 self._dispatch()
@@ -596,7 +786,16 @@ class Scheduler:
         env = self.env
         if env.playing():
             return "play"
+        if kind in (LIVE, HINT):
+            return None
+        reason = self._background_hold(game)
+        if reason:
+            return reason
         gn = env.game_now()
+        if gn is not None and game != gn and getattr(env, "loading", lambda: False)():
+            return "loading"                                     # universal: while the current world loads, other games' background builds wait
+        if gn == "gtavc" and game != "gtavc":
+            return "world"                                       # the GTA VC world is current: other games' background builds (also the NFSU2 managers) wait
         if gn is not None and game == gn:
             return None                                          # P3: the game being played
         if not env.owned(game):
@@ -614,6 +813,41 @@ class Scheduler:
             return len([w for w in self.works if w.state == RUNNING]) < self.cap()
 
     # -- status
+    EXTERNAL_TTL_S = 30.0
+
+    def set_external(self, game, running, queued=0, done=0, total=0):
+        """an own-process builder (gtavc) reports its converter processes so status.json tells the truth about what runs; a report older than
+        EXTERNAL_TTL_S (a builder that died without clearing) disappears by itself. running = 0 clears the row."""
+        with self.cv:
+            if running or queued:
+                self.externals[game] = {"running": int(running), "queued": int(queued), "done": int(done), "total": int(total), "t": self.clock()}
+            else:
+                self.externals.pop(game, None)
+
+    def summary(self):
+        """what converts RIGHT NOW (status.json sched.by_game / running_n / external): jobs of the pool by game + the external builders.
+        running = a converter process is alive and not paused; starting = admitted, the converter has not started (cache check)."""
+        with self.cv:
+            by = {}
+            for w in self.works:
+                row = by.setdefault(w.game or "?", {"running": 0, "starting": 0, "paused": 0, "waiting": 0})
+                if w.state == RUNNING:
+                    row["running" if (w.proc is not None or w.coop is not None) else "starting"] += 1
+                elif w.state == PAUSED:
+                    row["paused"] += 1
+                elif w.state == WAITING:
+                    row["waiting"] += 1
+            now = self.clock()
+            for g in [g for g, e in self.externals.items() if now - e["t"] > self.EXTERNAL_TTL_S]:
+                del self.externals[g]
+            ext = {g: {k: v for k, v in e.items() if k != "t"} for g, e in self.externals.items()}
+            for g, e in ext.items():
+                row = by.setdefault(g, {"running": 0, "starting": 0, "paused": 0, "waiting": 0})
+                row["running"] += e["running"]
+                row["waiting"] += e["queued"]
+            tot = lambda k: sum(r[k] for r in by.values())                  # noqa: E731
+            return {"by_game": by, "external": ext, "running_n": tot("running"), "waiting_n": tot("waiting"), "paused_n": tot("paused")}
+
     def status(self):
         with self.cv:
             env = self.env
@@ -621,9 +855,23 @@ class Scheduler:
             if not self.enabled or env is None:
                 return {"enabled": False}
             cap = self.cap()
-            return {"enabled": True, "mode": "idle" if env.idle() else ("playing" if env.playing() else "busy"), "cap": cap,
-                    "workers": cap, "world": self.world, "running": rows(RUNNING), "paused": rows(PAUSED), "waiting": rows(WAITING),
-                    "last": list(self.decisions[-LOG_KEEP:])}
+            out = {"enabled": True, "mode": "idle" if env.idle() else ("playing" if env.playing() else "busy"), "cap": cap,
+                   "conversion_speed": env.speed() if env.speed else convert_speed.DEFAULT,
+                   "workers": cap, "world": self.world, "running": rows(RUNNING), "paused": rows(PAUSED), "waiting": rows(WAITING),
+                   "last": list(self.decisions[-LOG_KEEP:]),
+                   "warnings": [r["warning"] for r in self.requests.values() if r["warning"]]}
+            out.update(self.summary())
+            hold = {}
+            for g, r in out["by_game"].items():                              # why a game's queue does not run (idle / world / play / loading ...)
+                if r["waiting"] and not r["running"]:
+                    try:
+                        why = self.hold_reason(g)
+                    except Exception:                                       # noqa: BLE001 - cosmetic
+                        why = None
+                    if why:
+                        hold[g] = why
+            out["hold"] = hold
+            return out
 
 
 SCHED = Scheduler()

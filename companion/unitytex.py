@@ -7,7 +7,12 @@ each level ceil(w/4) x ceil(h/4) blocks of 8 (DXT1) / 16 (DXT5) bytes.
 Vectorised numpy bounding-box encoder (inset box + diagonal choice, 4-colour mode only). Quality is below a squish-style cluster fit but about
 4x to 8x smaller than RGBA32 and fast enough for 2048 px textures (about 0.3 s per level). If the optional `etcpak` module is installed it is used instead.
 """
+from buildcheckpoint import checkpoint
 import struct
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+DXT_WORKERS = min(4, os.cpu_count() or 1)
 
 FMT_RGBA32, FMT_DXT1, FMT_DXT5 = 0, 1, 2
 BLOCK_BYTES = {FMT_DXT1: 8, FMT_DXT5: 16}
@@ -27,6 +32,7 @@ def tex_bytes(w, h, mips, fmt=FMT_RGBA32):
     """byte size of a mip chain in format fmt (fmt 0 = the v1 RGBA32 size)."""
     t = 0
     for _ in range(mips):
+        checkpoint()
         t += level_bytes(w, h, fmt)
         w, h = max(1, w // 2), max(1, h // 2)
     return t
@@ -113,16 +119,31 @@ def encode_level(rgba, w, h, fmt):
     """one RGBA32 level (bottom-up rows) -> DXT bytes."""
     import numpy as np
     blk = _blocks(np, rgba, w, h)
-    out = []
     step = 32768
-    for s in range(0, blk.shape[0], step):
-        part = blk[s:s + step]
+
+    def encode(part):
         col = _color_blocks(np, part).astype("<u8")
         if fmt == FMT_DXT5:
             al = _alpha_blocks(np, part).astype("<u8")
-            out.append(np.stack([al, col], axis=1).tobytes())
-        else:
-            out.append(col.tobytes())
+            return np.stack([al, col], axis=1).tobytes()
+        return col.tobytes()
+
+    out = []
+    if blk.shape[0] <= step or DXT_WORKERS <= 1:
+        for start in range(0, blk.shape[0], step):
+            checkpoint()
+            out.append(encode(blk[start:start + step]))
+    else:
+        # Bounded batches keep the scheduler checkpoint on the owning thread.
+        # NumPy releases the GIL; workers never acquire extra converter slots.
+        with ThreadPoolExecutor(max_workers=DXT_WORKERS, thread_name_prefix="unity-dxt") as pool:
+            for start in range(0, blk.shape[0], step * DXT_WORKERS):
+                checkpoint()
+                futures = [pool.submit(encode, blk[s:s + step])
+                           for s in range(start, min(start + step * DXT_WORKERS, blk.shape[0]), step)]
+                for future in futures:
+                    checkpoint()
+                    out.append(future.result())
     return b"".join(out)
 
 
@@ -132,6 +153,7 @@ def encode_chain(data, w, h, mips, fmt):
         return bytes(data)
     out, off = [], 0
     for _ in range(mips):
+        checkpoint()
         n = w * h * 4
         out.append(encode_level(bytes(data[off:off + n]), w, h, fmt))
         off += n

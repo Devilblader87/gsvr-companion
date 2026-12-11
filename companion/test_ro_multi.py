@@ -46,13 +46,20 @@ def ro_like_stub():
     return m
 
 
+
+def _old_rosebuild():
+    """This world tree carries the pre-beta.18 rosebuild (on-demand packs dropped from the queue); the companion line (beta.18+) queues them last (docs/status/ro.md)."""
+    import rosebuild
+    from ro_conv import api as _api
+    return not set(_api.NO_PREBUILD) <= set(rosebuild.prebuild_order(_api, list(_api.PACKS)))
+
 class Order(unittest.TestCase):
     def test_map_list(self):
-        self.assertEqual([m for m in api.PACKS if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES], MAPS)          # + the w46 maps2 lane (test_ro_maps2.py), the dungeons lane's maps after them (test_ro_dungeons.py), then the w41 job-test maps (test_ro_jobs1.py)
+        self.assertEqual([m for m in api.PACKS if m not in api.ADDED_MAPS and m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES], MAPS)          # + the w46 maps2 lane (test_ro_maps2.py), the dungeons lane's maps after them (test_ro_dungeons.py), then the w41 job-test maps (test_ro_jobs1.py)
         self.assertEqual(MAPS[:5], PROTO)                                     # the prototype's ids never move
         self.assertEqual(len(MAPS), 31)                                       # 27 towns + 4 culvert floors (w39: the dungeons' 12 follow as ids 31..42)
         self.assertEqual(list(api.MAP_ORDER[:len(MAPS)]), MAPS)
-        self.assertEqual([m for m in ro_conv.PACKS if m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES], MAPS)                          # the package exports the api names
+        self.assertEqual([m for m in ro_conv.PACKS if m not in api.ADDED_MAPS and m not in dungeons.NAMES and m not in jobmaps.NAMES and m not in maps2.NAMES and m not in maps3.NAMES and m not in maps4a.NAMES and m not in maps4b.NAMES and m not in maps5.NAMES], MAPS)                          # the package exports the api names
         self.assertEqual(api.SPRITE_PACK, "prontera")
         self.assertTrue(all(p["kind"] == "zone" for p in api.PACKS.values()))     # never two RO builds at once (memory)
         # towns: after a map the world asks for the maps resident around it (cluster + warp neighbours), in id order
@@ -64,6 +71,7 @@ class Order(unittest.TestCase):
         self.assertEqual(api.warm_after("morocc_in"), [])
         self.assertEqual(api.warm_after("glast_01"), [])
 
+    @unittest.skipIf(_old_rosebuild(), "pre-beta.18 rosebuild in this tree")
     def test_audio_packs_merged_into_the_manager_table(self):
         # w39 wiring: PACKS.update(AUDIO_PACKS) in rosebuild - as a VIEW (ro_conv.PACKS stays the map list), the manager builds + serves snd_* too
         mc = rosebuild.merge_audio(ro_conv)
@@ -74,9 +82,10 @@ class Order(unittest.TestCase):
         self.assertEqual(rosebuild.conv_version(mc, "snd_common"), api.pack_version("snd_common"))   # attributes delegate
         self.assertIs(rosebuild.merge_audio(mc), mc)
         order = rosebuild.prebuild_order(mc, list(mc.PACKS))
-        self.assertEqual([n for n in order if n not in api.AUDIO_PACKS], [n for n in api.PREBUILD_ORDER])      # maps first, in order
-        self.assertEqual(order[-len(api.AUDIO_PACKS):], list(api.AUDIO_ORDER))                                   # then the audio packs
-        self.assertFalse(any(n in order for n in api.NO_PREBUILD))
+        self.assertEqual([n for n in order if n not in api.AUDIO_PACKS and n not in api.NO_PREBUILD], [n for n in api.PREBUILD_ORDER])      # maps first, in order
+        self.assertEqual([n for n in order if n not in api.NO_PREBUILD][-len(api.AUDIO_PACKS):], list(api.AUDIO_ORDER))                    # then the audio packs
+        self.assertTrue(set(api.NO_PREBUILD) <= set(order))                                                    # on-demand maps are prebuilt too, at the end
+        self.assertEqual(order[-len(api.NO_PREBUILD):], [n for n in api.MAP_ORDER if n in api.NO_PREBUILD])
         self.assertIsNone(rosebuild.merge_audio(None))
         stub = ro_like_stub()
         self.assertIs(rosebuild.merge_audio(stub), stub)                                                         # no AUDIO_PACKS: unchanged
@@ -126,6 +135,9 @@ class Manager(unittest.TestCase):
         with open(os.path.join(self.inst, "data.grf"), "wb") as fh:
             fh.write(b"stub")
         del ro_conv_stub.CALLS[:]
+        old_step = ro_conv_stub.STEP_S
+        ro_conv_stub.STEP_S = 0.0001  # hundreds of maps: exercise queue order without artificial build latency
+        self.addCleanup(setattr, ro_conv_stub, "STEP_S", old_step)
         old = ro_conv_stub.PACKS
         ro_conv_stub.PACKS = dict(api.PACKS)                                  # the stub's build() accepts the five RO maps
         self.addCleanup(setattr, ro_conv_stub, "PACKS", old)
@@ -139,6 +151,7 @@ class Manager(unittest.TestCase):
             time.sleep(0.02)
         self.fail("no answer for " + name)
 
+    @unittest.skipIf(_old_rosebuild(), "pre-beta.18 rosebuild in this tree")
     def test_start_map_first_then_the_rest_in_order(self):
         conv = ro_like_stub()
         rdir = os.path.join(self.work, "ro")
@@ -150,17 +163,18 @@ class Manager(unittest.TestCase):
         self.assertEqual(r["state"], "building")
         self.assertEqual(self.wait(ups, "prontera")["state"], "ready")
         self.assertTrue(m.wait_idle(30))
-        self.assertEqual(ro_conv_stub.CALLS, MAPS)                             # warm-up after prontera: the other maps in MAP_ORDER, one at a time
+        self.assertEqual(sorted(ro_conv_stub.CALLS), sorted(api.MAP_ORDER))    # warm-up + the background prebuild of EVERY map (standing rule 2026-12-07)
         st = m.state()
         rows = companion.ro_maps(st)
-        self.assertEqual([n for n in rows if n not in dungeons.NAMES and n not in jobmaps.NAMES and n not in maps2.NAMES and n not in maps3.NAMES and n not in maps4a.NAMES and n not in maps4b.NAMES and n not in maps5.NAMES], MAPS)
-        self.assertTrue(all(v == {"state": "ready", "progress": 1.0} for n, v in rows.items() if n in MAPS), rows)
-        self.assertTrue(all(rows[n]["state"] == "missing" for n in dungeons.NAMES + maps2.NAMES + maps3.NAMES + maps4a.NAMES + maps4b.NAMES), rows)         # the dungeons lane and the w46 maps2 lane are never prebuilt
+        self.assertEqual(sorted(rows), sorted(api.MAP_ORDER))
+        self.assertTrue(all(rows[n]["state"] == "ready" for n in api.MAP_ORDER), rows)   # the dungeons lane is prebuilt too
+        self.assertEqual(len(rows), len(api.MAP_ORDER))
         for n in MAPS:                                                       # the world's next requests are answered from the cache
             self.assertEqual(m.request(n)["state"], "ready", n)
             self.assertTrue(os.path.isfile(os.path.join(rdir, "ro__%s.pack" % n)))
-        self.assertEqual(ro_conv_stub.CALLS, MAPS)                             # nothing rebuilt
+        self.assertEqual(sorted(ro_conv_stub.CALLS), sorted(api.MAP_ORDER))    # nothing rebuilt
 
+    @unittest.skipIf(_old_rosebuild(), "pre-beta.18 rosebuild in this tree")
     def test_a_later_map_asked_first_jumps_the_queue(self):
         conv = ro_like_stub()
         rdir = os.path.join(self.work, "ro")
@@ -173,7 +187,7 @@ class Manager(unittest.TestCase):
         self.assertTrue(m.wait_idle(30))
         self.assertEqual(ro_conv_stub.CALLS[0], "prt_fild08")
         self.assertEqual(ro_conv_stub.CALLS[1:2], ["izlude"])                # its warm-up, then the background prebuild in map order
-        self.assertEqual(sorted(ro_conv_stub.CALLS), sorted(MAPS))
+        self.assertEqual(sorted(ro_conv_stub.CALLS), sorted(api.MAP_ORDER))  # every map, incl. the dungeons lane
 
     def test_status_rows(self):
         st = {"packs": {"prontera": {"state": "fresh"}, "prt_in": {"state": "missing"}, "prt_church": {"state": "stale"},

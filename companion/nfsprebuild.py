@@ -43,7 +43,7 @@ def plan(entry):
         cars.insert(0, FIRST)
     items = []
     for c in cars:
-        items += [("car", c), ("tune", c)]
+        items += [it for it in nfsu2.car_jobs(entry) if it[1] == c]
     return items
 
 
@@ -80,6 +80,7 @@ class Prebuilder:
         self.clock = clock
         self.cond = threading.Condition()
         self.done, self.failed = {}, {}
+        self.skipped = {}
         self.stale = set()                          # comp-conv: items that had a pack of an older converter version
         self.stale_for = None                       # converter version stale_items ran for
         self.total = 0
@@ -117,6 +118,7 @@ class Prebuilder:
             return {"enabled": self.enabled, "ready": ready, "total": total, "bytes": int(sum(self.done.values())),
                     "current": (mod_of(cur) if cur else None), "paused": self.paused, "failed": failed,
                     "done": done, "state": state, "stalled_s": stalled,
+                    "skipped": {mod_of(k): v for k, v in self.skipped.items()},
                     "stale": len([k for k in self.stale if k not in self.done])}
 
     def preempt(self, mod):
@@ -182,10 +184,10 @@ class Prebuilder:
                 self.stale |= found
         now = self.clock()
         with self.cond:
-            self.total = len(items)
+            self.total = len([it for it in items if it not in self.skipped])
             for k in [k for k in self.done if k not in items]:
                 del self.done[k]
-            todo = [it for it in items if it not in self.done and (it not in self.failed or now - self.failed[it][0] >= FAIL_RETRY_S)]
+            todo = [it for it in items if it not in self.done and it not in self.skipped and (it not in self.failed or now - self.failed[it][0] >= FAIL_RETRY_S)]
         if not todo:
             with self.cond:
                 self.paused = None
@@ -208,6 +210,13 @@ class Prebuilder:
             if not r.get("cached"):
                 self.log(f"nfsu2 pre-build: {mod_of(it)} ready ({r.get('size')} bytes in {r.get('seconds')} s), {len(self.done)} of {self.total}")
             return "cached" if r.get("cached") else "built"
+        except buildprog.NotApplicable as ex:
+            with self.cond:
+                self.skipped[it] = str(ex)
+                self.failed.pop(it, None)
+                self.total = len([x for x in items if x not in self.skipped])
+            self.log(f"nfsu2 pre-build: {mod_of(it)} not applicable: {ex}")
+            return "skipped"
         except buildprog.Cancelled:
             return "preempted"
         except Exception as ex:                     # noqa: BLE001 - one broken pack must not stop the others
@@ -227,7 +236,7 @@ class Prebuilder:
             if r == "preempted":
                 stop.wait(IDLE_S)
                 continue
-            if r in ("built", "cached", "failed"):
+            if r in ("built", "cached", "failed", "skipped"):
                 if not logged:
                     logged = True
                     self.log(f"nfsu2 pre-build: {self.total} garage packs in the background (one at a time, paused in other worlds)")

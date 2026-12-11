@@ -91,6 +91,24 @@ class T(unittest.TestCase):
         self.assertEqual(r, [dict(name="Ann", mesh="HumanFemaleA.MercFemaleC", body="PlayerSkins.A", face="PlayerSkins.B", botuse="1")])
 
 
+class TestWeaponPivot(unittest.TestCase):
+    """PlayerViewPivot must reach the pack (2026-12-07: the world held the first-person meshes unrotated, so Flak (yaw 93 deg) etc. pointed sideways)."""
+
+    def test_pivot(self):
+        ident = um.weapon_pivot({})
+        self.assertEqual(ident, [0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(um.weapon_pivot({"PlayerViewPivot": None}), ident)
+        q = um.weapon_pivot({"PlayerViewPivot": {"Yaw": 16384}})                       # 90 deg about the vertical axis (Unity Y)
+        self.assertAlmostEqual(abs(q[1]), math.sqrt(0.5), places=3)
+        self.assertAlmostEqual(q[0], 0.0, places=3); self.assertAlmostEqual(q[2], 0.0, places=3)
+        self.assertEqual(len(um.weapon_pivot({"PlayerViewPivot": {"Roll": 1000, "Yaw": 500}})), 4)
+        # yaw right (UE +Yaw, forward X -> right Y) is Unity +Y rotation (forward Z -> right X): sign check on the forward vector
+        yq = um.weapon_pivot({"PlayerViewPivot": {"Yaw": 16384}})
+        x, y, z, w = yq
+        fx = 2 * (x * z + w * y)                                                       # rotated (0,0,1).x
+        self.assertGreater(fx, 0.9)
+
+
 class TestModelLibraryGuard(unittest.TestCase):
     """2026-12-06: the Windows companion had no umodel -> packs with 0 bot characters / 0 weapon viewmodels, silently. These checks fail on such a pack."""
 

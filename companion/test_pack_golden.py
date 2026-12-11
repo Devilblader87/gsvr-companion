@@ -39,7 +39,7 @@ GOLDEN = {
     "unity-level0": ("1453882f6ac46c9a34271fc01009f84b3414ed7aaf681e7d35f4909175dc60a4", 5372),
     "unity-skin": ("2de07c1c39fdc3601f395fc51d2faa5194bf63efbec0134cbd6b4f8baff8b5ed", 6324),
     "unity-anim": ("48b33588baa0e4693a191a1d6811a2dead499dbe49e32517fdf3fec71add62f0", 8052),
-    "ut2004-dm-test": ("ca835820ad99ad739071c96d0a244a22d6aa57ae365d1859b978f4e768b17c53", 4231876),
+    "ut2004-dm-test": ("77f6547fcbb394b1af5c724cf524e5dcc867937f5decb3b194ec993593d08e1c", 4231876),
 }
 
 

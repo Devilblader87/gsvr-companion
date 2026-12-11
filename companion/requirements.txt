@@ -1,0 +1,2 @@
+# Core companion runtime dependency; converters may require additional packages.
+cryptography==48.0.0

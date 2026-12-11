@@ -184,7 +184,12 @@ blend shapes are ignored) with an identity node transform; one below a secondary
          `dungeon_layout_chain()` matches socket-compatible doorways and returns world transforms for a tile chain; see `decode_dungeon_section()`.
 Coordinates are Unity's own (left handed, y up): VRChat is Unity too, nothing is converted, only baked: every node carries its WORLD transform.
 """
-import argparse, base64, gc, hashlib, json, math, os, re, struct, sys, time, zlib
+
+import cacheguard
+from cacheguard import open_cache as open
+from buildcheckpoint import checkpoint
+from unitycache import cached_scan, fingerprint, parsed_nodes, parsed_nodes_single_flight, flat_nodes, typedb_key, typedb_for, set_typedb_dir, flush_typedbs
+import argparse, base64, builtins, gc, hashlib, json, math, os, re, struct, sys, threading, time, zlib
 try:
     from . import unitytex
 except ImportError:                                            # run as a script / flat import
@@ -375,7 +380,7 @@ class UnsupportedGameError(UnityGameError):
 # ───────────────────────── build progress (companion log + status.json "build") ─────────────────────────
 # Stages of one Unity conversion, in order, with their rough share of the run time. The names in the first column are what the companion
 # log shows; the tokens are what buildprog's @progress protocol (no spaces) gets, so status.json "build" carries stage + pct.
-PROGRESS_STAGES = (("typetree load", "typetree", 12), ("objects", "objects", 38), ("meshes", "meshes", 15),
+PROGRESS_STAGES = (("typetree load", "typetree", 2), ("prefabs", "prefabs", 10), ("objects", "objects", 38), ("meshes", "meshes", 15),
                    ("textures DXT", "textures", 15), ("audio", "audio", 15), ("write", "write", 5))
 PROGRESS_EVERY_S = 30.0
 PROGRESS_LINE = "unity build %s %s %d%% (%d s)"
@@ -399,6 +404,7 @@ class BuildProgress:
 
     def _weight(self, label):
         for i, (name, token, weight) in enumerate(PROGRESS_STAGES):
+            checkpoint()
             if label == name:
                 base = sum(w for _n, _t, w in PROGRESS_STAGES[:i])
                 return base, weight, token
@@ -417,6 +423,7 @@ class BuildProgress:
 
     def _heartbeat(self):
         while not self._stop.wait(5.0):
+            checkpoint()
             self.poll()
 
     def poll(self):
@@ -498,6 +505,7 @@ def vec3_of(v, default=(0.0, 0.0, 0.0)):
 def field_float(obj, path, default=0.0):
     """dotted UnityPy field accessor (e.g. "m_Limits.m_Min") -> float; any missing / non-numeric part returns default."""
     for p in path.split("."):
+        checkpoint()
         obj = getattr(obj, p, None)
         if obj is None:
             return float(default)
@@ -511,6 +519,7 @@ def field_float(obj, path, default=0.0):
 def field_int(obj, path, default=0):
     """dotted UnityPy field accessor -> int; any missing / non-numeric part returns default."""
     for p in path.split("."):
+        checkpoint()
         obj = getattr(obj, p, None)
         if obj is None:
             return int(default)
@@ -523,6 +532,7 @@ def field_int(obj, path, default=0):
 def field_bool(obj, path, default=False):
     """dotted UnityPy field accessor -> bool; None / missing returns default (Unity fields are often absent on newer versions)."""
     for p in path.split("."):
+        checkpoint()
         obj = getattr(obj, p, None)
         if obj is None:
             return bool(default)
@@ -547,7 +557,9 @@ def mat_trs(pos, quat, scale):
     r = quat_to_mat(quat)
     m = mat_identity()
     for i in range(3):
+        checkpoint()
         for j in range(3):
+            checkpoint()
             m[i][j] = r[i][j] * scale[j]
         m[i][3] = pos[i]
     return m
@@ -584,8 +596,10 @@ def mat_decompose(m):
         sc[0] = -sc[0]
     r = [[0.0] * 3 for _ in range(3)]
     for j in range(3):
+        checkpoint()
         d = sc[j] if sc[j] != 0 else 1.0
         for i in range(3):
+            checkpoint()
             r[i][j] = m[i][j] / d
     return pos, mat_to_quat(r), tuple(sc)
 
@@ -628,6 +642,7 @@ def mat_inverse(m):
     (LineRenderer View alignment)."""
     a = [[float(m[i][j]) for j in range(4)] + [1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
     for c in range(4):
+        checkpoint()
         p = max(range(c, 4), key=lambda r: abs(a[r][c]))
         if abs(a[p][c]) < 1e-12:
             return mat_identity()
@@ -636,6 +651,7 @@ def mat_inverse(m):
         d = a[c][c]
         a[c] = [v / d for v in a[c]]
         for r in range(4):
+            checkpoint()
             if r != c and a[r][c] != 0.0:
                 k = a[r][c]
                 a[r] = [a[r][i] - k * a[c][i] for i in range(8)]
@@ -692,6 +708,7 @@ def shader_props(shader):
     except Exception:                                          # noqa: BLE001
         return out
     for p in props or ():
+        checkpoint()
         try:
             typ = int(getattr(p, "m_Type", -1))
         except Exception:                                      # noqa: BLE001
@@ -759,6 +776,7 @@ def albedo_candidates(shader, material_props, profile=None, material_name=""):
     out += [nm for nm, _env in material_props]
     seen, res = set(), []
     for nm in out:
+        checkpoint()
         if nm and nm not in seen:
             seen.add(nm)
             res.append(nm)
@@ -776,6 +794,7 @@ def emission_candidates(shader, material_props, profile=None, material_name=""):
     out += [nm for nm, _env in material_props if any(k in _words(nm, "") for k in EMISSION_WORDS)]
     seen, res = set(), []
     for nm in out:
+        checkpoint()
         if nm and nm not in seen:
             seen.add(nm)
             res.append(nm)
@@ -788,9 +807,11 @@ def pick_texture_prop(candidates, material_props, usable=None):
     have = [nm for nm, _env in material_props]
     if usable is not None:
         for nm in candidates:
+            checkpoint()
             if nm in have and usable(nm):
                 return nm
     for nm in candidates:
+        checkpoint()
         if nm in have:
             return nm
     return ""
@@ -806,6 +827,7 @@ def pick_color_prop(shader, cols, role="albedo"):
         cand += list(EMISSION_NAMES) + ["_EmissionColor", "_EmissiveColor", "_Emission", "_Emissive"]
         best, best_v = "", -1.0
         for nm in cand:
+            checkpoint()
             if nm not in names:
                 continue
             v = cols[nm]
@@ -817,12 +839,15 @@ def pick_color_prop(shader, cols, role="albedo"):
                 best, best_v = nm, lum
         return best
     for nm in ("_BaseColor", "_Color", "_TintColor", "_MainColor", "_AlbedoColor", "_DiffuseColor"):
+        checkpoint()
         if nm in names:
             return nm
     for nm, desc in sp["colors"]:
+        checkpoint()
         if any(k in _words(nm, desc) for k in ("color", "colour", "tint", "albedo", "diffuse")) and nm in names:
             return nm
     for nm, _desc in sp["colors"]:
+        checkpoint()
         if nm in names:
             return nm
     return ""
@@ -847,6 +872,7 @@ def shader_uses_vertex_color(shader_name="", keywords=(), floats=None, material_
     if any(w.replace(" ", "_") in kw for w in VCOL_WORDS) or "vertex_color" in kw:
         return True
     for k, v in (floats or {}).items():
+        checkpoint()
         if any(w in k.lower().replace("_", "") for w in ("vcol", "usevertexcolor", "vertexcolors")):
             try:
                 if float(v) > 0:
@@ -854,9 +880,11 @@ def shader_uses_vertex_color(shader_name="", keywords=(), floats=None, material_
             except (TypeError, ValueError):
                 pass
     for nm, desc in shader_props(shader)["colors"]:
+        checkpoint()
         if any(w in _words(nm, desc) for w in VCOL_WORDS):
             return True
     for nm, _env in material_props:
+        checkpoint()
         if any(w in nm.lower().replace("_", "") for w in ("vertexcolor", "vcol")):
             return True
     return False
@@ -883,6 +911,7 @@ def mip_levels(w, h, count):
     """number of mip levels for a w x h chain: min(requested count, levels until 1x1). count <= 0 / None = full chain."""
     full, cw, ch = 1, int(w), int(h)
     while cw > 1 or ch > 1:
+        checkpoint()
         cw = max(1, cw // 2)
         ch = max(1, ch // 2)
         full += 1
@@ -896,6 +925,7 @@ def texture_stats(texs):
     st = dict(count=0, point=0, bilinear=0, trilinear=0, clamp=0, mirror=0, repeat=0, linear=0, srgb=0, unknown_colorspace=0,
               with_mips=0, downscaled=0, max_src=[0, 0])
     for t in texs:
+        checkpoint()
         fl = int(t.get("flags", 0))
         st["count"] += 1
         if fl & 4:
@@ -977,6 +1007,7 @@ def _hpick(candidates, names):
     """first candidate present on the material, else the first candidate (the caller may still look for a fallback slot)."""
     names = set(names or ())
     for nm in candidates:
+        checkpoint()
         if nm in names:
             return nm
     return candidates[0] if candidates else ""
@@ -1100,6 +1131,7 @@ def classify(shader_name, floats=None, keywords=(), queue=-1, has_emission=False
         return CLASS_HDRPLIT, fl
     cls = None
     for sub, c in SHADER_RULES:
+        checkpoint()
         if sub in n:
             cls = c
             break
@@ -1163,6 +1195,7 @@ def _texture_sections(texs, tex_in_main=None, writer=None):
     texi = bytearray()
     w = _TexdWriter() if writer is None else writer
     for i, t in enumerate(texs):
+        checkpoint()
         if tex_in_main is not None and i not in tex_in_main:
             texi += struct.pack("<8i", t["w"], t["h"], t["mips"], 0, t.get("fmt", 0), t["flags"] | TEXI_EXTERNAL, t["name"], 0)
             continue
@@ -1183,6 +1216,7 @@ def write_pack(sections, kind=KIND, limit=None):
     lim = MAX_PACK if limit is None else int(limit)
     rows, off = [], HEADER + DIR_ENTRY * n
     for tag, data, count in sections:
+        checkpoint()
         if len(tag) != 4:
             raise UnityGameError("bad tag " + tag)
         data = bytes(data)
@@ -1216,6 +1250,7 @@ def read_pack(b, expected_kind=KIND):
         raise UnityGameError("bad GUP1 header")
     out = {}
     for i in range(n):
+        checkpoint()
         tag, off, size, count = struct.unpack_from("<4s3i", b, doff + i * DIR_ENTRY)
         if off < doff + DIR_ENTRY * n or off % 4 or size < 0 or off + size > len(b):
             raise UnityGameError("bad directory entry %d" % i)
@@ -1244,6 +1279,7 @@ def common_manifest(b):
     names = s["STRS"][0].decode("utf-8").split("\n")
     out = []
     for i in range(s["CMNI"][1]):
+        checkpoint()
         typ, ix, hs, _r = struct.unpack_from("<%di" % CMNI_W, s["CMNI"][0], i * CMNI_W * 4)
         out.append(dict(type={COMMON_TEXTURE: "texture", COMMON_MESH: "mesh", COMMON_AUDIO: "audio"}[typ], index=ix, hash=names[hs]))
     return out
@@ -1258,6 +1294,7 @@ def validate_pack(b, expected_kind=KIND):
     `expected_kind` 22 validates a common pack (same base sections + CMNI)."""
     s = read_pack(b, expected_kind)
     for t in ("INDX", "STRS", "MESH", "SUBM", "VPOS", "VNRM", "VUV0", "IDX ", "MATS", "TEXI", "TEXD", "NODE", "NMAT", "BOXC", "LGHT", "AUDI", "AUDD"):
+        checkpoint()
         if t not in s:
             raise UnityGameError("missing section " + t)
     nm, ns = s["MESH"][1], s["SUBM"][1]
@@ -1268,12 +1305,14 @@ def validate_pack(b, expected_kind=KIND):
         raise UnityGameError("VCOL size")
     for tag, w, cnt in (("MESH", MESH_W, nm), ("SUBM", 2, ns), ("MATS", MAT_W, s["MATS"][1]), ("TEXI", TEXI_W, s["TEXI"][1]), ("NODE", NODE_W, s["NODE"][1]),
                         ("AUDI", AUDI_W, s["AUDI"][1]), ("BOXC", BOXC_W, s["BOXC"][1]), ("LGHT", LGHT_W, s["LGHT"][1])):
+        checkpoint()
         if len(s[tag][0]) != cnt * w * 4:
             raise UnityGameError(tag + " size")
     meshes = struct.unpack("<%di" % (nm * MESH_W), s["MESH"][0])
     subs = struct.unpack("<%di" % (ns * 2), s["SUBM"][0])
     idx = struct.unpack("<%di" % ix, s["IDX "][0])
     for i in range(nm):
+        checkpoint()
         fv, vc, fi, ic, fs, sc, fl, part = meshes[i * MESH_W:(i + 1) * MESH_W]
         if vc < 0 or ic < 0 or fs < 0 or sc < 0 or fs + sc > ns:
             raise UnityGameError("mesh %d range" % i)
@@ -1287,16 +1326,19 @@ def validate_pack(b, expected_kind=KIND):
             if part != 0 or fv < 0 or fi < 0 or fv + vc > v or fi + ic > ix:
                 raise UnityGameError("mesh %d range" % i)
         for k in range(fs, fs + sc):
+            checkpoint()
             a, c = subs[k * 2:k * 2 + 2]
             if a < 0 or c < 0 or c % 3 or a + c > ic:
                 raise UnityGameError("mesh %d submesh range" % i)
         for t in (idx[fi:fi + ic] if not (fl & (MESH_EXTERNAL | MESH_COMMON)) else ()):
+            checkpoint()
             if not 0 <= t < vc:
                 raise UnityGameError("mesh %d index out of range" % i)
     nmat, ntex, nstr = s["MATS"][1], s["TEXI"][1], s["STRS"][1]
     texd = len(s["TEXD"][0])
     ti = struct.unpack("<%di" % (ntex * TEXI_W), s["TEXI"][0])
     for i in range(ntex):
+        checkpoint()
         w, h, mips, off, fmt, fl, nn, _ = ti[i * TEXI_W:(i + 1) * TEXI_W]
         ext = bool(fl & TEXI_EXTERNAL)
         common = bool(fl & TEXI_COMMON)
@@ -1308,6 +1350,7 @@ def validate_pack(b, expected_kind=KIND):
             raise UnityGameError("texture %d" % i)
     mw = struct.unpack("<%di" % (nmat * MAT_W), s["MATS"][0])
     for i in range(nmat):
+        checkpoint()
         m = mw[i * MAT_W:(i + 1) * MAT_W]
         if not (-1 <= m[0] < ntex and -1 <= m[1] < ntex and 0 <= m[2] <= CLASS_HDRPLIT):
             raise UnityGameError("material %d" % i)
@@ -1315,16 +1358,19 @@ def validate_pack(b, expected_kind=KIND):
             if not (-1 <= m[19] < ntex and -1 <= m[20] < ntex):
                 raise UnityGameError("material %d hdrp texture" % i)
             for k in (21, 22, 23):
+                checkpoint()
                 if not math.isfinite(struct.unpack("<f", struct.pack("<i", m[k]))[0]):
                     raise UnityGameError("material %d hdrp scalar" % i)
     nn_, nmatslots = s["NODE"][1], s["NMAT"][1]
     nw = struct.unpack("<%di" % (nn_ * NODE_W), s["NODE"][0])
     nmats = struct.unpack("<%di" % nmatslots, s["NMAT"][0])
     for i in range(nn_):
+        checkpoint()
         n = nw[i * NODE_W:(i + 1) * NODE_W]
         if not (0 <= n[0] < nm and 0 <= n[1] and n[2] >= 0 and n[1] + n[2] <= nmatslots):
             raise UnityGameError("node %d" % i)
         for m in nmats[n[1]:n[1] + n[2]]:
+            checkpoint()
             if not 0 <= m < nmat:
                 raise UnityGameError("node %d material" % i)
     _validate_prefabs(s, nm, nmat, nstr)
@@ -1335,6 +1381,7 @@ def validate_pack(b, expected_kind=KIND):
     _validate_physics(s, nstr)
     aud = struct.unpack("<%di" % (s["AUDI"][1] * AUDI_W), s["AUDI"][0])
     for i in range(s["AUDI"][1]):
+        checkpoint()
         sr, ch, fr, off, _nm, fl = aud[i * AUDI_W:i * AUDI_W + 6]
         ext = bool(fl & AUDI_EXTERNAL)
         common = bool(fl & AUDI_COMMON)
@@ -1350,6 +1397,7 @@ def validate_pack(b, expected_kind=KIND):
         _validate_common_manifest(s, ntex, nm, s["AUDI"][1], nstr)
     mesh_parts = sum(1 for e in _manifest_entries(s) if e["kind"] == "meshes")
     for i in range(nm):
+        checkpoint()
         if meshes[i * MESH_W + 6] & MESH_EXTERNAL and not 0 < meshes[i * MESH_W + 7] <= mesh_parts:
             raise UnityGameError("mesh %d part ordinal" % i)
     return s
@@ -1361,14 +1409,17 @@ def _validate_common_refs(s, ntex, nmesh, naudio, nstr):
     common = {COMMON_TEXTURE: set(), COMMON_MESH: set(), COMMON_AUDIO: set()}
     ti = struct.unpack("<%di" % (ntex * TEXI_W), s["TEXI"][0])
     for i in range(ntex):
+        checkpoint()
         if ti[i * TEXI_W + 5] & TEXI_COMMON:
             common[COMMON_TEXTURE].add(i)
     meshes = struct.unpack("<%di" % (nmesh * MESH_W), s["MESH"][0])
     for i in range(nmesh):
+        checkpoint()
         if meshes[i * MESH_W + 6] & MESH_COMMON:
             common[COMMON_MESH].add(i)
     aud = struct.unpack("<%di" % (naudio * AUDI_W), s["AUDI"][0])
     for i in range(naudio):
+        checkpoint()
         if aud[i * AUDI_W + 5] & AUDI_COMMON:
             common[COMMON_AUDIO].add(i)
     if "CREF" not in s:
@@ -1384,6 +1435,7 @@ def _validate_common_refs(s, ntex, nmesh, naudio, nstr):
     seen = set()
     bounds = {COMMON_TEXTURE: ntex, COMMON_MESH: nmesh, COMMON_AUDIO: naudio}
     for i in range(n):
+        checkpoint()
         typ, ix, hs, _r = struct.unpack_from("<%di" % CREF_W, b, CREF_HDR * 4 + i * CREF_W * 4)
         if typ not in bounds or not 0 <= ix < bounds[typ] or not 0 <= hs < nstr:
             raise UnityGameError("CREF entry %d" % i)
@@ -1408,6 +1460,7 @@ def _validate_common_manifest(s, ntex, nmesh, naudio, nstr):
     names = s["STRS"][0].decode("utf-8").split("\n")
     seen = set()
     for i in range(cnt):
+        checkpoint()
         typ, ix, hs, _r = struct.unpack_from("<%di" % CMNI_W, b, i * CMNI_W * 4)
         if typ not in bounds or not 0 <= ix < bounds[typ] or not 0 <= hs < nstr:
             raise UnityGameError("CMNI entry %d" % i)
@@ -1426,6 +1479,7 @@ def _validate_prefabs(s, nm, nmat, nstr):
     if "PREF" not in s:
         return
     for t in ("PNOD", "PNMT"):
+        checkpoint()
         if t not in s:
             raise UnityGameError("PREF without " + t)
     npf, npn, nslot = s["PREF"][1], s["PNOD"][1], s["PNMT"][1]
@@ -1433,6 +1487,7 @@ def _validate_prefabs(s, nm, nmat, nstr):
         raise UnityGameError("PREF / PNOD / PNMT size")
     pf = struct.unpack("<%di" % (npf * PREF_W), s["PREF"][0])
     for i in range(npf):
+        checkpoint()
         r = pf[i * PREF_W:(i + 1) * PREF_W]
         first, count = r[1], r[2]
         if not (0 <= r[0] < nstr and 0 <= r[5] < nstr and count > 0 and first >= 0 and first + count <= npn):
@@ -1440,6 +1495,7 @@ def _validate_prefabs(s, nm, nmat, nstr):
     pn = struct.unpack("<%di" % (npn * PNOD_W), s["PNOD"][0])
     fl = struct.unpack("<%df" % (npn * PNOD_W), s["PNOD"][0])
     for i in range(npn):
+        checkpoint()
         r = pn[i * PNOD_W:(i + 1) * PNOD_W]
         mesh, ms, mc, flags, name, parent = r[:6]
         if not (-1 <= mesh < nm and 0 <= ms and mc >= 0 and ms + mc <= nslot and 0 <= name < nstr):
@@ -1452,6 +1508,7 @@ def _validate_prefabs(s, nm, nmat, nstr):
             raise UnityGameError("prefab node %d values" % i)
     slots = struct.unpack("<%di" % nslot, s["PNMT"][0])
     for m in slots:
+        checkpoint()
         if not 0 <= m < nmat:
             raise UnityGameError("prefab material slot")
 
@@ -1470,10 +1527,12 @@ def _validate_optional(s, nm, v, nn_, nw, ntex, nstr, nmat):
         w = struct.unpack("<%di" % (nlm * LMAP_W), s["LMAP"][0])
         f = struct.unpack("<%df" % (nlm * LMAP_W), s["LMAP"][0])
         for i in range(nlm):
+            checkpoint()
             a, b, c = w[i * LMAP_W:i * LMAP_W + 3]
             if not (0 <= a < ntex and -1 <= b < ntex and -1 <= c < ntex) or not 0.0 < f[i * LMAP_W + 3] < 1e6:
                 raise UnityGameError("lightmap %d" % i)
     for i in range(nn_):
+        checkpoint()
         lm = nw[i * NODE_W + 5]
         if not 0 <= lm <= nlm:
             raise UnityGameError("node %d lightmap" % i)
@@ -1483,6 +1542,7 @@ def _validate_optional(s, nm, v, nn_, nw, ntex, nstr, nmat):
             raise UnityGameError("FONT size")
         w = struct.unpack("<%di" % (nfont * FONT_W), s["FONT"][0])
         for i in range(nfont):
+            checkpoint()
             r = w[i * FONT_W:(i + 1) * FONT_W]
             if not (0 <= r[0] < ntex and r[1] > 0 and r[2] > 0 and 0 <= r[5] < nstr):
                 raise UnityGameError("font %d" % i)
@@ -1493,6 +1553,7 @@ def _validate_optional(s, nm, v, nn_, nw, ntex, nstr, nmat):
         w = struct.unpack("<%di" % (ntx * TEXT_W), s["TEXT"][0])
         f = struct.unpack("<%df" % (ntx * TEXT_W), s["TEXT"][0])
         for i in range(ntx):
+            checkpoint()
             r = w[i * TEXT_W:(i + 1) * TEXT_W]
             fl = f[i * TEXT_W:(i + 1) * TEXT_W]
             if not (0 <= r[0] < nstr and 0 <= r[1] < nstr and -1 <= r[21] < nfont and 0 <= r[22] < nstr and 0 <= r[7] < 16):
@@ -1538,6 +1599,7 @@ def _anim_info(b, nstr):
     o = ANIM_HDR * 4
     sizes = (ANIM_CLIP_W, ANIM_TRACK_W, key_w, ANIM_CTRL_W, ANIM_STATE_W, ANIM_TRANS_W, ANIM_COND_W, ANIM_PARAM_W)
     for i in range(8):
+        checkpoint()
         offs[i] = o
         if w[10 + i] != o:
             raise UnityGameError("ANIM offset %d" % i)
@@ -1555,6 +1617,7 @@ def _validate_anim(s, nstr):
     b = s["ANIM"][0]
     cw = struct.unpack_from("<%di" % (nc * ANIM_CLIP_W), b, offs[0]) if nc else ()
     for i in range(nc):
+        checkpoint()
         r = cw[i * ANIM_CLIP_W:(i + 1) * ANIM_CLIP_W]
         if not (0 <= r[0] < nstr and 0 <= r[5] <= nt and r[6] >= 0 and r[5] + r[6] <= nt):
             raise UnityGameError("ANIM clip %d" % i)
@@ -1563,22 +1626,26 @@ def _validate_anim(s, nstr):
             raise UnityGameError("ANIM clip %d values" % i)
     tw = struct.unpack_from("<%di" % (nt * ANIM_TRACK_W), b, offs[1]) if nt else ()
     for i in range(nt):
+        checkpoint()
         r = tw[i * ANIM_TRACK_W:(i + 1) * ANIM_TRACK_W]
         if not (0 <= r[0] < nstr and 0 <= r[1] <= ANIM_CH_SCALE and 0 <= r[2] <= nk and r[3] >= 0 and r[2] + r[3] <= nk):
             raise UnityGameError("ANIM track %d" % i)
     kw = struct.unpack_from("<%df" % (nk * ANIM_KEY_W), b, offs[2]) if nk and not half_keys else ()
     if half_keys:
         for i in range(nk):
+            checkpoint()
             t, a, b2, c2, d2 = struct.unpack_from("<f4e", b, offs[2] + i * ANIM_KEY_HALF_W * 4)
             if not all(math.isfinite(x) for x in (t, a, b2, c2, d2)):
                 raise UnityGameError("ANIM key %d" % i)
     else:
         for i in range(nk):
+            checkpoint()
             if not all(math.isfinite(x) for x in kw[i * ANIM_KEY_W:i * ANIM_KEY_W + 5]):
                 raise UnityGameError("ANIM key %d" % i)
     ctw = struct.unpack_from("<%di" % (nctrl * ANIM_CTRL_W), b, offs[3]) if nctrl else ()
     state_ranges = []
     for i in range(nctrl):
+        checkpoint()
         r = ctw[i * ANIM_CTRL_W:(i + 1) * ANIM_CTRL_W]
         if not (0 <= r[0] < nstr and 0 <= r[1] and -1 <= r[2] < nst and 0 <= r[3] <= nst and 0 <= r[4] and r[3] + r[4] <= nst
                 and 0 <= r[5] <= ntr and 0 <= r[6] and r[5] + r[6] <= ntr and 0 <= r[7] <= npm and 0 <= r[8] and r[7] + r[8] <= npm):
@@ -1588,6 +1655,7 @@ def _validate_anim(s, nstr):
         state_ranges.append((r[1], r[3], r[3] + r[4]))
     stw = struct.unpack_from("<%di" % (nst * ANIM_STATE_W), b, offs[4]) if nst else ()
     for i in range(nst):
+        checkpoint()
         r = stw[i * ANIM_STATE_W:(i + 1) * ANIM_STATE_W]
         if not (0 <= r[0] < nstr and 0 <= r[1] < nctrl and -1 <= r[2] < nc):
             raise UnityGameError("ANIM state %d" % i)
@@ -1595,6 +1663,7 @@ def _validate_anim(s, nstr):
             raise UnityGameError("ANIM state %d speed" % i)
     trw = struct.unpack_from("<%di" % (ntr * ANIM_TRANS_W), b, offs[5]) if ntr else ()
     for i in range(ntr):
+        checkpoint()
         r = trw[i * ANIM_TRANS_W:(i + 1) * ANIM_TRANS_W]
         if not (0 <= r[0] < nctrl and -1 <= r[1] and -1 <= r[2] and 0 <= r[6] <= ncd and r[7] >= 0 and r[6] + r[7] <= ncd):
             raise UnityGameError("ANIM transition %d" % i)
@@ -1608,11 +1677,13 @@ def _validate_anim(s, nstr):
             raise UnityGameError("ANIM transition %d values" % i)
     cdw = struct.unpack_from("<%di" % (ncd * ANIM_COND_W), b, offs[6]) if ncd else ()
     for i in range(ncd):
+        checkpoint()
         r = cdw[i * ANIM_COND_W:(i + 1) * ANIM_COND_W]
         if not (0 <= r[0] < nstr and 0 <= r[1] <= 7) or not math.isfinite(struct.unpack_from("<f", b, offs[6] + i * ANIM_COND_W * 4 + 8)[0]):
             raise UnityGameError("ANIM condition %d" % i)
     pmw = struct.unpack_from("<%di" % (npm * ANIM_PARAM_W), b, offs[7]) if npm else ()
     for i in range(npm):
+        checkpoint()
         r = pmw[i * ANIM_PARAM_W:(i + 1) * ANIM_PARAM_W]
         if not (0 <= r[0] < nstr and 0 <= r[1] <= 9) or not math.isfinite(struct.unpack_from("<f", b, offs[7] + i * ANIM_PARAM_W * 4 + 8)[0]):
             raise UnityGameError("ANIM parameter %d" % i)
@@ -1643,6 +1714,7 @@ def _validate_particles(s, nstr, nmat):
     np, ncol, nsz = counts
     b = s["PART"][0]
     for i in range(np):
+        checkpoint()
         r = struct.unpack_from("<%di" % PART_W, b, offs[0] + i * PART_W * 4)
         if not (0 <= r[0] < nstr and -1 <= r[47] < nmat and 0 <= r[63] <= ncol and 0 <= r[64] and r[63] + r[64] <= ncol
                 and 0 <= r[65] <= nsz and 0 <= r[66] and r[65] + r[66] <= nsz):
@@ -1652,10 +1724,12 @@ def _validate_particles(s, nstr, nmat):
         if not all(math.isfinite(x) for x in check):
             raise UnityGameError("PART particle %d values" % i)
     for i in range(ncol):
+        checkpoint()
         f = struct.unpack_from("<5f", b, offs[1] + i * PART_COLOR_W * 4)
         if not all(math.isfinite(x) for x in f) or not 0.0 <= f[0] <= 1.0:
             raise UnityGameError("PART colour %d" % i)
     for i in range(nsz):
+        checkpoint()
         f = struct.unpack_from("<2f", b, offs[2] + i * PART_SIZE_W * 4)
         if not all(math.isfinite(x) for x in f) or not 0.0 <= f[0] <= 1.0:
             raise UnityGameError("PART size %d" % i)
@@ -1685,19 +1759,23 @@ def _validate_data(s, nstr):
     ow = struct.unpack("<%di" % (no * DATA_OBJ_W), b[oo:fo]) if no else ()
     fw = struct.unpack("<%di" % (nf * DATA_FIELD_W), b[fo:io]) if nf else ()
     for i in range(nc):
+        checkpoint()
         r = cw[i * DATA_CLASS_W:(i + 1) * DATA_CLASS_W]
         if not (0 <= r[0] < nstr and 0 <= r[1] < nstr and r[2] in (DATA_MONO, DATA_SCRIPTABLE)):
             raise UnityGameError("DATA class %d" % i)
         if not (0 <= r[3] and 0 <= r[4] and r[3] + r[4] <= no and 0 <= r[5] and 0 <= r[6] and r[5] + r[6] <= nf):
             raise UnityGameError("DATA class %d ranges" % i)
         for k, n in ((7, ni), (8, nfl), (9, ns), (10, nr)):
+            checkpoint()
             if not (0 <= r[k] and 0 <= r[k + 4] and r[k] + r[k + 4] <= n):
                 raise UnityGameError("DATA class %d pool" % i)
     for i in range(no):
+        checkpoint()
         r = ow[i * DATA_OBJ_W:(i + 1) * DATA_OBJ_W]
         if not (0 <= r[0] < nc and 0 <= r[1] < nstr and 0 <= r[2] < nstr and 0 <= r[5] and 0 <= r[6] and r[5] + r[6] <= nf):
             raise UnityGameError("DATA object %d" % i)
     for i in range(nf):
+        checkpoint()
         r = fw[i * DATA_FIELD_W:(i + 1) * DATA_FIELD_W]
         if not (0 <= r[0] < nc and 0 <= r[1] < no and 0 <= r[2] < nstr and 0 <= r[3] <= DATA_BYTES):
             raise UnityGameError("DATA field %d" % i)
@@ -1709,9 +1787,11 @@ def _validate_data(s, nstr):
         elif not 0 <= vi < lim:
             raise UnityGameError("DATA field %d value" % i)
     for i in range(ns):
+        checkpoint()
         if not 0 <= struct.unpack_from("<i", b, so + i * 4)[0] < nstr:
             raise UnityGameError("DATA string %d" % i)
     for i in range(nr):
+        checkpoint()
         if struct.unpack_from("<i", b, ro + i * 12 + 8)[0] < 0:
             raise UnityGameError("DATA reference %d" % i)
 
@@ -1720,6 +1800,7 @@ def _validate_data(s, nstr):
 def _validate_physics(s, nstr):
     """optional CAPS / SPHR / RBOD / JOIN (gap 7): finite records, in-range string references, plausible enum values."""
     for tag, w in (("CAPS", CAPS_W), ("SPHR", SPHR_W)):
+        checkpoint()
         if tag not in s:
             continue
         b, cnt = s[tag]
@@ -1727,6 +1808,7 @@ def _validate_physics(s, nstr):
             raise UnityGameError(tag + " size")
         f = struct.unpack("<%df" % (cnt * w), b)
         for i in range(cnt):
+            checkpoint()
             r = f[i * w:(i + 1) * w]
             if not all(math.isfinite(x) for x in r):
                 raise UnityGameError("%s %d values" % (tag, i))
@@ -1742,6 +1824,7 @@ def _validate_physics(s, nstr):
         iw = struct.unpack("<%di" % (cnt * RBOD_W), b)
         fw = struct.unpack("<%df" % (cnt * RBOD_W), b)
         for i in range(cnt):
+            checkpoint()
             r, f = iw[i * RBOD_W:(i + 1) * RBOD_W], fw[i * RBOD_W:(i + 1) * RBOD_W]
             if not (0 <= r[0] < nstr and 0 <= r[2] <= 255 and 0 <= r[3] <= 4 and 0 <= r[4] <= 2 and r[1] & ~7 == 0):
                 raise UnityGameError("RBOD %d fields" % i)
@@ -1754,6 +1837,7 @@ def _validate_physics(s, nstr):
         iw = struct.unpack("<%di" % (cnt * JOIN_W), b)
         fw = struct.unpack("<%df" % (cnt * JOIN_W), b)
         for i in range(cnt):
+            checkpoint()
             r, f = iw[i * JOIN_W:(i + 1) * JOIN_W], fw[i * JOIN_W:(i + 1) * JOIN_W]
             if not (0 <= r[0] < nstr and 0 <= r[1] < nstr and 0 <= r[2] <= 4 and r[3] & ~7 == 0 and -1 <= r[4] < nstr):
                 raise UnityGameError("JOIN %d fields" % i)
@@ -1775,6 +1859,7 @@ def _manifest_entries(sections_or_bytes):
     names = sec["STRS"][0].decode("utf-8").split("\n")
     out = []
     for i in range(n):
+        checkpoint()
         w = struct.unpack_from("<%di" % MANI_W, b, MANI_HDR * 4 + i * MANI_W * 4)
         size = w[2] | ((w[3] & 0xFFFFFFFF) << 32)
         out.append(dict(name=names[w[0]], kind=names[w[1]], size=size, sha=names[w[4]], count=w[5]))
@@ -1792,6 +1877,7 @@ def _validate_manifest(s, nstr):
     if ver != 1 or n != cnt:
         raise UnityGameError("MANI header")
     for i in range(n):
+        checkpoint()
         w = struct.unpack_from("<%di" % MANI_W, b, MANI_HDR * 4 + i * MANI_W * 4)
         size = w[2] | ((w[3] & 0xFFFFFFFF) << 32)
         if not (0 <= w[0] < nstr and 0 <= w[1] < nstr and 0 <= w[4] < nstr and w[5] >= 0):
@@ -1809,6 +1895,7 @@ def _part_slices(s, tag):
         raise UnityGameError(tag + " size")
     out = []
     for i in range(n):
+        checkpoint()
         g, off, ln = struct.unpack_from("<3i", b, i * PART_SLICE_W * 4)
         out.append((g, off, ln))
     return out
@@ -1820,6 +1907,7 @@ def _validate_mesh_part(s, cnt, main_sections):
     if "MSLC" not in s or s["MSLC"][1] != cnt or len(s["MSLC"][0]) != cnt * MSLC_W * 4:
         raise UnityGameError("MSLC size")
     for t in tags:
+        checkpoint()
         if t not in s:
             raise UnityGameError("missing " + t)
         if len(s[t][0]) != s[t][1]:
@@ -1828,6 +1916,7 @@ def _validate_mesh_part(s, cnt, main_sections):
     nm = main_sections["MESH"][1] if main_sections is not None else -1
     meshes = struct.unpack("<%di" % (nm * MESH_W), main_sections["MESH"][0]) if main_sections is not None else ()
     for i in range(cnt):
+        checkpoint()
         r = recs[i * MSLC_W:(i + 1) * MSLC_W]
         g = r[0]
         if g < 0 or (nm >= 0 and g >= nm):
@@ -1836,6 +1925,7 @@ def _validate_mesh_part(s, cnt, main_sections):
             raise UnityGameError("mesh slice %d reserved" % i)
         if nm < 0:
             for k, t in enumerate(tags):
+                checkpoint()
                 off = r[k + 1]
                 if off != -1 and not 0 <= off <= len(s[t][0]):
                     raise UnityGameError("mesh slice %d %s offset" % (i, t))
@@ -1845,6 +1935,7 @@ def _validate_mesh_part(s, cnt, main_sections):
             raise UnityGameError("mesh slice %d not external" % i)
         want = (vc * 12, vc * 12 if fl & 1 else 0, vc * 8 if fl & 2 else 0, vc * 4 if fl & 4 else 0, vc * 8 if fl & 8 else 0, ic * 4)
         for k, (t, need) in enumerate(zip(tags, want)):
+            checkpoint()
             off = r[k + 1]
             if need:
                 if off < 0 or off + need > len(s[t][0]):
@@ -1855,6 +1946,7 @@ def _validate_mesh_part(s, cnt, main_sections):
         if base >= 0:
             idx = struct.unpack_from("<%di" % ic, s["MIDX"][0], base)
             for t in idx:
+                checkpoint()
                 if not 0 <= t < vc:
                     raise UnityGameError("mesh slice %d index value" % i)
     return s
@@ -1882,6 +1974,7 @@ def validate_part(b, main_sections=None):
         if kind == PART_AUDIO:
             aud = struct.unpack("<%di" % (main_sections["AUDI"][1] * AUDI_W), main_sections["AUDI"][0])
             for g, off, ln in slices:
+                checkpoint()
                 if not 0 <= g < main_sections["AUDI"][1] or ln % 4 or off < 0 or off + ln > blob_len:
                     raise UnityGameError("audio slice")
                 frames = aud[g * AUDI_W + 2]
@@ -1890,6 +1983,7 @@ def validate_part(b, main_sections=None):
         elif kind == PART_TEXTURES:
             ti = struct.unpack("<%di" % (main_sections["TEXI"][1] * TEXI_W), main_sections["TEXI"][0])
             for g, off, ln in slices:
+                checkpoint()
                 if not 0 <= g < main_sections["TEXI"][1] or off < 0 or off + ln > blob_len:
                     raise UnityGameError("texture slice")
                 w, h, mips = ti[g * TEXI_W:g * TEXI_W + 3]
@@ -1897,6 +1991,7 @@ def validate_part(b, main_sections=None):
                     raise UnityGameError("texture slice bytes")
     else:
         for _g, off, ln in slices:
+            checkpoint()
             if off < 0 or ln < 0 or off + ln > blob_len:
                 raise UnityGameError("part slice")
     return s
@@ -1923,24 +2018,30 @@ def streamed_clip_frames(streamed):
     StreamedClip.ReadData). The streamed keys are sparse keys at real key times; coeff[3] is the value, coeff[2] the out slope."""
     data = bytearray()
     for x in (getattr(streamed, "data", None) or ()):
+        checkpoint()
         data += struct.pack("<I", int(x) & 0xFFFFFFFF)
     out, pos = [], 0
     while pos + 8 <= len(data):
+        checkpoint()
         t, n = struct.unpack_from("<fi", data, pos)
         pos += 8
         if n < 0 or pos + n * 20 > len(data):
             raise UnityGameError("streamed animation clip: bad key count %d" % n)
         keys = []
         for _ in range(n):
+            checkpoint()
             idx = struct.unpack_from("<i", data, pos)[0]
             coeff = struct.unpack_from("<4f", data, pos + 4)
             pos += 20
             keys.append((idx, coeff))
         out.append((t, keys))
     for fi in range(2, len(out) - 1):
+        checkpoint()
         t, keys = out[fi]
         for k, (idx, coeff) in enumerate(keys):
+            checkpoint()
             for pi in range(fi - 1, -1, -1):
+                checkpoint()
                 pt, pre = out[pi]
                 pk = next((x for x in pre if x[0] == idx), None)
                 if pk is not None:
@@ -1959,6 +2060,7 @@ def anim_binding_at(bindings, index):
     euler / scale) or 4 (rotation) curves; every other binding is one curve."""
     curves = 0
     for b in bindings or ():
+        checkpoint()
         ty = getattr(b, "typeID", None)
         if ty is None:
             ty = getattr(b, "classID", None)
@@ -1995,6 +2097,7 @@ def quat_continuity(keys):
     negated. Non-rotation tracks pass through unchanged."""
     out, prev = [], None
     for t, v in keys:
+        checkpoint()
         q = _quat4(v)
         if prev is not None and sum(a * b for a, b in zip(prev, q)) < 0.0:
             q = tuple(-x for x in q)
@@ -2021,6 +2124,7 @@ def _track_tangents(keys):
     n = len(keys)
     out = []
     for i in range(n):
+        checkpoint()
         if n < 2:
             out.append(tuple(0.0 for _ in keys[i][1]))
             continue
@@ -2062,7 +2166,9 @@ def _hermite_curve_ok(cur, original, channel, tol):
     tangents = _track_tangents(cur)
     j = 0
     for t, v in original:
+        checkpoint()
         while j + 1 < len(cur) - 1 and t > cur[j + 1][0]:
+            checkpoint()
             j += 1
         a, b = cur[j], cur[j + 1]
         dt = b[0] - a[0]
@@ -2081,9 +2187,11 @@ def _reduce_track_hermite(keys, channel, tol):
     cur = list(keys)
     changed = True
     while changed:
+        checkpoint()
         changed = False
         i = 1
         while i < len(cur) - 1:
+            checkpoint()
             cand = cur[:i] + cur[i + 1:]
             if _hermite_curve_ok(cand, keys, channel, tol):
                 cur = cand
@@ -2112,12 +2220,14 @@ def reduce_track_keys(keys, channel, pos_tol=ANIM_REDUCE_POS_TOL, rot_tol=ANIM_R
     keep[0] = keep[-1] = True
     stack = [(0, len(colored) - 1)]
     while stack:
+        checkpoint()
         lo, hi = stack.pop()
         if hi - lo < 2:
             continue
         worst, worst_err = -1, 0.0
         dt = colored[hi][0] - colored[lo][0]
         for k in range(lo + 1, hi):
+            checkpoint()
             u = 0.0 if dt <= 0.0 else max(0.0, min(1.0, (colored[k][0] - colored[lo][0]) / dt))
             got = _lerp_values(channel, colored[lo][1], colored[hi][1], u)
             err = _curve_error(channel, got, colored[k][1])
@@ -2141,8 +2251,10 @@ def reduce_animation_clips(clips, rep=None, pos_tol=ANIM_REDUCE_POS_TOL, rot_tol
                            scale_tol=ANIM_REDUCE_SCALE_TOL, mode="linear"):
     out, before, after = [], 0, 0
     for clip in clips:
+        checkpoint()
         tracks = []
         for tr in (clip.get("tracks") or ()):
+            checkpoint()
             keys = tr.get("keys") or ()
             before += len(keys)
             reduced = reduce_track_keys(keys, int(tr.get("channel", 0)), pos_tol=pos_tol, rot_tol=rot_tol,
@@ -2189,22 +2301,30 @@ def decode_animation_clip(d, path_map=None, rep=None):
         if getattr(d, "m_PPtrCurves", None):
             skip("legacy_pptr_curves")
         for b in (getattr(d, "m_PositionCurves", None) or ()):
+            checkpoint()
             for k in (getattr(getattr(b, "curve", None), "m_Curve", None) or ()):
+                checkpoint()
                 v = k.value if hasattr(k, "value") else k.get("value")
                 t = k.time if hasattr(k, "time") else k.get("time")
                 _track_add(tracks, getattr(b, "path", ""), ANIM_CH_POS, t, (v.x, v.y, v.z) if hasattr(v, "x") else v[:3])
         for b in (getattr(d, "m_RotationCurves", None) or ()):
+            checkpoint()
             for k in (getattr(getattr(b, "curve", None), "m_Curve", None) or ()):
+                checkpoint()
                 v = k.value if hasattr(k, "value") else k.get("value")
                 t = k.time if hasattr(k, "time") else k.get("time")
                 _track_add(tracks, getattr(b, "path", ""), ANIM_CH_ROT, t, (v.x, v.y, v.z, v.w) if hasattr(v, "x") else v[:4])
         for b in (getattr(d, "m_EulerCurves", None) or ()):
+            checkpoint()
             for k in (getattr(getattr(b, "curve", None), "m_Curve", None) or ()):
+                checkpoint()
                 v = k.value if hasattr(k, "value") else k.get("value")
                 t = k.time if hasattr(k, "time") else k.get("time")
                 _track_add(tracks, getattr(b, "path", ""), ANIM_CH_EULER, t, (v.x, v.y, v.z) if hasattr(v, "x") else v[:3])
         for b in (getattr(d, "m_ScaleCurves", None) or ()):
+            checkpoint()
             for k in (getattr(getattr(b, "curve", None), "m_Curve", None) or ()):
+                checkpoint()
                 v = k.value if hasattr(k, "value") else k.get("value")
                 t = k.time if hasattr(k, "time") else k.get("time")
                 _track_add(tracks, getattr(b, "path", ""), ANIM_CH_SCALE, t, (v.x, v.y, v.z) if hasattr(v, "x") else v[:3])
@@ -2250,10 +2370,12 @@ def decode_animation_clip(d, path_map=None, rep=None):
             if streamed is not None:
                 frames = streamed_clip_frames(streamed)
                 for fi in range(1, len(frames) - 1):
+                    checkpoint()
                     t, keys = frames[fi]
                     vals = [k[1][3] for k in keys]
                     ci = 0
                     while ci < len(keys):
+                        checkpoint()
                         ci += read_curve(keys[ci][0], t, vals, 0, ci)
             if dense is not None:
                 fc = int(getattr(dense, "m_FrameCount", 0) or 0)
@@ -2262,23 +2384,29 @@ def decode_animation_clip(d, path_map=None, rep=None):
                 bt = float(getattr(dense, "m_BeginTime", 0.0) or 0.0)
                 arr = getattr(dense, "m_SampleArray", None) or ()
                 for fi in range(fc):
+                    checkpoint()
                     t = bt + fi / sr
                     off = fi * dc
                     ci = 0
                     while ci < dc:
+                        checkpoint()
                         ci += read_curve(stream_count + ci, t, arr, off, ci)
             if const is not None:
                 data = getattr(const, "data", None) or ()
                 if data:
                     for t in (0.0, stop):
+                        checkpoint()
                         ci = 0
                         while ci < len(data):
+                            checkpoint()
                             ci += read_curve(stream_count + int(getattr(dense, "m_CurveCount", 0) or 0) + ci, t, data, 0, ci)
     out_tracks = []
     for (path, ch), keys in sorted(tracks.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        checkpoint()
         keys.sort(key=lambda k: k[0])
         clean = []
         for t, v in keys:
+            checkpoint()
             if clean and abs(clean[-1][0] - t) < 1e-7:
                 clean[-1] = (t, v)
             else:
@@ -2310,6 +2438,7 @@ def animator_controller_records(ctrl, clip_index, rep=None):
         return []
     tos = {}
     for pair in (getattr(ctrl, "m_TOS", None) or ()):
+        checkpoint()
         try:
             tos[int(pair[0])] = str(pair[1])
         except Exception:                                  # noqa: BLE001
@@ -2320,6 +2449,7 @@ def animator_controller_records(ctrl, clip_index, rep=None):
     defaults = defaults if defaults is not None else type("D", (), {})()
     params = []
     for v in (getattr(values, "m_ValueArray", None) or ()):
+        checkpoint()
         pid = int(getattr(v, "m_ID", 0) or 0)
         ptype = int(getattr(v, "m_Type", 0) or 0)
         idx = int(getattr(v, "m_Index", 0) or 0)
@@ -2339,6 +2469,7 @@ def animator_controller_records(ctrl, clip_index, rep=None):
     machines = list(getattr(cc, "m_StateMachineArray", None) or ())
     out = []
     for li, lp in enumerate(layers or [type("L", (), {"data": type("L", (), {"m_StateMachineIndex": 0})()})]):
+        checkpoint()
         layer = _optr(lp)
         smi = int(getattr(layer, "m_StateMachineIndex", 0) or 0)
         if not 0 <= smi < len(machines):
@@ -2347,6 +2478,7 @@ def animator_controller_records(ctrl, clip_index, rep=None):
         sm = _optr(machines[smi])
         states = []
         for st in (getattr(sm, "m_StateConstantArray", None) or ()):
+            checkpoint()
             sd = _optr(st)
             name_id = int(getattr(sd, "m_NameID", 0) or 0)
             motion = -1
@@ -2371,6 +2503,7 @@ def animator_controller_records(ctrl, clip_index, rep=None):
         def add_transition(td, frm):
             conds = []
             for c in (getattr(td, "m_ConditionConstantArray", None) or ()):
+                checkpoint()
                 cd = _optr(c)
                 eid = int(getattr(cd, "m_EventID", 0) or 0)
                 mode = int(getattr(cd, "m_ConditionMode", 0) or 0)
@@ -2392,10 +2525,13 @@ def animator_controller_records(ctrl, clip_index, rep=None):
                                     exit_time=float(getattr(td, "m_ExitTime", 0.0) or 0.0), conditions=conds))
 
         for si, st in enumerate(getattr(sm, "m_StateConstantArray", None) or ()):
+            checkpoint()
             sd = _optr(st)
             for td in (getattr(sd, "m_TransitionConstantArray", None) or ()):
+                checkpoint()
                 add_transition(_optr(td), si)
         for td in (getattr(sm, "m_AnyStateTransitionConstantArray", None) or ()):
+            checkpoint()
             add_transition(_optr(td), ANIM_T_ANYSTATE)
         default = int(getattr(sm, "m_DefaultState", -1) or 0)
         cname = str(getattr(ctrl, "m_Name", "") or "")
@@ -2430,10 +2566,13 @@ def anim_section(anim, namer, half=None):
     key_w = ANIM_KEY_HALF_W if half else ANIM_KEY_W
     clip_rows, track_rows, key_rows = [], [], []
     for c in clips:
+        checkpoint()
         first = len(track_rows)
         for t in c.get("tracks", []):
+            checkpoint()
             kfirst = len(key_rows)
             for (kt, kv) in t.get("keys", []):
+                checkpoint()
                 v = list(kv) + [0.0] * (4 - len(kv))
                 key_rows.append((float(kt), v[0], v[1], v[2], v[3]))
             track_rows.append((namer(t.get("path", "")), int(t.get("channel", 0)), kfirst, len(t.get("keys", []))))
@@ -2441,14 +2580,19 @@ def anim_section(anim, namer, half=None):
                           int(c.get("flags", 0)), first, len(c.get("tracks", []))))
     st_rows, tr_rows, cd_rows, pm_rows, ct_rows = [], [], [], [], []
     for c in ctrls:
+        checkpoint()
         sbase, tbase, pbase = len(st_rows), len(tr_rows), len(pm_rows)
         for p in c.get("params", []):
+            checkpoint()
             pm_rows.append((namer(p.get("name", "")), int(p.get("type", 0)), float(p.get("default", 0.0)), 0))
         for s in c.get("states", []):
+            checkpoint()
             st_rows.append((namer(s.get("name", "")), len(ct_rows), int(s.get("motion", -1)), int(s.get("flags", 0)), float(s.get("speed", 1.0)), 0, 0, 0))
         for t in c.get("transitions", []):
+            checkpoint()
             cfirst = len(cd_rows)
             for cond in t.get("conditions", []):
+                checkpoint()
                 cd_rows.append((namer(cond.get("param", "")), int(cond.get("mode", 0)), float(cond.get("threshold", 0.0)), 0))
             frm = int(t.get("from_state", ANIM_T_ANYSTATE))
             to = int(t.get("to_state", -1))
@@ -2460,6 +2604,7 @@ def anim_section(anim, namer, half=None):
     offsets = [0] * 8
     o = ANIM_HDR * 4
     for i, rows in enumerate((clip_rows, track_rows, key_rows, ct_rows, st_rows, tr_rows, cd_rows, pm_rows)):
+        checkpoint()
         offsets[i] = o
         o += len(rows) * (ANIM_CLIP_W if i == 0 else ANIM_TRACK_W if i == 1 else key_w if i == 2 else ANIM_CTRL_W if i == 3
                           else ANIM_STATE_W if i == 4 else ANIM_TRANS_W if i == 5 else ANIM_COND_W if i == 6 else ANIM_PARAM_W) * 4
@@ -2467,24 +2612,33 @@ def anim_section(anim, namer, half=None):
                       len(cd_rows), len(pm_rows), *offsets, 0, 0)
     out = bytearray(hdr)
     for (nm, sr, st, sp, fl, first, cnt) in clip_rows:
+        checkpoint()
         out += struct.pack("<i3f4i", nm, sr, st, sp, fl, first, cnt, 0)
     for (pth, ch, first, cnt) in track_rows:
+        checkpoint()
         out += struct.pack("<6i2i", pth, ch, first, cnt, 0, 0, 0, 0)
     if half:
         for (t, a, b, c2, d2) in key_rows:
+            checkpoint()
             out += struct.pack("<f4e", t, _f16(a), _f16(b), _f16(c2), _f16(d2))
     else:
         for (t, a, b, c2, d2) in key_rows:
+            checkpoint()
             out += struct.pack("<5f3i", t, a, b, c2, d2, 0, 0, 0)
     for (nm, layer, default, sfirst, scount, tfirst, tcount, pfirst, pcount, a, b, c2) in ct_rows:
+        checkpoint()
         out += struct.pack("<12i", nm, layer, default, sfirst, scount, tfirst, tcount, pfirst, pcount, a, b, c2)
     for (nm, ctrl, motion, fl, speed, a, b, c2) in st_rows:
+        checkpoint()
         out += struct.pack("<4i1f3i", nm, ctrl, motion, fl, speed, a, b, c2)
     for (ctrl, frm, to, fl, dur, exit_t, cfirst, ccnt) in tr_rows:
+        checkpoint()
         out += struct.pack("<4i2f2i", ctrl, frm, to, fl, dur, exit_t, cfirst, ccnt)
     for (pnm, mode, thr, z) in cd_rows:
+        checkpoint()
         out += struct.pack("<2ifi", pnm, mode, thr, z)
     for (pnm, ptype, default, z) in pm_rows:
+        checkpoint()
         out += struct.pack("<3ii", pnm, ptype, 0, z) if False else struct.pack("<2i1f1i", pnm, ptype, default, z)
     return bytes(out), len(key_rows)
 
@@ -2498,11 +2652,13 @@ def anow_section(owners, links, namer):
     re-parent the flat renderer nodes under the rebuilt Animator hierarchy)."""
     out = bytearray(struct.pack("<4i", 1, len(owners), len(links), 0))
     for o in owners:
+        checkpoint()
         pos, quat, scl = o.get("pos", (0.0, 0.0, 0.0)), o.get("quat", (0.0, 0.0, 0.0, 1.0)), o.get("scale", (1.0, 1.0, 1.0))
         out += struct.pack("<7i1f10f2i", int(o["kind"]), int(o["source"]), int(o.get("prefab", -1)), namer(o.get("path", "")), int(o.get("controller", -1)),
                            int(o.get("clip", -1)), int(o.get("flags", 0)), float(o.get("speed", 1.0)), *[float(x) for x in pos], *[float(x) for x in quat],
                            *[float(x) for x in scl], 0, 0)
     for (oi, ni, rel) in links:
+        checkpoint()
         out += struct.pack("<4i", oi, ni, namer(rel), 0)
     return bytes(out), len(owners)
 
@@ -2512,6 +2668,7 @@ def pbrs_section(bursts):
     record 8 words: particle, time f32, min count f32, max count f32, cycles i32 (0 = infinite), interval f32, probability f32, 0."""
     out = bytearray(struct.pack("<4i", 1, len(bursts), 0, 0))
     for (pi, t, mn, mx, cyc, itv, prob) in bursts:
+        checkpoint()
         out += struct.pack("<i3f1i2f1i", int(pi), float(t), float(mn), float(mx), int(cyc), float(itv), float(prob), 0)
     return bytes(out), len(bursts)
 
@@ -2550,6 +2707,7 @@ def _validate_vatx(s, nstr, nmat, ntex):
     ao = VATX_HDR * 4
     co = ao + na * VATX_ASSET_W * 4
     for i in range(na):
+        checkpoint()
         w = struct.unpack_from("<20i", b, ao + i * VATX_ASSET_W * 4)
         nm, me, ma, t0, t1, fmt, tw, th, rows, frames, cf, cc, vb = w[:13]
         mcnt = w[19]
@@ -2572,6 +2730,7 @@ def _validate_vatx(s, nstr, nmat, ntex):
         if any(f != f or abs(f) == float("inf") for f in fl):
             raise UnityGameError("VATX asset %d bounds" % i)
         for k in range(cf, cf + cc):
+            checkpoint()
             cn, cs, cfr, fps, lp = struct.unpack_from("<3ifi", b, co + k * VATX_CLIP_W * 4)
             if not (0 <= cn < nstr and cs >= 0 and cfr >= 1 and cs + cfr <= frames and fps > 0 and lp in (0, 1)):
                 raise UnityGameError("VATX asset %d clip %d" % (i, k))
@@ -2592,8 +2751,10 @@ def _validate_pefx(s, nstr, npart):
         pb = s["PART"][0]
         _c, offs = _particle_info(pb, nstr, 1 << 30)
         for i in range(npart):
+            checkpoint()
             flags[i] = struct.unpack_from("<i", pb, offs[0] + i * PART_W * 4 + 4)[0]
     for i in range(n):
+        checkpoint()
         nm, first, cnt, pool = struct.unpack_from("<4i", b, PEFX_HDR * 4 + i * PEFX_W * 4)
         if not (0 <= nm < nstr and 0 <= first and cnt >= 1 and first + cnt <= npart and 0 <= pool <= 64):
             raise UnityGameError("PEFX effect %d" % i)
@@ -2611,6 +2772,7 @@ def _validate_anow(s, nstr, nnode, nctrl, nclip, npref):
     if ver != 1 or no < 0 or nl < 0 or len(b) != ANOW_HDR * 4 + no * ANOW_OWNER_W * 4 + nl * ANOW_LINK_W * 4:
         raise UnityGameError("ANOW size")
     for i in range(no):
+        checkpoint()
         r = struct.unpack_from("<7i", b, ANOW_HDR * 4 + i * ANOW_OWNER_W * 4)
         f = struct.unpack_from("<13f", b, ANOW_HDR * 4 + i * ANOW_OWNER_W * 4 + 28)
         if not (r[0] in (0, 1) and r[1] in (0, 1) and -1 <= r[2] < npref and 0 <= r[3] < nstr and -1 <= r[4] < nctrl and -1 <= r[5] < nclip) \
@@ -2620,6 +2782,7 @@ def _validate_anow(s, nstr, nnode, nctrl, nclip, npref):
             raise UnityGameError("ANOW owner %d prefab" % i)
     base = ANOW_HDR * 4 + no * ANOW_OWNER_W * 4
     for i in range(nl):
+        checkpoint()
         oi, ni, rel, _z = struct.unpack_from("<4i", b, base + i * ANOW_LINK_W * 4)
         if not (0 <= oi < no and 0 <= ni < nnode and 0 <= rel < nstr):
             raise UnityGameError("ANOW link %d" % i)
@@ -2635,6 +2798,7 @@ def _validate_pbrs(s, npart):
     if ver != 1 or n < 0 or len(b) != PBRS_HDR * 4 + n * PBRS_W * 4:
         raise UnityGameError("PBRS size")
     for i in range(n):
+        checkpoint()
         pi, t, mn, mx, cyc, itv, prob, _z = struct.unpack_from("<i3f1i2f1i", b, PBRS_HDR * 4 + i * PBRS_W * 4)
         if not (0 <= pi < npart and cyc >= 0 and all(math.isfinite(x) for x in (t, mn, mx, itv, prob)) and t >= 0 and 0 <= mn <= mx):
             raise UnityGameError("PBRS burst %d" % i)
@@ -2658,6 +2822,7 @@ def gradient_keys(g):
         n = int(g.get(nkey, 0) or 0)
         pts = []
         for i in range(min(8, n)):
+            checkpoint()
             ct = float(g.get(kind + "time%d" % i, 0) or 0) / 65535.0
             key = g.get("key%d" % i) or {}
             pts.append((ct, key))
@@ -2672,6 +2837,7 @@ def gradient_keys(g):
         else:
             c = pts[-1][1]
             for i in range(1, len(pts)):
+                checkpoint()
                 if t <= pts[i][0]:
                     a, b = pts[i - 1], pts[i]
                     u = 0.0 if b[0] <= a[0] else (t - a[0]) / (b[0] - a[0])
@@ -2680,13 +2846,16 @@ def gradient_keys(g):
         return (float(c.get("r", 1.0)), float(c.get("g", 1.0)), float(c.get("b", 1.0)), float(c.get("a", 1.0)))
     times = set()
     for kind, nkey in (("c", "m_NumColorKeys"), ("a", "m_NumAlphaKeys")):
+        checkpoint()
         n = int(g.get(nkey, 0) or 0)
         for i in range(min(8, n)):
+            checkpoint()
             times.add(float(g.get(kind + "time%d" % i, 0) or 0) / 65535.0)
     if not times:
         times = {0.0, 1.0}
     out = []
     for t in sorted(times):
+        checkpoint()
         col = samp("c", "m_NumColorKeys", t)
         alp = samp("a", "m_NumAlphaKeys", t)
         out.append((t, (col[0], col[1], col[2], alp[3])))
@@ -2713,6 +2882,7 @@ def skin_section(skins, namer):
     """
     rows, bone_rows, bind_rows, weight_rows = [], [], [], []
     for s in skins:
+        checkpoint()
         bones = list(s.get("bones") or ())
         weights = list(s.get("weights") or ())
         bindposes = list(s.get("bindposes") or ())
@@ -2724,11 +2894,13 @@ def skin_section(skins, namer):
         first_weight = len(weight_rows)
         first_bind = len(bind_rows)
         for b in bones:
+            checkpoint()
             p = tuple(b.get("pos", (0.0, 0.0, 0.0)))
             q = tuple(b.get("quat", (0.0, 0.0, 0.0, 1.0)))
             sc = tuple(b.get("scale", (1.0, 1.0, 1.0)))
             bone_rows.append((namer(b.get("name", "")), int(b.get("parent", -1)), *p, *q, *sc))
         for bp in bindposes:
+            checkpoint()
             if len(bp) == 16 and all(isinstance(v, (int, float)) for v in bp):
                 bind_rows.append(tuple(float(v) for v in bp))      # flat row-major (what parse_skin_section returns)
             elif len(bp) == 4 and all(len(r) == 4 for r in bp):
@@ -2750,12 +2922,16 @@ def skin_section(skins, namer):
     out = bytearray(struct.pack("<12i", 1, 0, len(rows), len(bone_rows), len(weight_rows), len(bind_rows),
                                 off_skin, off_bone, off_bind, off_weight, 0, 0))
     for r in rows:
+        checkpoint()
         out += struct.pack("<12i", *r)
     for (name, parent, px, py, pz, qx, qy, qz, qw, sx, sy, sz) in bone_rows:
+        checkpoint()
         out += struct.pack("<2i10f", name, parent, px, py, pz, qx, qy, qz, qw, sx, sy, sz)
     for bp in bind_rows:
+        checkpoint()
         out += struct.pack("<16f", *bp)
     for (indices, wts) in weight_rows:
+        checkpoint()
         out += struct.pack("<4i4f", *indices, *wts)
     return bytes(out), len(rows)
 
@@ -2774,6 +2950,7 @@ def parse_skin_section(b, nstr):
         raise UnityGameError("SKIN size")
     expect = [SKIN_HDR * 4]
     for cnt, width in ((nskin, SKIN_W), (nbone, SKIN_BONE_W), (nbind, SKIN_BIND_W), (nvert, SKIN_VERT_W)):
+        checkpoint()
         expect.append(expect[-1] + cnt * width * 4)
     off_skin, off_bone, off_bind, off_weight = w[6:10]
     if [off_skin, off_bone, off_bind, off_weight] != expect[:4]:
@@ -2781,6 +2958,7 @@ def parse_skin_section(b, nstr):
     sk = struct.unpack_from("<%di" % (nskin * SKIN_W), b, off_skin) if nskin else ()
     skins = []
     for i in range(nskin):
+        checkpoint()
         r = sk[i * SKIN_W:(i + 1) * SKIN_W]
         mesh, name, first_bone, bone_count, root, first_weight, weight_count, first_bind, bind_count, fl, _z0, _z1 = r
         if not (0 <= name < nstr and first_bone >= 0 and bone_count > 0 and first_bone + bone_count <= nbone
@@ -2790,6 +2968,7 @@ def parse_skin_section(b, nstr):
             raise UnityGameError("SKIN record %d" % i)
         bones = []
         for k in range(bone_count):
+            checkpoint()
             q = struct.unpack_from("<2i10f", b, off_bone + (first_bone + k) * SKIN_BONE_W * 4)
             if not 0 <= q[0] < nstr:
                 raise UnityGameError("SKIN bone %d name" % (first_bone + k))
@@ -2797,6 +2976,7 @@ def parse_skin_section(b, nstr):
         bindposes = [struct.unpack_from("<16f", b, off_bind + (first_bind + k) * SKIN_BIND_W * 4) for k in range(bind_count)]
         weights = []
         for k in range(weight_count):
+            checkpoint()
             q = struct.unpack_from("<4i4f", b, off_weight + (first_weight + k) * SKIN_VERT_W * 4)
             weights.append((q[:4], q[4:]))
         skins.append(dict(mesh=mesh, name=name, root=root, first_bone=first_bone, bone_count=bone_count,
@@ -2816,6 +2996,7 @@ def _validate_skin(s, nm, meshes, nstr):
     if p["count"] != s["SKIN"][1] or p["count"] < 1:
         raise UnityGameError("SKIN count")
     for i, sk in enumerate(p["skins"]):
+        checkpoint()
         mesh = sk["mesh"]
         if not 0 <= mesh < nm:
             raise UnityGameError("SKIN mesh %d" % i)
@@ -2825,21 +3006,26 @@ def _validate_skin(s, nm, meshes, nstr):
             raise UnityGameError("SKIN bind poses %d" % i)
         for k, b in enumerate(sk["bones"]):
             # Unity does not guarantee parent-first m_Bones order, so a parent may be any OTHER bone of this skin.
+            checkpoint()
             if b["parent"] != -1 and (not 0 <= b["parent"] < sk["bone_count"] or b["parent"] == k):
                 raise UnityGameError("SKIN bone %d parent" % i)
             if not all(math.isfinite(x) for x in b["pos"] + b["quat"] + b["scale"]):
                 raise UnityGameError("SKIN bone %d values" % i)
         for k in range(sk["bone_count"]):                    # parent indices are in range: reject cycles explicitly
+            checkpoint()
             seen, node = {k}, sk["bones"][k]["parent"]
             while node != -1:
+                checkpoint()
                 if node in seen:
                     raise UnityGameError("SKIN bone %d cycle" % i)
                 seen.add(node)
                 node = sk["bones"][node]["parent"]
         for bp in sk["bindposes"]:
+            checkpoint()
             if not all(math.isfinite(x) for x in bp):
                 raise UnityGameError("SKIN bind pose %d" % i)
         for k, (indices, wts) in enumerate(sk["weights"]):
+            checkpoint()
             if not all(0 <= x < sk["bone_count"] for x in indices):
                 raise UnityGameError("SKIN weight %d index" % i)
             if not all(math.isfinite(x) and x >= 0.0 for x in wts):
@@ -2851,6 +3037,7 @@ def _validate_skin(s, nm, meshes, nstr):
             if abs(sum(wts) - 1.0) > 1e-3:
                 raise UnityGameError("SKIN weight %d sum" % i)
             for kk in range(4):
+                checkpoint()
                 if wts[kk] == 0.0 and indices[kk] != 0:
                     raise UnityGameError("SKIN weight %d unused index" % i)
 
@@ -2877,6 +3064,7 @@ def _dung_door_flags(door):
                      ("avoid_rotating_door_prefab", DUNG_DOOR_AVOID_ROTATE_DOOR), ("avoid_rotating_blocker_prefab", DUNG_DOOR_AVOID_ROTATE_BLOCKER),
                      ("hide_conditional_objects", DUNG_DOOR_HIDE_CONDITIONAL), ("entrance", DUNG_DOOR_ENTRANCE), ("exit", DUNG_DOOR_EXIT),
                      ("obsolete_socket_group", DUNG_DOOR_OBSOLETE_SOCKET_GROUP)):
+        checkpoint()
         if door.get(key):
             fl |= bit
     return fl
@@ -2905,6 +3093,7 @@ def dungeon_section(dungeon, namer):
         if isinstance(value, int):
             return value if 0 <= value < len(tiles) else -1
         for i, t in enumerate(tiles):
+            checkpoint()
             if str(t.get("name", "")) == str(value):
                 return i
         return -1
@@ -2915,6 +3104,7 @@ def dungeon_section(dungeon, namer):
         if isinstance(value, int):
             return value if 0 <= value < len(tilesets) else -1
         for i, t in enumerate(tilesets):
+            checkpoint()
             if str(t.get("name", "")) == str(value):
                 return i
         return -1
@@ -2932,9 +3122,12 @@ def dungeon_section(dungeon, namer):
         return socket_ix[name]
 
     for s in sockets_in:
+        checkpoint()
         add_socket(s)
     for t in tiles:
+        checkpoint()
         for d in (t.get("doorways") or ()):
+            checkpoint()
             val = d.get("socket", d.get("socket_name", ""))
             if val not in ("", None):
                 add_socket(val if isinstance(val, dict) else {"name": str(val), "size": d.get("socket_size") or (0.0, 0.0)})
@@ -2950,28 +3143,35 @@ def dungeon_section(dungeon, namer):
     # tileset ranges, then tile-owned ranges (both point into the same TREF table)
     trefs, tileset_ranges, tile_ranges = [], [], []
     for i, ts in enumerate(tilesets):
+        checkpoint()
         first = len(trefs)
         for r in (ts.get("tile_refs") or ()):
+            checkpoint()
             tsi, ti, main, branch = ref_fields(r)
             trefs.append((i, ti, main, branch))
         tileset_ranges.append((first, len(trefs) - first))
     for i, t in enumerate(tiles):
+        checkpoint()
         first = len(trefs)
         for r in (t.get("tile_refs") or ()):
+            checkpoint()
             tsi, ti, main, branch = ref_fields(r)
             trefs.append((tsi, i, main, branch))
         tile_ranges.append((first, len(trefs) - first))
 
     tile_bytes, door_bytes, door_count = bytearray(), bytearray(), 0
     for i, t in enumerate(tiles):
+        checkpoint()
         c, e = _dung_bounds_pair(t)
         fl = int(t.get("flags", 0) or 0)
         for key, bit in (("bounds_override", DUNG_TILE_BOUNDS_OVERRIDE), ("allow_rotation", DUNG_TILE_ALLOW_ROTATION),
                          ("entrance", DUNG_TILE_ENTRANCE), ("exit", DUNG_TILE_EXIT), ("bounds_computed", DUNG_TILE_BOUNDS_COMPUTED)):
+            checkpoint()
             if t.get(key):
                 fl |= bit
         first_d = door_count
         for d in (t.get("doorways") or ()):
+            checkpoint()
             pos = tuple(float(x) for x in (d.get("pos") or d.get("local_pos") or (0, 0, 0)))
             quat = tuple(float(x) for x in (d.get("quat") or d.get("local_rot") or d.get("rot") or (0, 0, 0, 1)))
             sock = d.get("socket", d.get("socket_name", ""))
@@ -2988,14 +3188,17 @@ def dungeon_section(dungeon, namer):
 
     tset_bytes = bytearray()
     for i, ts in enumerate(tilesets):
+        checkpoint()
         pid = int(ts.get("path_id", 0) or 0)
         first, count = tileset_ranges[i]
         tset_bytes += struct.pack("<8i", namer(str(ts.get("name", ""))), namer(str(ts.get("file", ""))), _i32(pid & 0xFFFFFFFF),
                                   _i32((pid >> 32) & 0xFFFFFFFF), first, count, int(ts.get("flags", 0) or 0), 0)
     flow_bytes, flow_refs = bytearray(), []
     for f in flows:
+        checkpoint()
         first = len(flow_refs)
         for v in (f.get("tilesets") or ()):
+            checkpoint()
             tsi = tileset_index(v)
             if tsi >= 0:
                 flow_refs.append((tsi, 0))
@@ -3008,6 +3211,7 @@ def dungeon_section(dungeon, namer):
                       len(flow_refs), 0)
     out += bytes(tile_bytes) + bytes(door_bytes)
     for i in range(len(socket_names)):
+        checkpoint()
         out += struct.pack("<i2f3i", namer(socket_names[i]), socket_sizes[i][0], socket_sizes[i][1], 0, 0, 0)
     out += bytes(tset_bytes) + tref_bytes + bytes(flow_bytes) + fref_bytes
     return out, len(tiles)
@@ -3037,10 +3241,12 @@ def decode_dungeon_section(b, names):
     frw = struct.unpack_from("<%di" % (nfr * DUNG_FREF_W), b, o) if nfr else ()
     sockets = []
     for i in range(nsk):
+        checkpoint()
         r, rf = sw[i * DUNG_SOCK_W:(i + 1) * DUNG_SOCK_W], sf[i * DUNG_SOCK_W:(i + 1) * DUNG_SOCK_W]
         sockets.append(dict(name=names[r[0]], size=(rf[1], rf[2]), flags=r[3]))
     doorways = []
     for i in range(nd):
+        checkpoint()
         r, rf = dw[i * DUNG_DOOR_W:(i + 1) * DUNG_DOOR_W], df[i * DUNG_DOOR_W:(i + 1) * DUNG_DOOR_W]
         sidx = r[2]
         doorways.append(dict(tile=r[0], name=names[r[1]], socket=sidx, socket_name=(sockets[sidx]["name"] if 0 <= sidx < len(sockets) else ""),
@@ -3049,6 +3255,7 @@ def decode_dungeon_section(b, names):
                              path_id=(r[14] << 32) | (r[13] & 0xFFFFFFFF)))
     tiles = []
     for i in range(nt):
+        checkpoint()
         r, rf = tw[i * DUNG_TILE_W:(i + 1) * DUNG_TILE_W], struct.unpack_from("<%df" % DUNG_TILE_W, b, DUNG_HDR * 4 + i * DUNG_TILE_W * 4)
         tiles.append(dict(name=names[r[0]], file=names[r[1]], path_id=(r[3] << 32) | (r[2] & 0xFFFFFFFF),
                           bounds=dict(centre=(rf[4], rf[5], rf[6]), extent=(rf[7], rf[8], rf[9])),
@@ -3056,28 +3263,35 @@ def decode_dungeon_section(b, names):
                           first_doorway=r[10], doorway_count=r[11], flags=r[12], first_tile_ref=r[13], tile_ref_count=r[14],
                           doorways=[], tile_refs=[]))
     for di, d in enumerate(doorways):
+        checkpoint()
         if 0 <= d["tile"] < nt:
             tiles[d["tile"]]["doorways"].append(di)
     tilesets = []
     for i in range(nts):
+        checkpoint()
         r = tsw[i * DUNG_TSET_W:(i + 1) * DUNG_TSET_W]
         tilesets.append(dict(name=names[r[0]], file=names[r[1]], path_id=(r[3] << 32) | (r[2] & 0xFFFFFFFF),
                              first_tile_ref=r[4], tile_ref_count=r[5], flags=r[6], tile_refs=[]))
     tile_refs = []
     for i in range(ntr):
+        checkpoint()
         r, rf = trw[i * DUNG_TREF_W:(i + 1) * DUNG_TREF_W], trf[i * DUNG_TREF_W:(i + 1) * DUNG_TREF_W]
         tile_refs.append(dict(tileset=r[0], tile=r[1], main=rf[2], branch=rf[3]))
     for i, ts in enumerate(tilesets):
+        checkpoint()
         ts["tile_refs"] = list(range(ts["first_tile_ref"], ts["first_tile_ref"] + ts["tile_ref_count"]))
     for ti, t in enumerate(tiles):
+        checkpoint()
         t["tile_refs"] = [i for i, r in enumerate(tile_refs) if r["tile"] == ti]
     flows = []
     for i in range(nf):
+        checkpoint()
         r = fw[i * DUNG_FLOW_W:(i + 1) * DUNG_FLOW_W]
         flows.append(dict(name=names[r[0]], file=names[r[1]], path_id=(r[3] << 32) | (r[2] & 0xFFFFFFFF),
                           first_tileset=r[4], tileset_count=r[5], flags=r[6]))
     flow_refs = [dict(tileset=frw[i], reserved=frw[i + 1]) for i in range(0, len(frw), DUNG_FREF_W)]
     for f in flows:
+        checkpoint()
         f["tilesets"] = [flow_refs[i]["tileset"] for i in range(f["first_tileset"], f["first_tileset"] + f["tileset_count"])]
     return dict(version=ver, flags=fl, tiles=tiles, doorways=doorways, sockets=sockets, tilesets=tilesets, tile_refs=tile_refs,
                 flows=flows, flow_refs=flow_refs,
@@ -3103,6 +3317,7 @@ def _validate_dungeon(s, nstr):
     except (struct.error, IndexError, UnicodeDecodeError):
         raise UnityGameError("DUNG records")
     for i, t in enumerate(d["tiles"]):
+        checkpoint()
         if not (0 <= t["first_doorway"] <= nd and t["doorway_count"] >= 0 and t["first_doorway"] + t["doorway_count"] <= nd):
             raise UnityGameError("DUNG tile %d doorways" % i)
         if t["flags"] & ~(DUNG_TILE_BOUNDS_OVERRIDE | DUNG_TILE_ALLOW_ROTATION | DUNG_TILE_ENTRANCE | DUNG_TILE_EXIT | DUNG_TILE_BOUNDS_COMPUTED):
@@ -3112,6 +3327,7 @@ def _validate_dungeon(s, nstr):
         if not (0 <= t["first_tile_ref"] <= ntr and t["tile_ref_count"] >= 0 and t["first_tile_ref"] + t["tile_ref_count"] <= ntr):
             raise UnityGameError("DUNG tile %d refs" % i)
     for i, door in enumerate(d["doorways"]):
+        checkpoint()
         if not 0 <= door["tile"] < nt or not (-1 <= door["socket"] < nsk):
             raise UnityGameError("DUNG doorway %d" % i)
         if door["flags"] & ~0x3FF:
@@ -3119,18 +3335,23 @@ def _validate_dungeon(s, nstr):
         if not all(math.isfinite(x) for x in door["pos"] + door["quat"]) or door["connector_count"] < 0 or door["blocker_count"] < 0:
             raise UnityGameError("DUNG doorway %d values" % i)
     for i, sock in enumerate(d["sockets"]):
+        checkpoint()
         if not all(math.isfinite(x) and x >= 0.0 for x in sock["size"]):
             raise UnityGameError("DUNG socket %d size" % i)
     for i, ts in enumerate(d["tilesets"]):
+        checkpoint()
         if not (0 <= ts["first_tile_ref"] <= ntr and ts["tile_ref_count"] >= 0 and ts["first_tile_ref"] + ts["tile_ref_count"] <= ntr):
             raise UnityGameError("DUNG tileset %d refs" % i)
     for i, r in enumerate(d["tile_refs"]):
+        checkpoint()
         if not (0 <= r["tileset"] < nts and -1 <= r["tile"] < nt) or not (math.isfinite(r["main"]) and math.isfinite(r["branch"])):
             raise UnityGameError("DUNG tile ref %d" % i)
     for i, f in enumerate(d["flows"]):
+        checkpoint()
         if not (0 <= f["first_tileset"] <= nfr and f["tileset_count"] >= 0 and f["first_tileset"] + f["tileset_count"] <= nfr):
             raise UnityGameError("DUNG flow %d refs" % i)
     for i, r in enumerate(d["flow_refs"]):
+        checkpoint()
         if not 0 <= r["tileset"] < nts:
             raise UnityGameError("DUNG flow ref %d" % i)
 
@@ -3172,6 +3393,7 @@ def dungeon_layout_chain(dungeon, chain, start_pos=(0.0, 0.0, 0.0), start_quat=(
                 return value
             raise UnityGameError("chain tile index %d out of range" % value)
         for i, t in enumerate(tiles):
+            checkpoint()
             if str(t.get("name", "")) == str(value):
                 return i
         raise UnityGameError("chain tile %r not found" % (value,))
@@ -3201,7 +3423,9 @@ def dungeon_layout_chain(dungeon, chain, start_pos=(0.0, 0.0, 0.0), start_quat=(
         next_doors = doors_of(ti)
         cand = []
         for pi in prev_doors:
+            checkpoint()
             for ni in next_doors:
+                checkpoint()
                 rank = _dung_socket_match(flat_doors[pi], flat_doors[ni])
                 if rank >= 0:
                     cand.append((rank, pi, ni))
@@ -3209,6 +3433,7 @@ def dungeon_layout_chain(dungeon, chain, start_pos=(0.0, 0.0, 0.0), start_quat=(
             failed_at[0] = step
             return None
         for _rank, pi, ni in sorted(cand):
+            checkpoint()
             pp, pq = _dung_doorway_for(tiles[prev["tile"]], flat_doors[pi])
             np_, nq = _dung_doorway_for(tiles[ti], flat_doors[ni])
             pm = mat_trs(pp, pq, (1.0, 1.0, 1.0))
@@ -3248,6 +3473,7 @@ def _tget(o, *names, default=None):
     if o is None:
         return default
     for n in names:
+        checkpoint()
         try:
             v = o.get(n) if isinstance(o, dict) else getattr(o, n)
         except Exception:                                      # noqa: BLE001
@@ -3292,6 +3518,7 @@ def _theights(raw, count):
         return out + [0] * (count - n)
     out = []
     for v in list(raw or ())[:count]:
+        checkpoint()
         try:
             out.append(max(0, min(65535, int(round(float(v))))))
         except (TypeError, ValueError):
@@ -3331,8 +3558,10 @@ def terrain_heightmap(td):
         # Terrain holes are serialized at their own resolution; resample nearest to the heightmap grid the mesh uses.
         mask = bytearray(res * res)
         for z in range(res):
+            checkpoint()
             sz = min(hres - 1, z * hres // res)
             for x in range(res):
+                checkpoint()
                 sx = min(hres - 1, x * hres // res)
                 if hlist[sz * hres + sx] > 0:
                     mask[z * res + x] = 1
@@ -3368,6 +3597,7 @@ def pack_terrain_holes(holes, res):
         return b""
     out = bytearray((int(res) * int(res) + 7) // 8)
     for i, v in enumerate(holes):
+        checkpoint()
         if v:
             out[i >> 3] |= 1 << (i & 7)
     return bytes(out)
@@ -3389,7 +3619,9 @@ def terrain_grid_mesh(heights, res, size, packed_res, holes=None, tile=(1.0, 1.0
     ox, oz = float(tile_offset[0]), float(tile_offset[1])
     v, nrm, uv = [], [], []
     for j in range(rows):
+        checkpoint()
         for i in range(rows):
+            checkpoint()
             x, z = i * dx, j * dz
             y = hs[j * rows + i] / 65535.0 * sy
             v.append((x, y, z))
@@ -3406,7 +3638,9 @@ def terrain_grid_mesh(heights, res, size, packed_res, holes=None, tile=(1.0, 1.0
     seg = rows - 1
     hole = holes or b""
     for j in range(seg):
+        checkpoint()
         for i in range(seg):
+            checkpoint()
             ix0, ix1 = idx[i], idx[i + 1]
             iz0, iz1 = idx[j], idx[j + 1]
             a, b, c, d = j * rows + i, (j + 1) * rows + i, j * rows + i + 1, (j + 1) * rows + i + 1
@@ -3439,6 +3673,7 @@ def terrain_section(terrains, namer):
     tree_total = detail_total = layer_total = splat_count = 0
     gflags = TERR_F_HEIGHTS | TERR_F_MESH
     for ti, t in enumerate(terrains):
+        checkpoint()
         hb = bytes(t.get("heights") or b"")
         h_off = len(thmp) // 2
         thmp += hb
@@ -3450,6 +3685,7 @@ def terrain_section(terrains, namer):
         layers = list(t.get("layers") or ())
         first_layer = len(tlay) // (TERR_LAYER_W * 4)
         for l in layers:
+            checkpoint()
             tlay += struct.pack("<4i4f4f", int(l.get("diffuse", -1)), int(l.get("normal", -1)), int(l.get("mask", -1)),
                                 int(l.get("flags", 0)), float(l.get("tile", (1.0, 1.0))[0]), float(l.get("tile", (1.0, 1.0))[1]),
                                 float(l.get("offset", (0.0, 0.0))[0]), float(l.get("offset", (0.0, 0.0))[1]),
@@ -3505,6 +3741,7 @@ def parse_terrain_section(b, nstr):
     out = dict(version=1, flags=w[1], count=n, trees=w[3], details=w[4], layers=w[5], splats=w[6], heights=w[14],
                terrains=[], layers_list=[], splats_list=[])
     for i in range(n):
+        checkpoint()
         r = struct.unpack_from("<2i3f4f3f3f9if7i", b, trec_off + i * TERR_REC_W * 4)
         res, packed, stride, hoff, splat_res, first_layer, nlayer, fl = r[15:23]
         cnt = packed * packed
@@ -3518,9 +3755,11 @@ def parse_terrain_section(b, nstr):
                                     first_tree=r[25], tree_count=r[26], first_detail=r[27], detail_count=r[28],
                                     splat_tex=r[29], holes_offset=r[30], holes_res=hole_res, heights=heights, holes=holes))
     for i in range(w[6]):
+        checkpoint()
         r = struct.unpack_from("<8i", b, tspl_off + i * TERR_SPLAT_W * 4)
         out["splats_list"].append(dict(terrain=r[0], tex=r[1], res=r[2], layer_count=r[3], first_layer=r[4], flags=r[5]))
     for i in range(w[5]):
+        checkpoint()
         r = struct.unpack_from("<4i4f4f", b, tlay_off + i * TERR_LAYER_W * 4)
         out["layers_list"].append(dict(diffuse=r[0], normal=r[1], mask=r[2], flags=r[3], tile=r[4:6], offset=r[6:8],
                                        metallic=r[8], smoothness=r[9], normal_scale=r[10]))
@@ -3550,6 +3789,7 @@ def _validate_terrain(s, nm, nn_, ntex, nstr, nmat):
     if w[14] * 2 != thol_off - thmp_off:
         raise UnityGameError("TERR THMP size")
     for i in range(cnt):
+        checkpoint()
         r = struct.unpack_from("<2i3f4f3f3f9if7i", b, trec_off + i * TERR_REC_W * 4)
         node, name = r[0], r[1]
         res, packed, stride, hoff, splat_res, first_layer, nlayer, fl = r[15:23]
@@ -3574,10 +3814,12 @@ def _validate_terrain(s, nm, nn_, ntex, nstr, nmat):
         if r[25] < 0 or r[26] < 0 or r[27] < 0 or r[28] < 0 or r[25] + r[26] > w[3] or r[27] + r[28] > w[4]:
             raise UnityGameError("TERR record %d instance range" % i)
     for i in range(w[6]):
+        checkpoint()
         r = struct.unpack_from("<8i", b, tspl_off + i * TERR_SPLAT_W * 4)
         if not (0 <= r[0] < cnt and 0 <= r[1] < ntex and r[2] >= 0 and 0 <= r[3] and 0 <= r[4] and r[4] + r[3] <= w[5]):
             raise UnityGameError("TERR splat %d" % i)
     for i in range(w[5]):
+        checkpoint()
         r = struct.unpack_from("<4i4f4f", b, tlay_off + i * TERR_LAYER_W * 4)
         if not (-1 <= r[0] < ntex and -1 <= r[1] < ntex and -1 <= r[2] < ntex):
             raise UnityGameError("TERR layer %d textures" % i)
@@ -3646,6 +3888,7 @@ class PackBuilder:
             first = len(self.vat_bone) // (VBON_W * 4)
             mesh_d = bake["mesh"]
             for ids, ws in zip(mesh_d["uv2"], mesh_d["uv3"]):
+                checkpoint()
                 self.vat_bone += struct.pack("<8f", *ids, *ws)
         self.vats.append(dict(name=name, mesh=int(mesh), material=int(material), material_count=(int(material_count) if material >= 0 else 0), tex0=t0, tex1=t1, format=fmt, width=m["width"], height=m["height"], rows=m.get("rows_per_frame", 1),
                               frames=m["total_frames"], bone_first=first, bmin=m.get("bounds_min", (0, 0, 0)), bsize=m.get("bounds_size", (1, 1, 1)),
@@ -3756,11 +3999,14 @@ class PackBuilder:
         # texture rule (a shader that ignores vertex colours must not suddenly darken a textured surface).
         # scene nodes index NMAT, prefab nodes index PNMT; both feed the same material table.
         for recs, slots in ((self.nodes, self.nmat), (self.pnodes, self.pnmat)):
+            checkpoint()
             for rec in recs:
+                checkpoint()
                 mesh, ms, mc = rec[0], rec[1], rec[2]
                 if mesh < 0 or not self.meshes[mesh]["col"]:
                     continue
                 for k in range(mc):
+                    checkpoint()
                     mat = self.mats[slots[ms + k]]
                     if mat["tex"] < 0 and mat["emtex"] < 0 and not (mat["flags"] & F_VCOL):
                         mat["flags"] |= F_VCOL
@@ -3769,6 +4015,7 @@ class PackBuilder:
         vuv1 = bytearray()
         mn, mx = [1e30] * 3, [-1e30] * 3
         for mi, m in enumerate(self.meshes):
+            checkpoint()
             vc = len(m["v"])
             use_uv1 = bool(m.get("lm") and m.get("uv1"))
             fl = (1 if m["n"] else 0) | (2 if m["uv"] else 0) | (4 if m["col"] else 0) | (8 if use_uv1 else 0)
@@ -3778,6 +4025,7 @@ class PackBuilder:
             else:
                 mesh_w += [v0, vc, i0, ic, len(sub_w) // 2, len(m["subs"]), fl, 0]
                 for k in range(vc):
+                    checkpoint()
                     vpos += struct.pack("<3f", *m["v"][k])
                     vnrm += struct.pack("<3f", *(m["n"][k] if m["n"] else (0.0, 0.0, 0.0)))
                     vuv += struct.pack("<2f", *(m["uv"][k] if m["uv"] else (0.0, 0.0)))
@@ -3786,11 +4034,13 @@ class PackBuilder:
                     if any_uv1:
                         vuv1 += struct.pack("<2f", *(m["uv1"][k] if use_uv1 else (0.0, 0.0)))
                 for t in m["subs"]:
+                    checkpoint()
                     idx += struct.pack("<%di" % len(t), *t)
                 v0 += vc
                 i0 += ic
             at = 0
             for t in m["subs"]:
+                checkpoint()
                 sub_w += [at, len(t)]
                 at += len(t)
             tot_v += vc
@@ -3799,6 +4049,7 @@ class PackBuilder:
         for m in self.mats:
             # words 19..23: HDRP Lit extras (normal map index, mask map index, normal scale / metallic / smoothness as f32 bits).
             # They stay 0 for every other class, so older pack layouts are byte-identical there.
+            checkpoint()
             if m["cls"] == CLASS_HDRPLIT:
                 extras = (m["normal_tex"], m["mask_tex"], _f32bits(m["normal_scale"]), _f32bits(m["metallic"]), _f32bits(m["smoothness"]))
             elif m.get("detail_tex", -1) >= 0:            # optional detail layer of the lit / unlit / cutout families (UT2004): detail texture + 1, f32 UV scale bits
@@ -3811,9 +4062,11 @@ class PackBuilder:
         texd = bytes(texd_writer.buf)
         nodes = bytearray()
         for (mesh, ms, mc, fl, nm, pos, q, sc, lm) in self.nodes:
+            checkpoint()
             lmi, lst = (lm[0] + 1, lm[1]) if lm is not None and self.meshes[mesh].get("uv1") else (0, (0.0, 0.0, 0.0, 0.0))
             nodes += struct.pack("<6i3f4f3f4f", mesh, ms, mc, fl, nm, lmi, *pos, *q, *sc, *lst)
             for i in range(3):
+                checkpoint()
                 mn[i], mx[i] = min(mn[i], pos[i]), max(mx[i], pos[i])
         nmat = struct.pack("<%di" % len(self.nmat), *self.nmat)
         boxc = b"".join(struct.pack("<16f", *b) for b in self.boxes)
@@ -3824,6 +4077,7 @@ class PackBuilder:
         lght = b"".join(struct.pack("<16f", *l) for l in self.lights)
         audi, audd = bytearray(), bytearray()
         for i, a in enumerate(self.audio):
+            checkpoint()
             if aud_in_main is not None and i not in aud_in_main:
                 audi += struct.pack("<8i", a["rate"], 1, len(a["pcm"]) // 4, 0, a["name"], AUDI_EXTERNAL, 0, 0)
                 continue
@@ -3840,6 +4094,7 @@ class PackBuilder:
             meta["counts"]["prefab_nodes"] = len(self.pnodes)
         for k, n in (("lightmaps", len(self.lightmaps)), ("texts", len(self.texts)), ("fonts", len(self.fonts)), ("capsules", len(self.capsules)),
                      ("spheres", len(self.spheres)), ("rigidbodies", len(self.rigidbodies)), ("joints", len(self.joints)), ("mesh_parts", len(set(mesh_part.values())) if ext else 0)):
+            checkpoint()
             if n:
                 meta["counts"][k] = n
         if self.anim and (self.anim.get("clips") or self.anim.get("controllers")):
@@ -3856,18 +4111,23 @@ class PackBuilder:
             meta["counts"]["dungeon_tiles"] = len(self.dungeon.get("tiles") or ())
             meta["counts"]["dungeon_doorways"] = sum(len(t.get("doorways") or ()) for t in (self.dungeon.get("tiles") or ()))
             for t in (self.dungeon.get("tiles") or ()):
+                checkpoint()
                 self.name(t.get("name", ""))
                 self.name(t.get("file", ""))
                 for dr in (t.get("doorways") or ()):
+                    checkpoint()
                     self.name(dr.get("name", ""))
                     sv = dr.get("socket", dr.get("socket_name", ""))
                     self.name(_dung_socket_name_size(sv)[0] if isinstance(sv, dict) else str(sv or ""))
             for so in (self.dungeon.get("sockets") or ()):
+                checkpoint()
                 self.name(so.get("name", ""))
             for ts in (self.dungeon.get("tilesets") or ()):
+                checkpoint()
                 self.name(ts.get("name", ""))
                 self.name(ts.get("file", ""))
             for fl in (self.dungeon.get("flows") or ()):
+                checkpoint()
                 self.name(fl.get("name", ""))
                 self.name(fl.get("file", ""))
         if self.terrains:
@@ -3885,35 +4145,49 @@ class PackBuilder:
             meta["counts"]["data_fields"] = dcounts["fields"]
         if self.anim:
             for c in (self.anim.get("clips") or ()):
+                checkpoint()
                 self.name(c.get("name", ""))
                 for t in (c.get("tracks") or ()):
+                    checkpoint()
                     self.name(t.get("path", ""))
             for c in (self.anim.get("controllers") or ()):
+                checkpoint()
                 self.name(c.get("name", ""))
                 for s in (c.get("states") or ()):
+                    checkpoint()
                     self.name(s.get("name", ""))
                 for t in (c.get("transitions") or ()):
+                    checkpoint()
                     for cond in (t.get("conditions") or ()):
+                        checkpoint()
                         self.name(cond.get("param", ""))
                 for p in (c.get("params") or ()):
+                    checkpoint()
                     self.name(p.get("name", ""))
         if self.particles:
             for p in self.particles:
+                checkpoint()
                 self.name(p.get("name", ""))
         for e in self.effects:
+            checkpoint()
             if isinstance(e[0], str):
                 self.name(e[0])
         for a in self.vats:
+            checkpoint()
             self.name(a["name"])
             for c in a["clips"]:
+                checkpoint()
                 self.name(c[0])
         if self.skins:
             for sk in self.skins:
+                checkpoint()
                 self.name(sk.get("name", ""))
                 for b in (sk.get("bones") or ()):
+                    checkpoint()
                     self.name(b.get("name", ""))
         if self.terrains:
             for t in self.terrains:
+                checkpoint()
                 self.name(t.get("name", ""))
         indx = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
         strs = "\n".join(self.names).encode("utf-8")
@@ -3945,6 +4219,7 @@ class PackBuilder:
         if self.texts:
             tx = bytearray()
             for (path, text, size, col, align, fl, pos, q, sc, rect, font, nm) in self.texts:
+                checkpoint()
                 tx += struct.pack("<2i1f4f2i3f4f3f2f3i", path, text, size, *col, align, fl, *pos, *q, *sc, *rect, font, nm, 0)
             secs.append(("TEXT", bytes(tx), len(self.texts)))
         if self.prof:
@@ -3992,15 +4267,18 @@ class PackBuilder:
         if self.prefabs:
             pref = bytearray()
             for p in self.prefabs:
+                checkpoint()
                 pref += struct.pack("<8i", p["name"], p["first"], p["count"], _i32(p["id"] & 0xFFFFFFFF), _i32((p["id"] >> 32) & 0xFFFFFFFF), p["file"], 0, 0)
             secs.append(("PREF", bytes(pref), len(self.prefabs)))
             pn = bytearray()
             for (mesh, ms, mc, fl, nm, parent, pos, q, sc, box) in self.pnodes:
+                checkpoint()
                 b = box if box is not None else ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
                 pn += struct.pack("<6i10f6f2i", mesh, ms, mc, fl, nm, parent, *pos, *q, *sc, *b[0], *b[1], 0, 0)
             secs.append(("PNOD", bytes(pn), len(self.pnodes)))
             secs.append(("PNMT", struct.pack("<%di" % len(self.pnmat), *self.pnmat), len(self.pnmat)))
         for tag, blob, cnt in self.extra:
+            checkpoint()
             secs.append((tag, bytes(blob), cnt))
         if mani:
             secs.append(("MANI", bytes(mani), (len(mani) - MANI_HDR * 4) // (MANI_W * 4)))
@@ -4014,6 +4292,7 @@ class PackBuilder:
         """greedy deterministic groups of indices whose payload bytes + reserve fit into limit."""
         groups, cur, used = [], [], 0
         for i in indices:
+            checkpoint()
             sz = sizes[i]
             if sz + reserve > limit:
                 raise UnityGameError("part item %d needs %d bytes > %d (string download cap)" % (i, sz + reserve, limit))
@@ -4030,6 +4309,7 @@ class PackBuilder:
         table = bytearray()
         off = 0
         for i in indices:
+            checkpoint()
             data = payload[i]
             _check_i32_offset(slice_tag, off, len(data))
             table += struct.pack("<3i", i, off, len(data))
@@ -4046,6 +4326,7 @@ class PackBuilder:
         blobs = {t: bytearray() for t in tags}
         table = bytearray()
         for i in indices:
+            checkpoint()
             m = self.meshes[i]
             use_uv1 = bool(m.get("lm") and m.get("uv1"))
             stream = {
@@ -4058,6 +4339,7 @@ class PackBuilder:
             }
             offs = []
             for t in tags:
+                checkpoint()
                 off = len(blobs[t]) if stream[t] else -1
                 if off >= 0:
                     _check_i32_offset("mesh part " + t, off, len(stream[t]))
@@ -4109,6 +4391,7 @@ class PackBuilder:
         mesh_sel = set(all_mesh)
         mesh_bytes = sum(self._mesh_main_size(i, any_col, any_uv1) for i in all_mesh)
         while mesh_sel and fixed + mesh_bytes > part_limit - reserve:
+            checkpoint()
             i = max(mesh_sel)
             mesh_sel.discard(i)
             mesh_bytes -= self._mesh_main_size(i, any_col, any_uv1)
@@ -4117,11 +4400,13 @@ class PackBuilder:
         base = _pack_size(self._sections(meta, set(), set(), mesh_in_main=mesh_sel, mesh_part={i: 0 for i in all_mesh if i not in mesh_sel}))
         data_sum = sum(len(t["data"]) for t in self.texs)
         for i in sorted(all_tex, reverse=True):
+            checkpoint()
             if base + data_sum <= part_limit - reserve:
                 break
             tex_sel.discard(i)
             data_sum -= len(self.texs[i]["data"])
         while True:
+            checkpoint()
             ext_tex = [i for i in all_tex if i not in tex_sel]
             ext_aud = [i for i in all_aud if i not in aud_sel]
             ext_mesh = [i for i in all_mesh if i not in mesh_sel]
@@ -4131,20 +4416,26 @@ class PackBuilder:
             parts = []
             pres = min(64 * 1024, max(1024, part_limit // 16))
             for n, group in enumerate(self._slice_groups(ext_tex, tex_sizes, part_limit, pres)):
+                checkpoint()
                 parts.append(self._part(PART_TEXTURES, "tex-%d" % n, group, "TEXD", "TSLC", [self.texs[i]["data"] for i in all_tex]))
             mesh_groups = self._slice_groups(ext_mesh, mesh_sizes, part_limit, pres)
             mesh_part = {}
             for n, group in enumerate(mesh_groups):
+                checkpoint()
                 for i in group:
+                    checkpoint()
                     mesh_part[i] = n
                 parts.append(self._mesh_part("mesh-%d" % n, group))
             for n, group in enumerate(self._slice_groups(ext_aud, aud_sizes, part_limit, pres)):
+                checkpoint()
                 parts.append(self._part(PART_AUDIO, "audio-%d" % n, group, "APCM", "ASLC", [self.audio[i]["pcm"] for i in all_aud]))
             for p in parts:
+                checkpoint()
                 if p["size"] > part_limit:
                     raise UnityGameError("part %s %d bytes > %d (string download cap)" % (p["name"], p["size"], part_limit))
             mani = bytearray(struct.pack("<4i", 1, len(parts), 0, 0))
             for p in parts:
+                checkpoint()
                 mani += struct.pack("<8i", self.name(p["name"]), self.name(p["kind"]), p["size"] & 0xFFFFFFFF, (p["size"] >> 32) & 0xFFFFFFFF,
                                     self.name(p["sha"]), p["count"], 0, 0)
             secs = self._sections(meta, tex_sel, aud_sel, bytes(mani), mesh_sel, mesh_part)
@@ -4172,6 +4463,7 @@ def _common_digest(tag, chunks):
     h = hashlib.sha1()
     h.update(tag)
     for c in chunks:
+        checkpoint()
         h.update(c)
     return h.hexdigest()
 
@@ -4188,16 +4480,22 @@ def mesh_content_hash(flags, m):
     h.update(b"MESH1")
     h.update(struct.pack("<2i", flags & (1 | 2 | 4 | 8), len(m["v"])))
     for p in m["v"]:
+        checkpoint()
         h.update(struct.pack("<3f", *p))
     for p in (m.get("n") or ()):
+        checkpoint()
         h.update(struct.pack("<3f", *p))
     for p in (m.get("uv") or ()):
+        checkpoint()
         h.update(struct.pack("<2f", *p))
     for c in (m.get("col") or ()):
+        checkpoint()
         h.update(bytes(c))
     for p in (m.get("uv1") or ()):
+        checkpoint()
         h.update(struct.pack("<2f", *p))
     for t in m["subs"]:
+        checkpoint()
         h.update(struct.pack("<i", len(t)))
         h.update(struct.pack("<%di" % len(t), *t))
     return h.hexdigest()
@@ -4219,6 +4517,7 @@ def _scene_assets(sections, parts):
     names = sections["STRS"][0].decode("utf-8").split("\n") if sections["STRS"][1] else []
     parsed = []
     for p in parts:
+        checkpoint()
         ps = read_part_pack(_part_bytes(p))
         ver, kind, cnt, _r = struct.unpack("<4i", ps["PINF"][0])
         if ver != 1 or kind not in (PART_AUDIO, PART_TEXTURES, PART_MESHES) or cnt < 0:
@@ -4226,21 +4525,26 @@ def _scene_assets(sections, parts):
         parsed.append((ps, kind, cnt))
     tex_slices, aud_slices, mesh_slices = {}, {}, {}
     for pid, (ps, kind, cnt) in enumerate(parsed):
+        checkpoint()
         if kind == PART_TEXTURES:
             for g, off, ln in _part_slices(ps, "TSLC"):
+                checkpoint()
                 tex_slices[g] = (pid, off, ln)
         elif kind == PART_AUDIO:
             for g, off, ln in _part_slices(ps, "ASLC"):
+                checkpoint()
                 aud_slices[g] = (pid, off, ln)
         else:
             recs = struct.unpack("<%di" % (cnt * MSLC_W), ps["MSLC"][0])
             for j in range(cnt):
+                checkpoint()
                 mesh_slices[recs[j * MSLC_W]] = (pid, j)
     out = dict(texture={}, mesh={}, audio={})
     # textures
     ti = struct.unpack("<%di" % (sections["TEXI"][1] * TEXI_W), sections["TEXI"][0])
     texd = sections["TEXD"][0]
     for i in range(sections["TEXI"][1]):
+        checkpoint()
         w, h, mips, off, fmt, fl, nn, _pad = ti[i * TEXI_W:(i + 1) * TEXI_W]
         if fl & TEXI_COMMON:
             raise UnityGameError("texture %d already common" % i)
@@ -4261,6 +4565,7 @@ def _scene_assets(sections, parts):
     aud = struct.unpack("<%di" % (sections["AUDI"][1] * AUDI_W), sections["AUDI"][0])
     audd = sections["AUDD"][0]
     for i in range(sections["AUDI"][1]):
+        checkpoint()
         rate, ch, frames, off, nm, fl, _a, _b = aud[i * AUDI_W:(i + 1) * AUDI_W]
         if fl & AUDI_COMMON:
             raise UnityGameError("audio %d already common" % i)
@@ -4280,6 +4585,7 @@ def _scene_assets(sections, parts):
     mesh_recs = struct.unpack("<%di" % (sections["MESH"][1] * MESH_W), sections["MESH"][0])
     subs = struct.unpack("<%di" % (sections["SUBM"][1] * 2), sections["SUBM"][0])
     for i in range(sections["MESH"][1]):
+        checkpoint()
         rec = mesh_recs[i * MESH_W:(i + 1) * MESH_W]
         if rec[6] & MESH_COMMON:
             raise UnityGameError("mesh %d already common" % i)
@@ -4318,6 +4624,7 @@ def _mesh_from_main_streams(sections, rec, subs, index):
         raise UnityGameError("mesh %d stream section" % index)
     tris = []
     for k in range(fs, fs + sc):
+        checkpoint()
         a, c = subs[k * 2:k * 2 + 2]
         tris.append(list(struct.unpack_from("<%di" % c, idxb, (fi + a) * 4)))
     return dict(v=v, n=n, uv=uv, col=col, uv1=uv1, subs=tris)
@@ -4345,6 +4652,7 @@ def _mesh_from_part_streams(ps, r, rec, subs):
         raise UnityGameError("mesh part stream section")
     tris = []
     for k in range(fs, fs + sc):
+        checkpoint()
         a, c = subs[k * 2:k * 2 + 2]
         tris.append(list(struct.unpack_from("<%di" % c, midx, oi + a * 4)))
     return dict(v=v, n=n, uv=uv, col=col, uv1=uv1, subs=tris)
@@ -4355,11 +4663,15 @@ def _shared_common_assets(assets_by_scene):
     same payload twice still counts once)."""
     counts = {}
     for assets in assets_by_scene:
+        checkpoint()
         for kind in ("texture", "mesh", "audio"):
+            checkpoint()
             for h in {a["hash"] for a in assets[kind].values()}:
+                checkpoint()
                 counts[(kind, h)] = counts.get((kind, h), 0) + 1
     out = {k: set() for k in ("texture", "mesh", "audio")}
     for (kind, h), n in counts.items():
+        checkpoint()
         if n >= 2:
             out[kind].add(h)
     return out
@@ -4369,8 +4681,11 @@ def _collect_common_assets(assets_by_scene, shared):
     """one representative asset per shared hash (first scene in export order; deterministic)."""
     out = {k: {} for k in ("texture", "mesh", "audio")}
     for assets in assets_by_scene:
+        checkpoint()
         for kind in ("texture", "mesh", "audio"):
+            checkpoint()
             for a in assets[kind].values():
+                checkpoint()
                 if a["hash"] in shared[kind]:
                     out[kind].setdefault(a["hash"], a)
     return out
@@ -4383,11 +4698,13 @@ def _build_common_pack(common_assets, game=""):
     pb.revision = profile_revision(load_profile(game))
     records = []
     for h in sorted(common_assets["texture"]):
+        checkpoint()
         a = common_assets["texture"][h]
         pb.add_texture(("common", h), lambda a=a: dict(w=a["w"], h=a["h"], mips=a["mips"], flags=a["flags"], fmt=a.get("fmt", 0),
                                                         name=pb.name(a["name"]), data=a["data"]))
         records.append((COMMON_TEXTURE, pb.tex_keys[("common", h)], h))
     for h in sorted(common_assets["mesh"]):
+        checkpoint()
         a = common_assets["mesh"][h]
 
         def build_mesh(a=a):
@@ -4400,11 +4717,13 @@ def _build_common_pack(common_assets, game=""):
         pb.add_mesh(("common", h), build_mesh)
         records.append((COMMON_MESH, pb.mesh_keys[("common", h)], h))
     for h in sorted(common_assets["audio"]):
+        checkpoint()
         a = common_assets["audio"][h]
         pb.audio.append(dict(rate=a["rate"], pcm=a["pcm"], name=pb.name(a["name"])))
         records.append((COMMON_AUDIO, len(pb.audio) - 1, h))
     cmni = bytearray()
     for typ, ix, h in records:
+        checkpoint()
         cmni += struct.pack("<%di" % CMNI_W, typ, ix, pb.name(h), 0)
     meta = dict(game=game, scene="common", scene_name="common", unity="")
     secs = pb._sections(meta)
@@ -4420,6 +4739,7 @@ def _append_names(sections, strings):
     names = b.decode("utf-8").split("\n") if cnt else []
     ix = {s: i for i, s in enumerate(names)}
     for s in strings:
+        checkpoint()
         if s not in ix:
             ix[s] = len(names)
             names.append(s)
@@ -4430,12 +4750,14 @@ def _append_names(sections, strings):
 def _rebuild_texture_part(ps, shared):
     keep = []
     for g, off, ln in _part_slices(ps, "TSLC"):
+        checkpoint()
         if g not in shared:
             keep.append((g, ps["TEXD"][0][off:off + ln]))
     if not keep:
         return None, 0
     table, blob, off = bytearray(), bytearray(), 0
     for g, data in keep:
+        checkpoint()
         table += struct.pack("<3i", g, off, len(data))
         blob += data
         off += len(data)
@@ -4446,12 +4768,14 @@ def _rebuild_texture_part(ps, shared):
 def _rebuild_audio_part(ps, shared):
     keep = []
     for g, off, ln in _part_slices(ps, "ASLC"):
+        checkpoint()
         if g not in shared:
             keep.append((g, ps["APCM"][0][off:off + ln]))
     if not keep:
         return None, 0
     table, blob, off = bytearray(), bytearray(), 0
     for g, data in keep:
+        checkpoint()
         table += struct.pack("<3i", g, off, len(data))
         blob += data
         off += len(data)
@@ -4465,6 +4789,7 @@ def _rebuild_mesh_part(ps, shared, mesh_recs):
     recs = struct.unpack("<%di" % (cnt * MSLC_W), ps["MSLC"][0])
     keep = []
     for j in range(cnt):
+        checkpoint()
         g = recs[j * MSLC_W]
         if g in shared:
             continue
@@ -4474,6 +4799,7 @@ def _rebuild_mesh_part(ps, shared, mesh_recs):
                 "MVCL": vc * 4 if fl & 4 else 0, "MVU1": vc * 8 if fl & 8 else 0, "MIDX": ic * 4}
         streams = {}
         for k, t in enumerate(tags):
+            checkpoint()
             need, off = want[t], recs[j * MSLC_W + 1 + k]
             if need:
                 if off < 0 or off + need > len(ps[t][0]):
@@ -4487,8 +4813,10 @@ def _rebuild_mesh_part(ps, shared, mesh_recs):
     blobs = {t: bytearray() for t in tags}
     table = bytearray()
     for g, streams in keep:
+        checkpoint()
         offs = []
         for t in tags:
+            checkpoint()
             offs.append(len(blobs[t]) if streams[t] else -1)
             blobs[t] += streams[t]
         table += struct.pack("<8i", g, *offs, 0)
@@ -4501,6 +4829,7 @@ def _rebuild_parts(parts, mesh_recs, shared):
     """drop shared assets from every extra pack, renumber mesh part ordinals and rebuild MANI metadata."""
     parsed = []
     for p in parts:
+        checkpoint()
         raw = _part_bytes(p)
         ps = read_part_pack(raw)
         ver, kind, cnt, _r = struct.unpack("<4i", ps["PINF"][0])
@@ -4508,6 +4837,7 @@ def _rebuild_parts(parts, mesh_recs, shared):
         parsed.append((ps, kind, cnt, name))
     new_parts, ord_map, mesh_ord = [], {}, 0
     for n, (ps, kind, cnt, name) in enumerate(parsed):
+        checkpoint()
         data = None
         count = 0
         if kind == PART_TEXTURES:
@@ -4542,6 +4872,7 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
     texd = bytearray()
     new_ti = []
     for i in range(sections["TEXI"][1]):
+        checkpoint()
         w, h, mips, off, fmt, fl, nn, _pad = ti[i * TEXI_W:(i + 1) * TEXI_W]
         if i in shared_tex:
             new_ti += [w, h, mips, 0, fmt, (fl & ~TEXI_EXTERNAL) | TEXI_COMMON, nn, 0]
@@ -4556,6 +4887,7 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
     audd = bytearray()
     new_aud = []
     for i in range(sections["AUDI"][1]):
+        checkpoint()
         rate, ch, frames, off, nm, fl, a0, a1 = aud[i * AUDI_W:(i + 1) * AUDI_W]
         if i in shared_audio:
             new_aud += [rate, ch, frames, 0, nm, (fl & ~AUDI_EXTERNAL) | AUDI_COMMON, a0, a1]
@@ -4573,6 +4905,7 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
     vpos, vnrm, vuv, vcol, vuv1, idxb = bytearray(), bytearray(), bytearray(), bytearray(), bytearray(), bytearray()
     new_mesh, v0, i0 = [], 0, 0
     for i in range(len(mesh_recs) // MESH_W):
+        checkpoint()
         fv, vc, fi, ic, fs, sc, fl, part = mesh_recs[i * MESH_W:(i + 1) * MESH_W]
         if i in shared_mesh:
             new_mesh += [-1, vc, -1, ic, fs, sc, (fl & ~MESH_EXTERNAL) | MESH_COMMON, 0]
@@ -4585,6 +4918,7 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
             a = assets["mesh"][i]
             new_mesh += [v0, vc, i0, ic, fs, sc, fl, 0]
             for k in range(vc):
+                checkpoint()
                 vpos += struct.pack("<3f", *a["v"][k])
                 vnrm += struct.pack("<3f", *(a["n"][k] if a["n"] else (0.0, 0.0, 0.0)))
                 vuv += struct.pack("<2f", *(a["uv"][k] if a["uv"] else (0.0, 0.0)))
@@ -4593,6 +4927,7 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
                 if any_uv1:
                     vuv1 += struct.pack("<2f", *(a["uv1"][k] if a["uv1"] else (0.0, 0.0)))
             for t in a["subs"]:
+                checkpoint()
                 idxb += struct.pack("<%di" % len(t), *t)
             v0 += vc
             i0 += ic
@@ -4600,16 +4935,20 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
     crefs = []
     for typ, idxs, store in ((COMMON_TEXTURE, sorted(shared_tex), assets["texture"]), (COMMON_MESH, sorted(shared_mesh), assets["mesh"]),
                              (COMMON_AUDIO, sorted(shared_audio), assets["audio"])):
+        checkpoint()
         for i in idxs:
+            checkpoint()
             crefs.append((typ, i, store[i]["hash"]))
     _names, nix = _append_names(sections, [h for _t, _i, h in crefs] + [p["sha"] for p in new_parts] + [p["name"] for p in new_parts] + [p["kind"] for p in new_parts])
     cref = bytearray(struct.pack("<4i", 1, len(crefs), 0, 0))
     for typ, i, h in crefs:
+        checkpoint()
         cref += struct.pack("<4i", typ, i, nix[h], 0)
     mani = None
     if new_parts:
         mani = bytearray(struct.pack("<4i", 1, len(new_parts), 0, 0))
         for p in new_parts:
+            checkpoint()
             mani += struct.pack("<8i", nix[p["name"]], nix[p["kind"]], p["size"] & 0xFFFFFFFF, (p["size"] >> 32) & 0xFFFFFFFF,
                                 nix[p["sha"]], p["count"], 0, 0)
     repl = {
@@ -4627,6 +4966,7 @@ def _rewrite_scene_for_common(sections, parts, assets, shared):
         repl["VUV1"] = (bytes(vuv1), v0)
     out = []
     for tag, val in sections.items():
+        checkpoint()
         if tag in ("CREF", "MANI"):
             continue
         if tag in ("VCOL", "VUV1"):
@@ -4654,6 +4994,7 @@ def _orient(v, n, tris):
     """flip every triangle whose (e1 x e2) points against its vertex normals: Unity's front face has cross(e1, e2) along the normal."""
     out = []
     for i in range(0, len(tris), 3):
+        checkpoint()
         a, b, c = tris[i:i + 3]
         e1 = tuple(v[b][k] - v[a][k] for k in range(3))
         e2 = tuple(v[c][k] - v[a][k] for k in range(3))
@@ -4671,8 +5012,10 @@ def primitive_mesh(kind):
         faces = (((0, 0, -1), (1, 0, 0), (0, 1, 0)), ((0, 0, 1), (-1, 0, 0), (0, 1, 0)), ((1, 0, 0), (0, 0, 1), (0, 1, 0)),
                  ((-1, 0, 0), (0, 0, -1), (0, 1, 0)), ((0, 1, 0), (1, 0, 0), (0, 0, 1)), ((0, -1, 0), (1, 0, 0), (0, 0, -1)))
         for nr, a, b in faces:
+            checkpoint()
             base = len(v)
             for (s, t) in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                checkpoint()
                 v.append(tuple(0.5 * nr[i] + 0.5 * s * a[i] + 0.5 * t * b[i] for i in range(3)))
                 n.append(nr)
                 uv.append(((s + 1) / 2, (t + 1) / 2))
@@ -4682,38 +5025,49 @@ def primitive_mesh(kind):
         pts = ((-h, -h, 0), (h, -h, 0), (h, h, 0), (-h, h, 0)) if kind == "Quad" else ((-h, 0, -h), (h, 0, -h), (h, 0, h), (-h, 0, h))
         nr = (0, 0, -1) if kind == "Quad" else (0, 1, 0)
         for p, u in zip(pts, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            checkpoint()
             v.append(p); n.append(nr); uv.append(u)
         tris = [0, 1, 2, 0, 2, 3]
     elif kind in ("Sphere", "Capsule"):
         seg, rings = 16, 8
         half = 0.5 if kind == "Capsule" else 0.0
         for i in range(rings + 1):
+            checkpoint()
             a = math.pi * i / rings
             for s in range(seg + 1):
+                checkpoint()
                 t = 2 * math.pi * s / seg
                 nx, ny, nz = math.cos(t) * math.sin(a), math.cos(a), math.sin(t) * math.sin(a)
                 v.append((nx * 0.5, ny * 0.5 + (half if i <= rings // 2 else -half), nz * 0.5))
                 n.append((nx, ny, nz))
                 uv.append((s / seg, 1 - i / rings))
         for i in range(rings):
+            checkpoint()
             for s in range(seg):
+                checkpoint()
                 a, b = i * (seg + 1) + s, (i + 1) * (seg + 1) + s
                 tris += [a, a + 1, b, a + 1, b + 1, b]
     elif kind == "Cylinder":
         seg = 16
         for y, ny in ((1.0, 0.0), (-1.0, 0.0)):
+            checkpoint()
             for s in range(seg + 1):
+                checkpoint()
                 t = 2 * math.pi * s / seg
                 v.append((math.cos(t) * 0.5, y, math.sin(t) * 0.5)); n.append((math.cos(t), 0.0, math.sin(t))); uv.append((s / seg, 1.0 if y > 0 else 0.0))
         for s in range(seg):
+            checkpoint()
             tris += [s, s + 1, seg + 1 + s, s + 1, seg + 2 + s, seg + 1 + s]
         for y, ny in ((1.0, 1.0), (-1.0, -1.0)):
+            checkpoint()
             c = len(v)
             v.append((0.0, y, 0.0)); n.append((0.0, ny, 0.0)); uv.append((0.5, 0.5))
             for s in range(seg + 1):
+                checkpoint()
                 t = 2 * math.pi * s / seg
                 v.append((math.cos(t) * 0.5, y, math.sin(t) * 0.5)); n.append((0.0, ny, 0.0)); uv.append((0.5 + 0.5 * math.cos(t), 0.5 + 0.5 * math.sin(t)))
             for s in range(seg):
+                checkpoint()
                 tris += [c, c + 1 + s, c + 2 + s]
     else:
         return None
@@ -4754,6 +5108,7 @@ def line_mesh(points, width, loop=False, alignment=1, eye=None):
     segs = [(i, (i + 1) % n) for i in range(n)] if loop else [(i, i + 1) for i in range(n - 1)]
     dirs, segn = [], []
     for (i, j) in segs:
+        checkpoint()
         dx, dy, dz = pts[j][0] - pts[i][0], pts[j][1] - pts[i][1], pts[j][2] - pts[i][2]
         L = math.sqrt(dx * dx + dy * dy + dz * dz)
         d = (dx / L, dy / L, dz / L) if L > 1e-9 else (1.0, 0.0, 0.0)
@@ -4772,6 +5127,7 @@ def line_mesh(points, width, loop=False, alignment=1, eye=None):
     half = width * 0.5
     offs = []
     for i in range(n):
+        checkpoint()
         if not loop and i == 0:
             off = tuple(c * half for c in segn[0])
         elif not loop and i == n - 1:
@@ -4788,6 +5144,7 @@ def line_mesh(points, width, loop=False, alignment=1, eye=None):
     # per-point plane normal: -cross(segment direction, offset direction) = the strip's front (-Z for a TransformZ line in XY)
     nrms = []
     for i in range(n):
+        checkpoint()
         si = i if (loop or i < n - 1) else i - 1
         d = dirs[si]
         o = offs[i]
@@ -4805,16 +5162,19 @@ def line_mesh(points, width, loop=False, alignment=1, eye=None):
         nrms.append(nn)
     dist = [0.0]
     for (i, j) in segs[:max(0, n - 1)]:
+        checkpoint()
         dist.append(dist[-1] + math.dist(pts[i], pts[j]))
     total = dist[-1] or 1.0
     v, uv = [], []
     for i, p in enumerate(pts):
+        checkpoint()
         o = offs[i]
         u = dist[i] / total if i < len(dist) else 1.0
         v.append((p[0] + o[0], p[1] + o[1], p[2] + o[2])); uv.append((u, 1.0))
         v.append((p[0] - o[0], p[1] - o[1], p[2] - o[2])); uv.append((u, 0.0))
     tris = []
     for (i, j) in segs:
+        checkpoint()
         a, b, c, d2 = 2 * i, 2 * i + 1, 2 * j, 2 * j + 1
         tris += [a, c, d2, a, d2, b]
     nout = [nrms[i] for i in range(n) for _ in range(2)]
@@ -4873,6 +5233,7 @@ def data_files(data_dir):
     """file names of the Unity data folder that can hold serialized data (levelN, *.assets, globalgamemanagers, resources)."""
     out = []
     for f in sorted(os.listdir(data_dir)):
+        checkpoint()
         p = os.path.join(data_dir, f)
         if os.path.isfile(p) and (f.startswith("level") and f[5:].isdigit() or f.endswith(".assets") or f in ("globalgamemanagers", "unity default resources")):
             out.append(f)
@@ -4908,6 +5269,7 @@ def _read_7bit(data, pos):
     """BinaryFormatter 7-bit encoded int at `pos` -> (value, next_pos)."""
     value = shift = 0
     while pos < len(data) and shift < 35:
+        checkpoint()
         b = data[pos]
         pos += 1
         value |= (b & 0x7F) << shift
@@ -4926,6 +5288,7 @@ def _binary_formatter_strings(data):
     out, seen = [], set()
     i = 0
     while i < len(data) - 5:
+        checkpoint()
         rec = data[i]
         if rec in (0x06, 0x0C):
             n, j = _read_7bit(data, i + 5)          # 4-byte object / library id, then the string length
@@ -5028,6 +5391,7 @@ def _json_catalog(raw):
         n = struct.unpack_from("<i", bd, 0)[0]
         bi = 4
         for _ in range(n):
+            checkpoint()
             off = struct.unpack_from("<i", bd, bi)[0]
             bi += 4
             ec = struct.unpack_from("<i", bd, bi)[0]
@@ -5037,6 +5401,7 @@ def _json_catalog(raw):
             buckets.append((off, ents))
     if kd:
         for off, _ents in buckets:
+            checkpoint()
             keys.append(_catalog_obj(kd, off))
     if not buckets and doc.get("m_Keys"):
         keys = list(doc.get("m_Keys") or [])
@@ -5049,11 +5414,13 @@ def _json_catalog(raw):
     entry_count = struct.unpack_from("<i", ed, 0)[0]
     raw_entries = []
     for i in range(entry_count):
+        checkpoint()
         ii, pi, di, _dh, xi, ki, ti = struct.unpack_from("<7i", ed, 4 + i * 28)
         raw_entries.append((ii, pi, di, xi, ki, ti))
     # buckets are key index -> entry indexes; build locations first so dependency keys can point at them.
     locations = []
     for i, (ii, pi, di, xi, ki, ti) in enumerate(raw_entries):
+        checkpoint()
         internal_id = internal_ids[ii] if 0 <= ii < len(internal_ids) else ""
         if prefixes and "#" in internal_id:
             pre, rest = internal_id.split("#", 1)
@@ -5065,19 +5432,23 @@ def _json_catalog(raw):
                               data=data, dependency_key=di, dependencies=[], entry=i))
     by_key = {}
     for ki, (_off, ents) in enumerate(buckets):
+        checkpoint()
         if ki < len(keys):
             by_key[str(keys[ki])] = [locations[j] for j in ents if 0 <= j < len(locations)]
     if doc.get("m_Keys"):                       # pre-bucket catalogs: the primary key is the only bucket we know
         for loc in locations:
+            checkpoint()
             bucket = by_key.get(loc["primary_key"])
             if bucket is not None and all(x is not loc for x in bucket):
                 bucket.append(loc)
     for loc in locations:
+        checkpoint()
         di = loc.pop("dependency_key", -1)
         if 0 <= di < len(keys):
             loc["dependencies"] = by_key.get(str(keys[di]), [])
     keymap = {}
     for ki, (_off, ents) in enumerate(buckets):
+        checkpoint()
         if ki < len(keys):
             keymap[str(keys[ki])] = [locations[j] for j in ents if 0 <= j < len(locations)]
     return dict(locator_id=str(doc.get("m_LocatorId") or ""), build_result_hash=str(doc.get("m_BuildResultHash") or ""),
@@ -5141,6 +5512,7 @@ class _BinaryCatalogReader:
             self.pos = off
             parts = []
             while True:
+                checkpoint()
                 part_off = self.u32()
                 next_off = self.u32()
                 parts.append(self.string(part_off, "\0"))
@@ -5254,6 +5626,7 @@ def _binary_catalog(raw):
     offsets = r.offsets(keys_off)
     keymap, locations, seen = {}, [], set()
     for i in range(0, len(offsets) - 1, 2):
+        checkpoint()
         key = r.object(offsets[i])
         locs = [r.location(o) for o in r.offsets(offsets[i + 1])]
 
@@ -5263,12 +5636,15 @@ def _binary_catalog(raw):
             seen.add(id(loc))
             locations.append(loc)
             for d in loc.get("dependencies") or ():
+                checkpoint()
                 walk(d)
         for loc in locs:
+            checkpoint()
             walk(loc)
         keymap[str(key)] = locs
     providers, rtypes = [], []
     for loc in locations:
+        checkpoint()
         if loc["provider"] and loc["provider"] not in providers:
             providers.append(loc["provider"])
         if loc["resource_type"] and loc["resource_type"] not in rtypes:
@@ -5300,8 +5676,10 @@ def _addressables_files(data_dir, pattern):
     if not os.path.isdir(root):
         return out
     for dirpath, dirnames, filenames in os.walk(root):
+        checkpoint()
         dirnames.sort()
         for f in sorted(filenames):
+            checkpoint()
             if pattern.match(f):
                 out.append(os.path.relpath(os.path.join(dirpath, f), data_dir).replace(os.sep, "/"))
     return sorted(out)
@@ -5324,11 +5702,14 @@ def _streaming_file_index(data_dir):
     if not os.path.isdir(root):
         return idx
     for dirpath, dirnames, filenames in os.walk(root):
+        checkpoint()
         dirnames.sort()
         for f in filenames:
+            checkpoint()
             rel = os.path.relpath(os.path.join(dirpath, f), data_dir).replace(os.sep, "/")
             idx.setdefault(f.lower(), []).append(rel)
     for v in idx.values():
+        checkpoint()
         v.sort()
     return idx
 
@@ -5340,6 +5721,7 @@ def _resolve_bundle_file(data_dir, catalog_rel, internal_id, bundle_name, index)
         return s.lstrip("/")
     cands = []
     for s in (internal_id, bundle_name):
+        checkpoint()
         c = clean(s)
         if c:
             cands.append(c)
@@ -5348,13 +5730,17 @@ def _resolve_bundle_file(data_dir, catalog_rel, internal_id, bundle_name, index)
         cd = os.path.dirname(os.path.join(data_dir, catalog_rel))
         bases += [cd, os.path.dirname(cd), os.path.join(cd, "..")]
     for c in cands:
+        checkpoint()
         for base in bases:
+            checkpoint()
             p = os.path.normpath(os.path.join(base, c))
             if os.path.isfile(p):
                 return os.path.relpath(p, data_dir).replace(os.sep, "/")
     for c in cands:
+        checkpoint()
         key = c.rsplit("/", 1)[-1].lower()
         for k in (key, key + ".bundle"):
+            checkpoint()
             hits = index.get(k) or []
             if len(hits) == 1:
                 return hits[0]
@@ -5362,6 +5748,7 @@ def _resolve_bundle_file(data_dir, catalog_rel, internal_id, bundle_name, index)
                 # prefer the candidate whose tail matches the catalog path (platform sub-folder)
                 tail = c.lower().replace("\\", "/")
                 for hit in hits:
+                    checkpoint()
                     if hit.lower().endswith(tail):
                         return hit
                 return hits[0]
@@ -5385,6 +5772,7 @@ def _bundle_locations(loc, seen=None):
         return [loc]
     out = []
     for d in loc.get("dependencies") or ():
+        checkpoint()
         out.extend(_bundle_locations(d, seen))
     return out
 
@@ -5421,9 +5809,11 @@ def _content_state_bundles(path):
                 strings.append(v)
             elif isinstance(v, dict):
                 for x in v.values():
+                    checkpoint()
                     walk(x)
             elif isinstance(v, (list, tuple)):
                 for x in v:
+                    checkpoint()
                     walk(x)
         walk(doc)
         fmt = "json"
@@ -5432,6 +5822,7 @@ def _content_state_bundles(path):
         fmt = "binary"
     out = []
     for s in strings:
+        checkpoint()
         low = s.lower().replace("\\", "/")
         if ".bundle" in low or ".unity3d" in low or ".assetbundle" in low or (("/standalone" in low or "/aa/" in low) and "/" in low):
             out.append(s)
@@ -5471,6 +5862,7 @@ def addressables_data(data_dir):
         return key
 
     for rel in addressables_catalog_files(data_dir):
+        checkpoint()
         entry = dict(file=rel, format="", locator_id="", build_result_hash="", address_count=0, bundle_count=0,
                      resolved_bundles=0, unresolved_bundles=0, error="")
         try:
@@ -5485,13 +5877,16 @@ def addressables_data(data_dir):
                      address_count=cat.get("key_count", len(cat.get("keys") or {})), bundle_count=0)
         cat_bundle_ids = set()
         for address, locs in (cat.get("keys") or {}).items():
+            checkpoint()
             svc = dict(bundles=[], bundle_refs=[], provider="", resource_type="")
             svc_seen = set()
             for loc in locs or ():
+                checkpoint()
                 if not svc["provider"]:
                     svc["provider"] = str(loc.get("provider") or "")
                     svc["resource_type"] = str(loc.get("resource_type") or "")
                 for bl in _bundle_locations(loc):
+                    checkpoint()
                     bid = _bundle_id(bl)
                     bname = _bundle_name(bl)
                     if not bid and not bname:
@@ -5509,9 +5904,11 @@ def addressables_data(data_dir):
             rec = addresses.setdefault(str(address), dict(address=str(address), bundles=[], bundle_refs=[], provider="",
                                                            resource_type=""))
             for b in svc["bundles"]:
+                checkpoint()
                 if b not in rec["bundles"]:
                     rec["bundles"].append(b)
             for b in svc["bundle_refs"]:
+                checkpoint()
                 if b not in rec["bundle_refs"]:
                     rec["bundle_refs"].append(b)
             if svc["provider"] and not rec["provider"]:
@@ -5523,6 +5920,7 @@ def addressables_data(data_dir):
         catalogs.append(entry)
 
     for rel in addressables_content_state_files(data_dir):
+        checkpoint()
         entry = dict(file=rel, format="", bundle_count=0, resolved_bundles=0, error="")
         try:
             st = _content_state_bundles(os.path.join(data_dir, rel))
@@ -5533,6 +5931,7 @@ def addressables_data(data_dir):
         if index is None:
             index = _streaming_file_index(data_dir)
         for bid in st["bundle_ids"]:
+            checkpoint()
             resolved = resolve(rel, bid, "")
             ref(bid, "", resolved, None, rel)
         entry.update(format=st["format"], bundle_count=len(st["bundle_ids"]),
@@ -5541,10 +5940,12 @@ def addressables_data(data_dir):
 
     bundles = sorted({rec["file"] for rec in bundle_refs.values() if rec.get("file")})
     for rec in bundle_refs.values():
+        checkpoint()
         rec["addresses"] = sorted(set(rec["addresses"]))
         rec["sources"].sort()
     address_list = [addresses[k] for k in sorted(addresses)]
     for rec in address_list:
+        checkpoint()
         rec["bundles"].sort()
         rec["bundle_refs"].sort()
     return dict(catalogs=catalogs, content_state=states, addresses=address_list, bundles=bundles,
@@ -5568,8 +5969,10 @@ def _bundle_files_on_disk(data_dir):
     bundle_dirs = ("assetbundles", "addressables", "aa", "bundles")
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
+        checkpoint()
         dirnames.sort()
         for f in sorted(filenames):
+            checkpoint()
             p = os.path.join(dirpath, f)
             if not os.path.isfile(p):
                 continue
@@ -5618,6 +6021,7 @@ def _bundle_scene_assets(env):
     """scene asset paths ('Assets/Scenes/Foo.unity') of one loaded bundle, from its AssetBundle.m_Container entries."""
     out = []
     for o in env.objects:
+        checkpoint()
         if o.type.name != "AssetBundle":
             continue
         try:
@@ -5625,6 +6029,7 @@ def _bundle_scene_assets(env):
         except Exception:                                      # noqa: BLE001 - a broken AssetBundle object must not hide the scene
             continue
         for kv in getattr(d, "m_Container", None) or ():
+            checkpoint()
             try:
                 key = kv[0] if isinstance(kv, (tuple, list)) else getattr(kv, "first", None) or getattr(kv, "key", None)
             except (IndexError, TypeError):
@@ -5639,6 +6044,7 @@ def _bundle_index_signature(data_dir, bundles):
     total = 0
     newest = 0
     for rel in bundles:
+        checkpoint()
         try:
             st = os.stat(os.path.join(data_dir, rel))
         except OSError:
@@ -5669,6 +6075,7 @@ def bundle_index(data_dir, refresh=False):
     UnityPy = _unitypy()
     cab_to_bundle, dependencies, externals, scenes, errors = {}, {}, {}, [], []
     for rel in bundles:
+        checkpoint()
         p = os.path.join(data_dir, rel)
         try:
             env = UnityPy.load(p)
@@ -5681,10 +6088,12 @@ def bundle_index(data_dir, refresh=False):
         except Exception:                                  # noqa: BLE001
             assets = ()
         for a in assets:
+            checkpoint()
             n = _cab_key(getattr(a, "name", ""))
             if n:
                 cab_to_bundle.setdefault(n, rel)
             for e in getattr(a, "externals", None) or ():
+                checkpoint()
                 n2 = _cab_key(getattr(e, "path", None) or getattr(e, "name", None))
                 if _is_cab_name(n2):
                     exts.add(n2)
@@ -5693,10 +6102,12 @@ def bundle_index(data_dir, refresh=False):
         except Exception:                                  # noqa: BLE001
             objs = []
         for o in objs:
+            checkpoint()
             t = o.type.name
             if t == "PreloadData":
                 try:
                     for x in getattr(o.read(), "m_Dependencies", None) or ():
+                        checkpoint()
                         n = _cab_key(x)
                         if _is_cab_name(n):
                             deps.add(n)
@@ -5704,6 +6115,7 @@ def bundle_index(data_dir, refresh=False):
                     continue
         scenes_here = _bundle_scene_assets(env)
         for asset in scenes_here:
+            checkpoint()
             scenes.append(dict(bundle=rel, asset=asset, name=os.path.splitext(os.path.basename(asset))[0],
                                size=os.path.getsize(p)))
         dependencies[rel] = deps
@@ -5726,6 +6138,7 @@ def bundle_scene_entries(index):
     """scene records of one bundle index -> [{bundle, asset, name, size}] (deduplicated, bundle / asset sorted)."""
     seen, out = set(), []
     for s in (index or {}).get("scenes") or ():
+        checkpoint()
         k = (s.get("bundle"), s.get("asset"))
         if k in seen:
             continue
@@ -5748,17 +6161,21 @@ def bundle_scene_ref(data_dir, scene_file, index=None):
             key = paths[ix].replace("\\", "/")
     entries = bundle_scene_entries(idx)
     for s in entries:                                         # exact bundle path: first scene of that bundle
+        checkpoint()
         if key == s["bundle"]:
             return s
     for s in entries:
+        checkpoint()
         if key == s["asset"] or key == s["name"]:
             return s
     # also accept a data-dir-relative / absolute path to the bundle
     norm = os.path.normpath(key).replace(os.sep, "/")
     for s in entries:
+        checkpoint()
         if norm == s["bundle"] or norm.endswith("/" + s["bundle"]):
             return s
     for s in entries:
+        checkpoint()
         if key.lower() == s["asset"].lower():
             return s
     return None
@@ -5782,7 +6199,9 @@ def bundle_scene_closure(data_dir, scene_file, index=None, strict=True, with_mis
     seen_cabs, closure, queue, missing = set(), {start} if start in known else set(), [], []
     pending = start_set
     while True:
+        checkpoint()
         for cab in sorted(pending):
+            checkpoint()
             if cab in seen_cabs:
                 continue
             seen_cabs.add(cab)
@@ -5829,6 +6248,7 @@ def prepare_bundle_scene(data_dir, scene_file, index=None, allow_missing=False):
         missing = []
     loaded, errors = 0, []
     for rel in closure:
+        checkpoint()
         if rel == bundle:
             continue
         try:
@@ -5878,12 +6298,14 @@ def _peak_rss_mb():
 def build_scene_paths(data_dir):
     """BuildSettings order is the world's levelN numbering, including scenes inside archives."""
     for filename in ("globalgamemanagers", "data.unity3d"):
+        checkpoint()
         path = os.path.join(data_dir, filename)
         if not os.path.isfile(path):
             continue
         env = _unitypy().load(path)
         try:
             for obj in env.objects:
+                checkpoint()
                 if obj.type.name == "BuildSettings":
                     try:
                         scenes = list(obj.read().scenes)
@@ -5903,6 +6325,7 @@ def cached_build_scene_paths(data_dir, cache_dir, refresh=False):
     data_dir = os.path.abspath(os.fspath(data_dir))
     signature = []
     for filename in ("globalgamemanagers", "data.unity3d"):
+        checkpoint()
         path = os.path.join(data_dir, filename)
         try:
             st = os.stat(path)
@@ -5961,6 +6384,7 @@ def load_scene_env(data_dir, scene_file):
         _release_env(env)
         raise UnityGameError("scene %s missing from data.unity3d" % scene_file)
     for asset in assets:
+        checkpoint()
         asset.is_dependency = asset not in selected
     return env
 
@@ -5975,6 +6399,7 @@ def _scene_renderer_counts(env):
     active = dict(raw)
     tr, go_active, go_tf, comps = {}, {}, {}, []
     for o in env.objects:
+        checkpoint()
         t = o.type.name
         try:
             if t == "GameObject":
@@ -5993,6 +6418,7 @@ def _scene_renderer_counts(env):
     def is_active(gid):
         seen = set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             if not go_active.get(gid, True):
                 return False
@@ -6002,6 +6428,7 @@ def _scene_renderer_counts(env):
         return True
 
     for key, gid in comps:
+        checkpoint()
         if is_active(gid):
             active[key] += 1
     return raw, active
@@ -6020,11 +6447,13 @@ def material_family_summary(data_dir):
                hdrp_base_map=0, hdrp_normal_map=0, hdrp_mask_map=0, hdrp_emissive_map=0,
                by_class={}, by_shader={}, fallback_shaders={}, unreadable=0)
     for f in data_files(data_dir):
+        checkpoint()
         try:
             env = UnityPy.load(os.path.join(data_dir, f))
         except Exception:                                      # noqa: BLE001 - one unreadable asset file must not fail inventory
             continue
         for o in env.objects:
+            checkpoint()
             if o.type.name != "Material":
                 continue
             out["materials"] += 1
@@ -6101,6 +6530,7 @@ def _scene_activity(env):
     CanvasRenderer objects (used to recognise a menu that has no world geometry at all)."""
     active, gos, fathers, tags, comps = {}, {}, {}, {}, []
     for o in env.objects:
+        checkpoint()
         t = o.type.name
         try:
             if t == "GameObject":
@@ -6121,6 +6551,7 @@ def _scene_activity(env):
     def live(gid):
         seen = set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             if not active.get(gid, True):
                 return False
@@ -6134,6 +6565,7 @@ def _scene_activity(env):
     mesh = skinned = cameras = controllers = canvases = canvas_renderers = 0
     renderer_names = []
     for t, o in comps:
+        checkpoint()
         try:
             d = o.read()
             if not getattr(d, "m_Enabled", 1):
@@ -6204,6 +6636,7 @@ def _scene_prefab_instances(s):
     """referenced prefab instances of one scene. `asset_graph` writes `prefab_instances`; hand-built / old records may use
     one of the generic spellings, otherwise 0."""
     for key in ("prefab_instances", "prefab_refs", "referenced_prefabs", "prefab_count", "refs"):
+        checkpoint()
         if key in s:
             try:
                 return max(0, int(s.get(key) or 0))
@@ -6225,6 +6658,7 @@ def scene_name_hint(name):
     """the low-priority scene-name hint matched by `name` ('menu', 'init', 'loading', 'samplescene'), or ''."""
     low = str(name or "").lower()
     for hint in SCENE_LOW_NAME_HINTS:
+        checkpoint()
         if hint in low:
             return hint
     return ""
@@ -6294,10 +6728,12 @@ def rank_scenes(inv, graph=None):
     if graph:
         by_file = {s.get("file"): s for s in (graph.get("scenes") or []) if isinstance(s, dict)}
         for s in scenes:
+            checkpoint()
             g = by_file.get(s.get("file"))
             if g and "prefab_instances" in g and "prefab_instances" not in s:
                 s["prefab_instances"] = g["prefab_instances"]
     for s in scenes:
+        checkpoint()
         s["score_parts"] = scene_rank_parts(s)
         s["score"] = s["score_parts"]["score"]
         active, raw = _scene_renderer_stats(s)
@@ -6313,6 +6749,7 @@ def rank_scenes(inv, graph=None):
                 int(s.get("gameobjects") or 0), -int(s.get("index") or 0), str(s.get("file") or ""))
     scenes.sort(key=key, reverse=True)
     for i, s in enumerate(scenes):
+        checkpoint()
         s["rank"] = i + 1
     return scenes
 
@@ -6322,6 +6759,7 @@ def format_scene_ranking(inv):
     the reasons for the rank. Loose levelN scenes and Addressables bundle scenes share one table."""
     lines = ["%-4s %-40s %-24s %-9s %-9s %-6s %s" % ("rank", "file", "scene", "active", "raw", "deps", "reasons")]
     for e in rank_scenes(inv):
+        checkpoint()
         deps = e.get("dependencies")
         lines.append("%-4d %-40s %-24s %-9d %-9d %-6s %s" % (
             e["rank"], str(e["file"])[:40], (e.get("name") or "?")[:24], e["active_renderers"], e["raw_renderers"],
@@ -6333,6 +6771,7 @@ def scene_rank_report(ranked):
     """compact, JSON-safe ranked list for the coverage / export report."""
     out = []
     for s in ranked:
+        checkpoint()
         p = s.get("score_parts") or scene_rank_parts(s)
         out.append(dict(rank=int(s.get("rank") or len(out) + 1), file=s.get("file", ""), name=s.get("name", ""),
                         index=int(s.get("index") or 0), score=int(p["score"]), active_renderers=int(p["active_renderers"]),
@@ -6368,6 +6807,7 @@ def pick_scene(inv):
     return min(ranked, key=lambda s: int(s.get("index") or 0))["file"]
 
 
+@cached_scan
 def inventory(data_dir, allow_il2cpp=False, material_families=False):
     """scenes (loose levelN + Addressables bundle scenes) with object / renderer counts, dependency counts and asset file list;
     cheap enough to run in the companion for the world's status text.
@@ -6391,11 +6831,13 @@ def inventory(data_dir, allow_il2cpp=False, material_families=False):
            "export_allowed": bool(allow_il2cpp and info.get("il2cpp")),
            "dummy_assemblies": info.get("dummy_assemblies", ""), "dummy_dlls": info.get("dummy_dlls", 0)}
     for f in data_files(data_dir):
+        checkpoint()
         p = os.path.join(data_dir, f)
         if f.startswith("level"):
             env = UnityPy.load(p)
             cnt = {}
             for o in env.objects:
+                checkpoint()
                 cnt[o.type.name] = cnt.get(o.type.name, 0) + 1
             ix = int(f[5:])
             rraw, ractive = _scene_renderer_counts(env)
@@ -6418,6 +6860,7 @@ def inventory(data_dir, allow_il2cpp=False, material_families=False):
             env = UnityPy.load(p)
             cnt = {}
             for o in env.objects:
+                checkpoint()
                 cnt[o.type.name] = cnt.get(o.type.name, 0) + 1
             inv["assets"].append(dict(file=f, size=os.path.getsize(p), meshes=cnt.get("Mesh", 0), textures=cnt.get("Texture2D", 0),
                                       materials=cnt.get("Material", 0), shaders=cnt.get("Shader", 0), audio=cnt.get("AudioClip", 0)))
@@ -6428,11 +6871,13 @@ def inventory(data_dir, allow_il2cpp=False, material_families=False):
         bidx = None
     if bidx:
         for n, sc in enumerate(bundle_scene_entries(bidx)):
+            checkpoint()
             rel = sc["bundle"]
             try:
                 env = UnityPy.load(os.path.join(data_dir, rel))
                 cnt = {}
                 for o in env.objects:
+                    checkpoint()
                     cnt[o.type.name] = cnt.get(o.type.name, 0) + 1
                 act = _scene_activity(env)
                 rraw, ractive = _scene_renderer_counts(env)
@@ -6477,6 +6922,7 @@ def _prefab_roots(env):
     colliders}] — the `file` is filled in by `asset_graph`."""
     tr, gos, rends, colls = {}, {}, set(), set()
     for o in env.objects:
+        checkpoint()
         t = o.type.name
         try:
             if t in ("Transform", "RectTransform"):
@@ -6501,16 +6947,20 @@ def _prefab_roots(env):
             continue
     children = {}
     for tid, (_g, father) in tr.items():
+        checkpoint()
         children.setdefault(father, []).append(tid)
     for v in children.values():
+        checkpoint()
         v.sort()
     out = []
     roots = sorted((tid for tid, (g, father) in tr.items() if not father and g in gos),
                    key=lambda tid: (gos.get(tr[tid][0], ""), tid))
     for rtid in roots:
+        checkpoint()
         nodes = renderers = colliders = 0
         stack, seen = [rtid], set()
         while stack:
+            checkpoint()
             tid = stack.pop()
             if tid in seen or tid not in tr:
                 continue
@@ -6537,6 +6987,7 @@ def _prefab_name_match(name, names):
     if name in names:
         return True
     for suffix in ("(Clone)", " (Clone)"):
+        checkpoint()
         if name.endswith(suffix) and name[:-len(suffix)].strip() in names:
             return True
     return False
@@ -6563,8 +7014,10 @@ def _streaming_files(data_dir, skip=()):
     bundles = set(streaming_bundles(data_dir))
     skip = set(skip)
     for dirpath, dirnames, filenames in os.walk(root):
+        checkpoint()
         dirnames.sort()
         for f in sorted(filenames):
+            checkpoint()
             p = os.path.join(dirpath, f)
             if not os.path.isfile(p):
                 continue
@@ -6600,9 +7053,12 @@ def asset_graph(data_dir):
     addr = addressables_data(data_dir)
     addresses_by_bundle = {}
     for rec in addr.get("addresses") or ():
+        checkpoint()
         for b in rec.get("bundles") or ():
+            checkpoint()
             addresses_by_bundle.setdefault(b, []).append(rec["address"])
     for v in addresses_by_bundle.values():
+        checkpoint()
         v.sort()
     sources, entry = [], []
 
@@ -6620,6 +7076,7 @@ def asset_graph(data_dir):
         act = _scene_activity(env)
         counts = {}
         for o in env.objects:
+            checkpoint()
             t = o.type.name
             counts[t] = counts.get(t, 0) + 1
         row = dict(kind=kind, file=rel, objects=len(env.objects), renderers_active=act["active_renderers"],
@@ -6628,18 +7085,22 @@ def asset_graph(data_dir):
             row["addresses"] = addresses_by_bundle.get(rel, [])
         sources.append(row)
         for r in roots:
+            checkpoint()
             e = dict(r)
             e["file"] = rel
             entry.append(e)
 
     for f in data_files(data_dir):
+        checkpoint()
         if f.startswith("level") and f[5:].isdigit():
             continue
         scan(f, _source_kind(f))
     for rel in streaming_bundles(data_dir):
+        checkpoint()
         scan(rel, "bundle")
     catalog_rows = []
     for c in addr.get("catalogs") or ():
+        checkpoint()
         if c.get("error"):
             continue
         catalog_rows.append(dict(kind="catalog", file=c["file"], objects=0, renderers_active=0, refs=0,
@@ -6647,6 +7108,7 @@ def asset_graph(data_dir):
                                  bundle_count=int(c.get("bundle_count") or 0), resolved_bundles=int(c.get("resolved_bundles") or 0),
                                  locator_id=c.get("locator_id", ""), build_result_hash=c.get("build_result_hash", "")))
     for c in addr.get("content_state") or ():
+        checkpoint()
         if c.get("error"):
             continue
         catalog_rows.append(dict(kind="content_state", file=c["file"], objects=0, renderers_active=0, refs=0,
@@ -6654,11 +7116,13 @@ def asset_graph(data_dir):
                                  resolved_bundles=int(c.get("resolved_bundles") or 0)))
     sources.extend(catalog_rows)
     for rel in _streaming_files(data_dir, skip={c["file"] for c in catalog_rows}):
+        checkpoint()
         sources.append(dict(kind="streaming", file=rel, objects=0, renderers_active=0, refs=0))
 
     prefab_names = {r["name"] for r in entry}
     scenes = []
     for s in inv["scenes"]:
+        checkpoint()
         env = UnityPy.load(os.path.join(data_dir, s["file"]))
         act = _scene_activity(env)
         hits = sum(1 for name in act["active_renderer_names"] if _prefab_name_match(name, prefab_names))
@@ -6689,6 +7153,7 @@ def input_files(data_dir, scene_file):
     cache key input."""
     out = []
     for f in sorted(os.listdir(data_dir)):
+        checkpoint()
         p = os.path.join(data_dir, f)
         if not os.path.isfile(p) or f.startswith("._"):          # macOS resource forks of a copied install are not game data
             continue
@@ -6699,10 +7164,12 @@ def input_files(data_dir, scene_file):
             and os.path.isfile(os.path.join(data_dir, "data.unity3d"))):
         out.append(("data.unity3d", os.path.getsize(os.path.join(data_dir, "data.unity3d"))))
     for f in streaming_bundles(data_dir):
+        checkpoint()
         p = os.path.join(data_dir, f)
         if os.path.isfile(p):
             out.append((f, os.path.getsize(p)))
     for f in list(addressables_catalog_files(data_dir)) + list(addressables_content_state_files(data_dir)):
+        checkpoint()
         p = os.path.join(data_dir, f)
         if os.path.isfile(p) and all(x[0] != f for x in out):
             out.append((f, os.path.getsize(p)))
@@ -6714,9 +7181,11 @@ def cache_key(data_dir, scene_file, opts):
     h = hashlib.sha1()
     h.update(("%s|%s|%s" % (profile_revision(opts.get("profile")), scene_file, json.dumps(opts, sort_keys=True))).encode())
     for f, size in input_files(data_dir, scene_file):
+        checkpoint()
         h.update(("%s:%d:" % (f, size)).encode())
         with open(os.path.join(data_dir, f), "rb") as fh:
             while True:
+                checkpoint()
                 b = fh.read(1 << 20)
                 if not b:
                     break
@@ -6750,13 +7219,16 @@ def lod_excluded_renderers(objects, profile=None):
         return set()
     keep, lower = set(), set()
     for obj in objects:
+        checkpoint()
         if obj.type.name != "LODGroup":
             continue
         group = obj.read()
         if not getattr(group, "m_Enabled", True):
             continue
         for index, lod in enumerate(getattr(group, "m_LODs", ()) or ()):
+            checkpoint()
             for entry in getattr(lod, "renderers", ()) or ():
+                checkpoint()
                 key = _ptr_key(getattr(entry, "renderer", entry))
                 if key is not None:
                     (keep if index == 0 else lower).add(key)
@@ -6828,6 +7300,7 @@ def normalize_skin_weights(indices, weights, bone_count):
     without any usable weight gets (the static bake falls back to the renderer transform)."""
     pairs = []
     for bidx, w in zip(indices or (), weights or ()):
+        checkpoint()
         try:
             bidx, w = int(bidx), float(w)
         except (TypeError, ValueError):
@@ -6844,6 +7317,7 @@ def normalize_skin_weights(indices, weights, bone_count):
         return None
     out_i, out_w = [0, 0, 0, 0], [0.0, 0.0, 0.0, 0.0]
     for k, (bidx, w) in enumerate(top):
+        checkpoint()
         out_i[k], out_w[k] = bidx, w / total
     return tuple(out_i), tuple(out_w)
 
@@ -6863,14 +7337,17 @@ def bake_skinned_mesh(mesh, bone_world, bind_poses, render_matrix):
     combos = []
     if skinned:
         for i in range(min(len(bone_world), len(bind_poses))):
+            checkpoint()
             w, bp = bone_world[i], bind_poses[i]
             combos.append(mat_mul(w, bp) if w is not None and bp is not None else None)
     out_v, out_n = [], []
     for k, p in enumerate(verts):
+        checkpoint()
         m, total = None, 0.0
         if skinned:
             acc = [[0.0] * 4 for _ in range(4)]
             for bidx, w in zip(bi[k], bw[k]):
+                checkpoint()
                 try:
                     bidx, w = int(bidx), float(w)
                 except (TypeError, ValueError):
@@ -6879,6 +7356,7 @@ def bake_skinned_mesh(mesh, bone_world, bind_poses, render_matrix):
                     continue
                 src = combos[bidx]
                 for i in range(4):
+                    checkpoint()
                     row, srow = acc[i], src[i]
                     row[0] += w * srow[0]
                     row[1] += w * srow[1]
@@ -6900,6 +7378,126 @@ def bake_skinned_mesh(mesh, bone_world, bind_poses, render_matrix):
     return out
 
 
+# ───────────────────────── leaf cache (beta.26): converted results shared by every level of a game ─────────────────────────
+# Prefab / material textures are re-encoded for every level although they are the same pixels. The cache stores the DXT chain keyed by the content hash of the
+# RGBA input + the encoder identity (unitytex.py source + numpy version), so a hit returns exactly the bytes the encoder would produce (byte-identical packs)
+# and any converter change simply misses. Folder: <cache dir>/unity-leaf (set by build_cached; GSVR_UNITY_LEAF_DIR overrides, GSVR_UNITY_LEAF=0 disables).
+# Files are not packs (cacheprune never sees them: it only scans files directly in the cache dir); the folder is bounded by an LRU trim (hit = mtime touch).
+LEAF_MAX_BYTES = int(float(os.environ.get("GSVR_UNITY_LEAF_MAX_GB", "3") or 3) * (1 << 30))
+_LEAF = dict(dir=os.environ.get("GSVR_UNITY_LEAF_DIR", ""), ver=None, trimmed=set(), lock=__import__("threading").Lock(), hits=0, misses=0)
+
+
+def set_leaf_dir(directory):
+    """folder of the cross-level leaf cache ('' = off). build_cached points it at <cache dir>/unity-leaf."""
+    if not os.environ.get("GSVR_UNITY_LEAF_DIR"):
+        _LEAF["dir"] = directory or ""
+
+
+def _leaf_enabled():
+    return bool(_LEAF["dir"]) and os.environ.get("GSVR_UNITY_LEAF", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _leaf_version():
+    if _LEAF["ver"] is None:
+        h = hashlib.sha1(b"leaf1")
+        try:
+            import numpy
+            h.update(numpy.__version__.encode())
+        except Exception:                                      # noqa: BLE001
+            h.update(b"nonumpy")
+        try:
+            with builtins.open(unitytex.__file__.replace(".pyc", ".py"), "rb") as fh:
+                h.update(fh.read())
+        except Exception:                                      # noqa: BLE001
+            h.update(("unitytex:" + str(getattr(unitytex, "__file__", ""))).encode())
+        _LEAF["ver"] = h.hexdigest()[:16]
+    return _LEAF["ver"]
+
+
+def _leaf_key(kind, fmt, w, h, mips, data):
+    if not _leaf_enabled():
+        return None
+    hh = hashlib.sha1(("%s|%s|%d|%d|%d|%d|%d|" % (_leaf_version(), kind, fmt, w, h, mips, len(data))).encode())
+    hh.update(bytes(data) if not isinstance(data, (bytes, bytearray, memoryview)) else data)
+    return "%s-%s" % (kind, hh.hexdigest())
+
+
+def _leaf_path(key):
+    return os.path.join(_LEAF["dir"], key + ".leaf")
+
+
+def leaf_get(key):
+    """cached bytes or None (missing / truncated / hash mismatch = miss; never an error)."""
+    if key is None:
+        return None
+    p = _leaf_path(key)
+    try:
+        with builtins.open(p, "rb") as fh:
+            b = fh.read()
+        if len(b) < 28 or b[:4] != b"GLF1":
+            raise ValueError("header")
+        n = struct.unpack("<Q", b[4:12])[0]
+        body = b[28:]
+        if n != len(body) or hashlib.sha1(body).digest()[:16] != b[12:28]:
+            raise ValueError("sum")
+    except Exception:                                          # noqa: BLE001
+        _LEAF["misses"] += 1
+        return None
+    try:
+        os.utime(p, None)
+    except OSError:
+        pass
+    _LEAF["hits"] += 1
+    return body
+
+
+def leaf_put(key, data):
+    if key is None:
+        return
+    d = _LEAF["dir"]
+    try:
+        os.makedirs(d, exist_ok=True)
+        data = bytes(data)
+        tmp = os.path.join(d, "%s.%d.%d.tmp" % (key, os.getpid(), threading.get_ident()))
+        with builtins.open(tmp, "wb") as fh:
+            fh.write(b"GLF1" + struct.pack("<Q", len(data)) + hashlib.sha1(data).digest()[:16] + data)
+        os.replace(tmp, _leaf_path(key))
+    except Exception:                                          # noqa: BLE001 - a cache that cannot be written is just a miss
+        return
+    leaf_trim(d)
+
+
+def leaf_trim(directory, max_bytes=None, force=False):
+    """LRU trim to max_bytes (default LEAF_MAX_BYTES): oldest mtime first. Runs at most once per folder per process unless forced."""
+    with _LEAF["lock"]:
+        if directory in _LEAF["trimmed"] and not force:
+            return 0
+        _LEAF["trimmed"].add(directory)
+    cap = LEAF_MAX_BYTES if max_bytes is None else max_bytes
+    files = []
+    try:
+        for e in os.scandir(directory):
+            checkpoint()
+            if e.is_file() and e.name.endswith(".leaf"):
+                st = e.stat()
+                files.append((st.st_mtime, st.st_size, e.path))
+    except OSError:
+        return 0
+    total = sum(f[1] for f in files)
+    freed = 0
+    for _mt, sz, fp in sorted(files):
+        checkpoint()
+        if total <= cap:
+            break
+        try:
+            os.remove(fp)
+            total -= sz
+            freed += sz
+        except OSError:
+            pass
+    return freed
+
+
 def compress_texture(r, enabled=True, stats=None):
     """pack format v2: re-encode a decoded RGBA32 texture dict (the _decode_texture result) as DXT1 / DXT5 when unitytex.choose_format says so.
     The dict gets fmt (0 / 1 / 2) and data in that format; fmt stays 0 (RGBA32) for lightmaps, tiny, point-filtered pixel art and sizes that are
@@ -6914,7 +7512,12 @@ def compress_texture(r, enabled=True, stats=None):
         return r
     try:
         before = len(r["data"])
-        r["data"] = unitytex.encode_chain(r["data"], r["w"], r["h"], r["mips"], fmt)
+        lk = _leaf_key("dxt", fmt, r["w"], r["h"], r["mips"], r["data"])
+        enc = leaf_get(lk)
+        if enc is None:
+            enc = unitytex.encode_chain(r["data"], r["w"], r["h"], r["mips"], fmt)
+            leaf_put(lk, enc)
+        r["data"] = enc
         r["fmt"] = fmt
         if stats is not None:
             stats["dxt"] = stats.get("dxt", 0) + 1
@@ -6955,6 +7558,7 @@ def _decode_texture(tex_obj, cap=0, flags_default=0, with_mips=True):
     want = mip_levels(w, h, count) if with_mips else 1
     mips, cur = 1, img
     while mips < want and (cur.width > 1 or cur.height > 1):
+        checkpoint()
         cur = cur.resize((max(1, cur.width // 2), max(1, cur.height // 2)), Image.BOX)
         data += cur.tobytes()
         mips += 1
@@ -6977,6 +7581,7 @@ def _img_texture(img, point=True, name=-1):
     data, cur, mips = bytearray(img.tobytes()), img, 1
     want = mip_levels(w, h, 0)
     while mips < want and (cur.width > 1 or cur.height > 1):
+        checkpoint()
         cur = cur.resize((max(1, cur.width // 2), max(1, cur.height // 2)), Image.BOX)
         data += cur.tobytes()
         mips += 1
@@ -7005,6 +7610,7 @@ def render_prefab_icons(data_dir, spec, log=print):
     tr, gobj, go_t = {}, {}, {}
     rends = []
     for o in env.objects:
+        checkpoint()
         t = o.type.name
         if t in ("Transform", "RectTransform"):
             d = o.read()
@@ -7027,6 +7633,7 @@ def render_prefab_icons(data_dir, spec, log=print):
     def under(tid, root):
         seen = set()
         while tid in tr and tid not in seen:
+            checkpoint()
             if tid == root:
                 return True
             seen.add(tid)
@@ -7071,9 +7678,11 @@ def render_prefab_icons(data_dir, spec, log=print):
     all_items = dict(spec.get("items", {}))
     cd = spec.get("charm_defaults") or {}                      # "charm_items": {icon name: prefab name} rendered fitted at their own (smaller) size
     for icon, prefab in sorted((spec.get("charm_items") or {}).items()):
+        checkpoint()
         if icon not in all_items:
             all_items[icon] = dict(prefab=prefab, fit=bool(cd.get("fit", True)), pad=float(cd.get("pad", 0.1)), size=int(cd.get("size", size)))
     for icon, item in all_items.items():
+        checkpoint()
         isz = int(item.get("size", size)) if isinstance(item, dict) else size
         if isinstance(item, dict):
             prefab, fit, pad = item.get("prefab", ""), bool(item.get("fit")), float(item.get("pad", 0.0))
@@ -7089,6 +7698,7 @@ def render_prefab_icons(data_dir, spec, log=print):
         tris = []                                             # (sprite first) -> list of (verts3, uvs, mat or sprite colour, kind)
         fit_verts = []                                        # prefab-space mesh vertices for the fit bounds (no sprites)
         for r in rends:
+            checkpoint()
             d = r.read()
             gid = d.m_GameObject.path_id
             if gid not in go_t or not under(go_t[gid], root) or not getattr(d, "m_Enabled", 1):
@@ -7113,6 +7723,7 @@ def render_prefab_icons(data_dir, spec, log=print):
             if mesh_ptr is None:
                 go = gobj[gid].read()
                 for c in go.m_Component:
+                    checkpoint()
                     x = c.component.deref() if hasattr(c, "component") else None
                     if x is not None and x.type.name == "MeshFilter":
                         mesh_ptr = x.read().m_Mesh
@@ -7126,10 +7737,12 @@ def render_prefab_icons(data_dir, spec, log=print):
             if fit:
                 fit_verts.extend(vw)
             for si, sub in enumerate(mesh["subs"]):
+                checkpoint()
                 info = mat_info(d.m_Materials[min(si, len(d.m_Materials) - 1)]) if d.m_Materials else None
                 if info is None:
                     continue
                 for t in range(0, len(sub) - 2, 3):
+                    checkpoint()
                     a, b, c2 = sub[t], sub[t + 1], sub[t + 2]
                     tris.append((1, [vw[a], vw[b], vw[c2]], [mesh["uv"][a], mesh["uv"][b], mesh["uv"][c2]], info))
         icx, icy, iext = cx, cy, ext
@@ -7143,6 +7756,7 @@ def render_prefab_icons(data_dir, spec, log=print):
         py = icy + iext / 2 - (ys + 0.5) / isz * iext
         tris.sort(key=lambda x: x[0])
         for kind, v, uv, info in tris:
+            checkpoint()
             (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = v
             den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
             if abs(den) < 1e-12:
@@ -7180,6 +7794,7 @@ def _tmp_font_chain(primary_key, primary_ft, fallbacks_of):
 
     def walk(key, ft):
         for fk, fft in fallbacks_of(key, ft):
+            checkpoint()
             if fk in seen:
                 continue
             seen.add(fk)
@@ -7196,10 +7811,12 @@ def _tmp_glyph_table(fonts):
     so the existing 7-value primary entries stay exactly as old worlds read them (glyph rect in atlas pixels, y from the BOTTOM)."""
     g, atlases = {}, []
     for ft, descs in fonts:
+        checkpoint()
         off = len(atlases)
         atlases.extend(descs)
         gl = {gg["m_Index"]: gg for gg in ft.get("m_GlyphTable", [])}
         for c in ft.get("m_CharacterTable", []):
+            checkpoint()
             uni = str(int(c["m_Unicode"]))
             if uni in g:
                 continue
@@ -7226,10 +7843,12 @@ def tmp_glyph_fonts(data_dir, spec, gen, log=print):
     UnityPy = _unitypy()
     out = {}
     for fname, fs in (spec or {}).items():
+        checkpoint()
         if fname.startswith("_"):
             continue
         env = UnityPy.load(os.path.join(data_dir, fs["file"]))
         for o in env.objects:
+            checkpoint()
             if o.type.name != "MonoBehaviour":
                 continue
             try:
@@ -7248,6 +7867,7 @@ def tmp_glyph_fonts(data_dir, spec, gen, log=print):
                 texs = ftt.get("m_AtlasTextures") or []
                 res = []
                 for i, a in enumerate(texs):
+                    checkpoint()
                     desc = dict(tex=base + "_atlas" if i == 0 else base + "_atlas%d" % i,
                                 atlas=[int(ftt.get("m_AtlasWidth", 0)), int(ftt.get("m_AtlasHeight", 0))])
                     tobj = key = None
@@ -7267,6 +7887,7 @@ def tmp_glyph_fonts(data_dir, spec, gen, log=print):
                 res = []
                 src = font_obj[key]
                 for a in ftt.get("m_FallbackFontAssetTable") or []:
+                    checkpoint()
                     if not a.get("m_PathID"):
                         continue
                     try:
@@ -7287,6 +7908,7 @@ def tmp_glyph_fonts(data_dir, spec, gen, log=print):
                 (os.path.basename(o.assets_file.name), o.path_id), ft, fallbacks_of)]
             entries, fonts = [], []
             for ftt, fo, base in chain:
+                checkpoint()
                 ats = atlases_of(fo, ftt, base)
                 entries.extend(ats)
                 fonts.append((ftt, [desc for _t, _k, desc in ats]))
@@ -7312,6 +7934,7 @@ def tmp_sprite_icons(data_dir, spec, gen, log=print):
     env = UnityPy.load(os.path.join(data_dir, spec["file"]))
     want = set(spec.get("names", ()))
     for o in env.objects:
+        checkpoint()
         if o.type.name != "MonoBehaviour":
             continue
         try:
@@ -7325,6 +7948,7 @@ def tmp_sprite_icons(data_dir, spec, gen, log=print):
         sheet = PPtr(m_FileID=tt["spriteSheet"]["m_FileID"], m_PathID=tt["spriteSheet"]["m_PathID"], assetsfile=o.assets_file).deref().read().image.convert("RGBA")
         gl = {g["m_Index"]: g for g in (tt.get("m_GlyphTable") or tt.get("m_SpriteGlyphTable") or [])}
         for c in tt.get("m_SpriteCharacterTable", []):
+            checkpoint()
             if c.get("m_Name") not in want:
                 continue
             g = gl.get(c["m_GlyphIndex"])
@@ -7362,8 +7986,8 @@ def _audio_resource(clip, data_dir=""):
     return bytes(ad) if ad else None
 
 
-def _pcm_from_wav(wav, rate_cap):
-    """WAV bytes -> dict(rate, pcm float32 mono) (RMS-free channel average + box rate reduction) or None."""
+def _pcm_from_wav_py(wav, rate_cap):
+    """Pure Python reference (beta.25 code, kept for the byte-identity tests and as the no-numpy fallback). WAV bytes -> dict(rate, pcm float32 mono) (RMS-free channel average + box rate reduction) or None."""
     import io, wave, array
     try:
         with wave.open(io.BytesIO(bytes(wav))) as w:
@@ -7386,6 +8010,170 @@ def _pcm_from_wav(wav, rate_cap):
         mono = [int(sum(mono[i:i + step]) / len(mono[i:i + step])) for i in range(0, len(mono), step)]
         sr //= step
     return dict(rate=sr, pcm=struct.pack("<%df" % len(mono), *[x / 32768.0 for x in mono]))
+
+
+
+
+def _wav_parse(wav):
+    """WAV bytes -> (channels, sample width, rate, raw frames) or None (not a readable PCM WAV)."""
+    import io, wave
+    try:
+        with wave.open(io.BytesIO(bytes(wav))) as w:
+            return w.getnchannels(), w.getsampwidth(), w.getframerate(), w.readframes(w.getnframes())
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _pcm_mix_np(raw, ch, sw, step):
+    """numpy mix of interleaved 8 / 16 bit PCM -> float32 LE mono bytes. Same arithmetic as the Python loops of _pcm_from_wav_py:
+    8 bit = (b - 128) << 8, channel average = int(sum / ch) (truncation toward zero), box reduction = int(sum / len(chunk)) with a shorter last chunk,
+    then x / 32768.0 packed as float32."""
+    import numpy as np
+    if sw == 1:
+        a = (np.frombuffer(raw, dtype=np.uint8).astype(np.int32) - 128) << 8
+    else:
+        if len(raw) % 2:
+            raise ValueError("buffer size must be a multiple of element size")      # what array.frombytes raised
+        a = np.frombuffer(raw, dtype="<i2")
+    a = a.astype(np.int64)
+    if ch > 1:
+        n = (len(a) // ch) * ch
+        mono = np.trunc(a[:n].reshape(-1, ch).sum(axis=1) / float(ch)).astype(np.int64)
+    else:
+        mono = a
+    if step > 1:
+        full = (len(mono) // step) * step
+        parts = []
+        if full:
+            parts.append(np.trunc(mono[:full].reshape(-1, step).sum(axis=1) / float(step)).astype(np.int64))
+        if full < len(mono):
+            tail = mono[full:]
+            parts.append(np.array([int(tail.sum() / len(tail))], dtype=np.int64))
+        mono = np.concatenate(parts) if parts else mono[:0]
+    return (mono.astype(np.float64) / 32768.0).astype("<f4").tobytes()
+
+
+# Optional Rust kernel (tools/native/rust/gsvr_pcm, built by tools/native/build_rust.sh): opt-in with GSVR_RUST_PCM=1, default OFF. The library is a plain
+# C-ABI shared library loaded with ctypes (gsvr_pcm.dll in the Windows build: <bundle>/tools/native, gsvr_pcm.dylib / .so from a source tree). Missing file,
+# wrong architecture, wrong ABI number or a failed self-test (32 random WAV shapes against the numpy path, byte compare) all mean "numpy", silently.
+_RUST_PCM = [None, False]            # [mix function or None, tried]
+
+
+def _rust_pcm_dirs():
+    here = os.path.dirname(os.path.abspath(__file__))
+    ds = [os.environ.get("GSVR_RUST_PCM_DIR", "")]
+    if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+        ds.append(os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "tools", "native"))
+    ds += [os.path.join(os.path.dirname(here), "tools", "native"), os.path.join(here, "tools", "native")]
+    return [d for d in ds if d]
+
+
+def _rust_pcm_load():
+    """-> mix(raw, ch, sw, step) -> float32 LE bytes, or None."""
+    if _RUST_PCM[1]:
+        return _RUST_PCM[0]
+    _RUST_PCM[1] = True
+    if sys.byteorder != "little":
+        return None
+    try:
+        import ctypes
+        names = ("gsvr_pcm.dll",) if sys.platform == "win32" else (("gsvr_pcm.dylib", "gsvr_pcm.so") if sys.platform == "darwin" else ("gsvr_pcm.so",))
+        lib = None
+        for d in _rust_pcm_dirs():
+            checkpoint()
+            for n in names:
+                checkpoint()
+                fp = os.path.join(d, n)
+                if os.path.isfile(fp):
+                    lib = ctypes.CDLL(fp)
+                    break
+            if lib is not None:
+                break
+        if lib is None:
+            return None
+        lib.gsvr_pcm_abi.restype = ctypes.c_uint32
+        if lib.gsvr_pcm_abi() != 1:
+            return None
+        lib.gsvr_pcm_out_len.argtypes = [ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+        lib.gsvr_pcm_out_len.restype = ctypes.c_int64
+        lib.gsvr_pcm_mix.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]
+        lib.gsvr_pcm_mix.restype = ctypes.c_int64
+
+        def mix(raw, ch, sw, step):
+            raw = bytes(raw)
+            n = lib.gsvr_pcm_out_len(len(raw), ch, sw, step)
+            if n < 0:
+                raise OSError("gsvr_pcm: bad arguments")
+            buf = ctypes.create_string_buffer(max(1, 4 * n))
+            got = lib.gsvr_pcm_mix(raw, len(raw), ch, sw, step, ctypes.cast(buf, ctypes.c_void_p), n)
+            if got != n:
+                raise OSError("gsvr_pcm: mix failed")
+            return buf.raw[:4 * n]
+        import random
+        rnd = random.Random(26)
+        for _ in range(32):                                    # self-test: the library must reproduce the numpy path exactly
+            checkpoint()
+            ch, sw, step = rnd.choice((1, 2, 3, 6)), rnd.choice((1, 2)), rnd.choice((1, 2, 3, 4, 7))
+            raw = bytes(rnd.randrange(256) for _k in range(rnd.randrange(0, 700) * ch * sw))
+            if mix(raw, ch, sw, step) != _pcm_mix_np(raw, ch, sw, step):
+                return None
+        _RUST_PCM[0] = mix
+    except Exception:                                          # noqa: BLE001 - an optional speed-up must never cost a conversion
+        _RUST_PCM[0] = None
+    return _RUST_PCM[0]
+
+
+def _pcm_rust():
+    if os.environ.get("GSVR_RUST_PCM", "").strip().lower() not in ("1", "true", "yes"):
+        return None
+    return _rust_pcm_load()
+
+
+def rust_pcm_smoke(out_path):
+    """win_smoke item `rust_pcm`: writes {env, loaded, cases, equal} to out_path. rc 0 = env off (nothing required) or (library loaded AND every case equals the Python reference); rc 1 otherwise."""
+    import json, random, struct
+    env_on = os.environ.get("GSVR_RUST_PCM", "").strip().lower() in ("1", "true", "yes")
+    lib = _pcm_rust()
+    rnd = random.Random(26)
+    cases = 0; bad = 0
+    for ch, bits, rate in ((1, 8, 8000), (2, 16, 44100), (2, 16, 48000), (6, 16, 48000), (1, 16, 22050)):
+        checkpoint()
+        n = 3000
+        raw = bytes(rnd.randrange(256) for _ in range(n * ch * (bits // 8)))
+        wav = b"RIFF" + struct.pack("<I", 36 + len(raw)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, ch, rate, rate * ch * bits // 8, ch * bits // 8, bits) + b"data" + struct.pack("<I", len(raw)) + raw
+        a = _pcm_from_wav(wav, 22050); b = _pcm_from_wav_py(wav, 22050)
+        cases += 1
+        if (a is None) != (b is None) or (a is not None and (a["rate"] != b["rate"] or bytes(memoryview(a["pcm"])) != bytes(memoryview(b["pcm"])))):
+            bad += 1
+    res = {"env": env_on, "loaded": lib is not None, "cases": cases, "mismatch": bad}
+    with open(out_path, "w") as f:
+        json.dump(res, f)
+    print("rust_pcm_smoke", json.dumps(res))
+    return 0 if (bad == 0 and (lib is not None or not env_on)) else 1
+
+
+def _pcm_from_wav(wav, rate_cap):
+    """WAV bytes -> dict(rate, pcm float32 mono) (RMS-free channel average + box rate reduction) or None. numpy path; byte-identical to _pcm_from_wav_py."""
+    hdr = _wav_parse(wav)
+    if hdr is None:
+        return None
+    ch, sw, sr, raw = hdr
+    if ch < 1 or sw not in (1, 2):
+        return None
+    step = max(1, sr // rate_cap)
+    if step > 1:
+        sr //= step
+    mix = _pcm_rust()
+    if mix is not None:
+        try:
+            if sw == 2 and len(raw) % 2:
+                raise ValueError("buffer size must be a multiple of element size")
+            return dict(rate=sr, pcm=mix(raw, ch, sw, step))
+        except ValueError:
+            raise
+        except Exception:                                      # noqa: BLE001 - any native failure -> numpy
+            pass
+    return dict(rate=sr, pcm=_pcm_mix_np(raw, ch, sw, step))
 
 
 def _decode_audio(clip, rate_cap, data_dir=""):
@@ -7457,17 +8245,20 @@ def lm_decode_8bit(rgba_bytes, enc):
     out = array.array("f", bytes(12 * n))
     if enc == "rgbm":
         for i in range(n):
+            checkpoint()
             m = RGBM_K * _A22[rgba_bytes[4 * i + 3]]
             out[3 * i] = m * _LIN[rgba_bytes[4 * i]]
             out[3 * i + 1] = m * _LIN[rgba_bytes[4 * i + 1]]
             out[3 * i + 2] = m * _LIN[rgba_bytes[4 * i + 2]]
     elif enc == "dldr":
         for i in range(n):
+            checkpoint()
             out[3 * i] = DLDR_K * _LIN[rgba_bytes[4 * i]]
             out[3 * i + 1] = DLDR_K * _LIN[rgba_bytes[4 * i + 1]]
             out[3 * i + 2] = DLDR_K * _LIN[rgba_bytes[4 * i + 2]]
     elif enc == "hdr8":
         for i in range(n):
+            checkpoint()
             out[3 * i], out[3 * i + 1], out[3 * i + 2] = rgba_bytes[4 * i] / 255.0, rgba_bytes[4 * i + 1] / 255.0, rgba_bytes[4 * i + 2] / 255.0
     else:
         raise UnityGameError("lightmap encoding " + str(enc))
@@ -7482,13 +8273,16 @@ def lm_decode_raw_hdr(data, w, h, fmt):
     if fmt == LM_FMT_HALF:
         v = struct.unpack("<%de" % (4 * n), data[:8 * n])
         for i in range(n):
+            checkpoint()
             out[3 * i], out[3 * i + 1], out[3 * i + 2] = v[4 * i], v[4 * i + 1], v[4 * i + 2]
     elif fmt == LM_FMT_FLOAT:
         v = struct.unpack("<%df" % (4 * n), data[:16 * n])
         for i in range(n):
+            checkpoint()
             out[3 * i], out[3 * i + 1], out[3 * i + 2] = v[4 * i], v[4 * i + 1], v[4 * i + 2]
     elif fmt == LM_FMT_E5:
         for i, (e,) in enumerate(struct.iter_unpack("<I", data[:4 * n])):
+            checkpoint()
             sc = 2.0 ** ((e >> 27) - 24)
             out[3 * i], out[3 * i + 1], out[3 * i + 2] = (e & 0x1FF) * sc, ((e >> 9) & 0x1FF) * sc, ((e >> 18) & 0x1FF) * sc
     else:
@@ -7496,6 +8290,7 @@ def lm_decode_raw_hdr(data, w, h, fmt):
     rows = [out[3 * w * y:3 * w * (y + 1)] for y in range(h)]            # bottom-up -> top-down
     res = array.array("f")
     for r in reversed(rows):
+        checkpoint()
         res.extend(r)
     return res
 
@@ -7512,6 +8307,7 @@ def lm_encode(lin, w, h, rng, cap):
     inv = 4095.0 / rng
     buf = bytearray(4 * w * h)
     for i in range(w * h):
+        checkpoint()
         r, g, b = lin[3 * i], lin[3 * i + 1], lin[3 * i + 2]
         buf[4 * i] = _ENC[min(4095, int(r * inv + 0.5)) if r > 0 else 0]
         buf[4 * i + 1] = _ENC[min(4095, int(g * inv + 0.5)) if g > 0 else 0]
@@ -7562,6 +8358,7 @@ def _load_dll_folder(gen, dll_dir, log=None):
     except OSError:
         return failed
     for f in files:
+        checkpoint()
         try:
             with open(os.path.join(dll_dir, f), "rb") as fh:
                 gen.load_dll(fh.read())
@@ -7570,6 +8367,9 @@ def _load_dll_folder(gen, dll_dir, log=None):
             if log:
                 log("dataobjects: TypeTreeGenerator cannot load %s (%s); assembly skipped" % (f, failed[f]))
     return failed
+
+
+TYPEDB_FLUSH_EVERY = 50                                        # new classes buffered before the type database file is rewritten
 
 
 class _TypeTreeGen:
@@ -7592,13 +8392,16 @@ class _TypeTreeGen:
         self._gen, self.log = gen, log
         self._unity_version = str(unity_version or "")
         self._dll_dir = ""
+        self._dll_fingerprint = None
         self._alt_gen = None
         self._alt_failed = False
+        self._typedbs = {}
         self.load_errors, self.node_errors = {}, {}
         self.read_fallbacks = {}
 
     def load_dll_folder(self, dll_dir):
         self._dll_dir = dll_dir or ""
+        self._dll_fingerprint = fingerprint(dll_dir) if dll_dir else None
         self.load_errors = _load_dll_folder(self._gen, dll_dir, self.log)
         return self.load_errors
 
@@ -7623,6 +8426,7 @@ class _TypeTreeGen:
         def walk(n):
             changed = False
             for c in getattr(n, "m_Children", None) or ():
+                checkpoint()
                 changed = walk(c) or changed
             if getattr(n, "m_Type", "") == "string":
                 kids = list(getattr(n, "m_Children", None) or ())
@@ -7652,22 +8456,58 @@ class _TypeTreeGen:
         return TypeTreeNode.from_list(nodes)
 
     @staticmethod
-    def _nodes_from(gen, asm, full):
-        native = None
-        try:
-            nodes = gen.get_nodes_up(asm, full)
-            if nodes is not None:
-                return _TypeTreeGen._repair_string_arrays(_TypeTreeGen._drop_repeated_managed_refs(nodes))
-        except Exception as e:                                 # noqa: BLE001 - retry through the JSON twin below
-            native = e
-        try:
-            nodes = _TypeTreeGen._nodes_from_json(gen, asm, full)
-            return _TypeTreeGen._repair_string_arrays(_TypeTreeGen._drop_repeated_managed_refs(nodes))
-        except Exception as e:                                 # noqa: BLE001
-            raise (native or e)
+    def _nodes_from(gen, asm, full, db=None):
+        """repaired node tree of one class. With a persistent type database `db` the raw generator output (before the repairs, which
+        mutate it) is read from / written to disk, so a later level / companion start does not run the generator for that class again."""
+        nodes = None
+        if db is not None:
+            try:
+                cached = db.get(asm, full)
+                if cached:
+                    from UnityPy.helpers.TypeTreeNode import TypeTreeNode
+                    nodes = TypeTreeNode.from_list(cached)
+            except Exception:                                  # noqa: BLE001 - a bad database entry is regenerated, never an error
+                nodes = None
+        if nodes is None:
+            native = None
+            try:
+                nodes = gen.get_nodes_up(asm, full)
+            except Exception as e:                             # noqa: BLE001 - retry through the JSON twin below
+                native, nodes = e, None
+            if nodes is None:
+                try:
+                    nodes = _TypeTreeGen._nodes_from_json(gen, asm, full)
+                except Exception as e:                         # noqa: BLE001
+                    raise (native or e)
+            if db is not None:
+                try:
+                    db.put(asm, full, flat_nodes(nodes))
+                except Exception:                              # noqa: BLE001 - the database is an optimisation only
+                    pass
+        return _TypeTreeGen._repair_string_arrays(_TypeTreeGen._drop_repeated_managed_refs(nodes))
+
+    def _typedb(self, backend="primary"):
+        """persistent type database of this DLL folder + Unity version (None: disabled / no DLL folder)."""
+        if not self._dll_dir or not self._unity_version:
+            return None
+        if backend not in self._typedbs:
+            self._typedbs[backend] = typedb_for(typedb_key(self._dll_dir, self._unity_version, backend))
+        return self._typedbs[backend]
+
+    def _note_db_write(self, db):
+        if db is not None and db.pending() >= TYPEDB_FLUSH_EVERY:
+            db.flush()
 
     def get_nodes_up(self, asm, full):
         try:
+            if self._dll_fingerprint is not None:
+                db = self._typedb("primary")
+
+                def build():
+                    nodes = self._nodes_from(self._gen, asm, full, db=db) if db is not None else self._nodes_from(self._gen, asm, full)
+                    self._note_db_write(db)
+                    return nodes
+                return parsed_nodes_single_flight((self._dll_fingerprint, self._unity_version, asm, full), build)
             return self._nodes_from(self._gen, asm, full)
         except Exception as err:                               # noqa: BLE001
             key = (str(asm or ""), str(full or ""))
@@ -7701,7 +8541,10 @@ class _TypeTreeGen:
         if alt is None:
             return None
         try:
-            return self._nodes_from(alt, asm, full)
+            db = self._typedb("alt")
+            nodes = self._nodes_from(alt, asm, full, db=db) if db is not None else self._nodes_from(alt, asm, full)
+            self._note_db_write(db)
+            return nodes
         except Exception:                                      # noqa: BLE001 - caller keeps the primary error
             return None
 
@@ -7721,6 +8564,7 @@ def dummy_assembly_dir(data_dir, dummy_assemblies=""):
     d = os.path.abspath(str(data_dir or "."))
     root = os.path.dirname(d)
     for p in (os.path.join(root, "dummy"), os.path.join(os.path.dirname(root), "dummy"), os.path.join(d, "dummy")):
+        checkpoint()
         if os.path.isdir(p):
             return p
     return ""
@@ -7813,6 +8657,7 @@ def _mono_typetree(o, gen, asm, ns, cls):
         alt_repaired = bool(getattr(alt_nodes, "_repaired_string_arrays", False))
         readers = [_read_typetree_python, o.read_typetree] if alt_repaired else [o.read_typetree, _read_typetree_python]
         for reader in readers:
+            checkpoint()
             try:
                 value = reader(o, alt_nodes) if reader is _read_typetree_python else reader(alt_nodes)
                 if note:
@@ -7876,6 +8721,7 @@ def _flatten_data(tree, prefix=""):
         if prefix:
             out.append((prefix, DATA_REF, tree))
             for key in ("$target_file", "$target_class", "$target_name"):
+                checkpoint()
                 if tree.get(key):
                     out.append((prefix + "." + key, DATA_STRING, str(tree[key])))
     elif isinstance(tree, dict) and "$bytes" in tree and len(tree) == 1:
@@ -7883,11 +8729,13 @@ def _flatten_data(tree, prefix=""):
             out.append((prefix, DATA_BYTES, tree["$bytes"]))
     elif isinstance(tree, dict):
         for k, v in tree.items():
+            checkpoint()
             out += _flatten_data(v, (prefix + "." + k) if prefix else k)
     elif isinstance(tree, list):
         if prefix:
             out.append((prefix, DATA_ARRAY, len(tree)))
         for i, v in enumerate(tree):
+            checkpoint()
             out += _flatten_data(v, "%s[%d]" % (prefix, i))
     elif tree is None:
         if prefix:
@@ -7914,9 +8762,11 @@ def _iter_data_refs(tree):
             yield tree
             return
         for v in tree.values():
+            checkpoint()
             yield from _iter_data_refs(v)
     elif isinstance(tree, list):
         for v in tree:
+            checkpoint()
             yield from _iter_data_refs(v)
 
 
@@ -7925,9 +8775,11 @@ def referenced_clip_keys(records, clip_keys, externals_by_file):
     `externals_by_file` = file name -> external file names (PPtr m_FileID order). Pure; the export uses it to select the audio set."""
     out = set()
     for r in records:
+        checkpoint()
         base = os.path.basename(r.get("file", ""))
         ext = externals_by_file.get(base, ())
         for ref in _iter_data_refs(r.get("tree")):
+            checkpoint()
             fid = int(ref.get("$file", 0) or 0)
             if fid == 0:
                 target = base
@@ -7969,8 +8821,10 @@ def resolve_data_refs(records, externals_by_file):
     index = {(os.path.basename(str(r.get("file", ""))), _i64(r.get("path_id", 0))): r for r in records}
     stats = dict(data_refs=0, data_refs_resolved=0, data_refs_external=0, data_refs_target_exported=0, data_refs_unresolved=0)
     for r in records:
+        checkpoint()
         src = os.path.basename(str(r.get("file", "")))
         for ref in _iter_data_refs(r.get("tree")):
+            checkpoint()
             stats["data_refs"] += 1
             fid = int(ref.get("$file", 0) or 0)
             target = ref_target_file(src, fid, externals_by_file)
@@ -7998,6 +8852,7 @@ def data_objects_from_objects(objs, file_name="", gen=None, go_path=None, go_nam
         return out
     include_assemblies = {_assembly_stem(a) for a in include_assemblies or ()}
     for o in objs:
+        checkpoint()
         if o.type.name != "MonoBehaviour":
             continue
         try:
@@ -8049,6 +8904,7 @@ def _scene_paths(objs):
     """(go path id -> hierarchy path, go path id -> name) from one scene's Transform / GameObject objects."""
     tr, names = {}, {}
     for o in objs:
+        checkpoint()
         t = o.type.name
         if t in ("Transform", "RectTransform"):
             try:
@@ -8066,6 +8922,7 @@ def _scene_paths(objs):
     def path(gid):
         parts, seen = [], set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             parts.append(names.get(gid, ""))
             tid = by_go.get(gid)
@@ -8082,9 +8939,11 @@ def merge_data_records(records):
     """flat records -> {classes: [{name, script, kind, objects: [...]}], counts} (class name sorted, objects by file / path id)."""
     by = {}
     for r in records:
+        checkpoint()
         by.setdefault(r["cls"], []).append(r)
     classes = []
     for name in sorted(by):
+        checkpoint()
         rs = sorted(by[name], key=lambda r: (r["file"], r["path_id"]))
         classes.append(dict(name=name, script=rs[0]["script"], kind=rs[0]["kind"], objects=rs))
     fields = sum(len(_flatten_data(o["tree"])) for c in classes for o in c["objects"])
@@ -8112,6 +8971,7 @@ def collect_data_objects(data_dir, scene_file="auto", include_assemblies=None, f
     externals_by_file = {}
     gen = None
     for f in files:
+        checkpoint()
         p = os.path.join(data_dir, f)
         try:
             env = UnityPy.load(p)
@@ -8153,6 +9013,7 @@ def data_json(merged, meta=None):
     if meta:
         doc.update({k: v for k, v in meta.items() if k not in ("classes", "counts")})
     for c in merged["classes"]:
+        checkpoint()
         doc["classes"][c["name"]] = dict(
             script=c["script"], kind=("scriptable" if c["kind"] == DATA_SCRIPTABLE else "monobehaviour"),
             objects=[dict(file=o["file"], path_id=o["path_id"], name=o["name"], path=o["path"], fields=o["tree"]) for o in c["objects"]])
@@ -8166,13 +9027,16 @@ def data_section(merged, namer):
     classes, objects, fields = [], [], []
     field_names = set()
     for c in merged["classes"]:
+        checkpoint()
         ci = len(classes)
         obj_first, field_first = len(objects), len(fields)
         int_first, float_first, str_first, ref_first = len(ints), len(floats), len(strs), len(refs)
         for o in c["objects"]:
+            checkpoint()
             oi = len(objects)
             of_first = len(fields)
             for path, typ, val in _flatten_data(o["tree"]):
+                checkpoint()
                 field_names.add(path)
                 if typ in (DATA_INT, DATA_BOOL, DATA_ARRAY):
                     vi = len(ints)
@@ -8224,8 +9088,10 @@ def decode_data_section(b, names):
         strs[v] if t in (DATA_STRING, DATA_BYTES) else refs[v] if t == DATA_REF else None
     classes = []
     for ci, c in enumerate(cw):
+        checkpoint()
         objs = []
         for oi in range(c[3], c[3] + c[4]):
+            checkpoint()
             o = ow[oi]
             fields = {names[fw[i][2]]: value(fw[i][3], fw[i][4]) for i in range(o[5], o[5] + o[6])}
             objs.append(dict(name=names[o[1]], path=names[o[2]], path_id=(o[4] << 32) | (o[3] & 0xFFFFFFFF), fields=fields))
@@ -8236,10 +9102,14 @@ def decode_data_section(b, names):
 def _dungeon_aabb(center, extent, rel, acc):
     """expand acc = [minx,miny,minz,maxx,maxy,maxz] by the 8 corners of a local AABB transformed by `rel`."""
     for sx in (-1.0, 1.0):
+        checkpoint()
         for sy in (-1.0, 1.0):
+            checkpoint()
             for sz in (-1.0, 1.0):
+                checkpoint()
                 p = mat_apply(rel, (center[0] + sx * extent[0], center[1] + sy * extent[1], center[2] + sz * extent[2]))
                 for i in range(3):
+                    checkpoint()
                     acc[i] = min(acc[i], p[i])
                     acc[i + 3] = max(acc[i + 3], p[i])
 
@@ -8272,14 +9142,17 @@ def _dungeon_walk_tileset_refs(node):
     """yield every PPtr in a "TileSets" list (flows keep them on nodes and on line archetypes)."""
     if isinstance(node, dict):
         for k, v in node.items():
+            checkpoint()
             if k == "TileSets" and isinstance(v, (list, tuple)):
                 for x in v:
+                    checkpoint()
                     if isinstance(x, dict) and "m_PathID" in x:
                         yield x
             else:
                 yield from _dungeon_walk_tileset_refs(v)
     elif isinstance(node, (list, tuple)):
         for x in node:
+            checkpoint()
             yield from _dungeon_walk_tileset_refs(x)
 
 
@@ -8298,6 +9171,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
     rep = rep if rep is not None else {}
     failed = 0
     for f in files:
+        checkpoint()
         try:
             env = UnityPy.load(os.path.join(data_dir, f))
             objs = sorted(env.objects, key=lambda o: o.path_id)
@@ -8308,6 +9182,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
         envs.append(env)
         atr, go, comp, sos = {}, {}, {}, []
         for o in objs:
+            checkpoint()
             t = o.type.name
             try:
                 if t in ("Transform", "RectTransform"):
@@ -8380,6 +9255,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
     def root_tid(tab, tid):
         seen = set()
         while tid in tab["atr"] and tab["atr"][tid]["father"] in tab["atr"] and tid not in seen:
+            checkpoint()
             seen.add(tid)
             tid = tab["atr"][tid]["father"]
         return tid
@@ -8387,6 +9263,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
     def relpath(tab, tid, root):
         parts, seen = [], set()
         while tid and tid != root and tid in tab["atr"] and tid not in seen:
+            checkpoint()
             seen.add(tid)
             parts.append(tab["go"].get(tab["atr"][tid]["go"], {}).get("name", ""))
             tid = tab["atr"][tid]["father"]
@@ -8394,11 +9271,13 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
 
     by_go = {}
     for f, tab in tables.items():
+        checkpoint()
         by_go[f] = {x["go"]: tid for tid, x in tab["atr"].items()}
 
     # sockets: unique by name (a game may keep the same socket asset in several files)
     sockets, socket_key, socket_name = [], {}, {}
     for f, rec in sockets_raw:
+        checkpoint()
         try:
             tree = tree_of(rec)
         except Exception:                                      # noqa: BLE001
@@ -8417,7 +9296,9 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
     tiles, tile_key, tile_meta = [], {}, []
     bounds_stats = dict(override=0, computed=0, missing=0)
     for f, tab in tables.items():
+        checkpoint()
         for gid, comps in tab["comp"].items():
+            checkpoint()
             tlist = comps.get(DUNGEON_CLASS_TILE) or []
             if not tlist:
                 continue
@@ -8441,7 +9322,9 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
             inv_root = mat_inverse(root_world)
             doorways = []
             for dgid, dcomps in tab["comp"].items():
+                checkpoint()
                 for drec in (dcomps.get(DUNGEON_CLASS_DOORWAY) or []):
+                    checkpoint()
                     dtid = by_go[f].get(dgid)
                     if dtid is None or root_tid(tab, dtid) != rtid:
                         continue
@@ -8463,6 +9346,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
                     dflags = 0
                     for bit, yes in ((DUNG_DOOR_CONNECTOR_WEIGHTS, conn_w), (DUNG_DOOR_CONNECTOR_SCENE, conn_s),
                                      (DUNG_DOOR_BLOCKER_WEIGHTS, blk_w), (DUNG_DOOR_BLOCKER_SCENE, blk_s)):
+                        checkpoint()
                         if yes:
                             dflags |= bit
                     if dtree.get("AvoidRotatingDoorPrefab"):
@@ -8479,12 +9363,15 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
             # entrance / exit markers: PPtrs to a doorway, in both the legacy field and the lists
             ent_ids, exit_ids = set(), set()
             for k, target in (("Entrance", ent_ids), ("Entrances", ent_ids), ("Exit", exit_ids), ("Exits", exit_ids)):
+                checkpoint()
                 v = tree.get(k)
                 vals = v if isinstance(v, (list, tuple)) else [v]
                 for p in vals:
+                    checkpoint()
                     if isinstance(p, dict) and "m_PathID" in p and int(p.get("m_PathID", 0) or 0):
                         target.add(_i64(p.get("m_PathID", 0)))
             for d in doorways:
+                checkpoint()
                 if d["path_id"] in ent_ids:
                     d["flags"] |= DUNG_DOOR_ENTRANCE
                 if d["path_id"] in exit_ids:
@@ -8502,9 +9389,12 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
                 acc = [1e30, 1e30, 1e30, -1e30, -1e30, -1e30]
                 anyp = False
                 for rgid, rcomps in tab["comp"].items():
+                    checkpoint()
                     rts = []
                     for tname in ("MeshRenderer", "SkinnedMeshRenderer"):
+                        checkpoint()
                         for robj in (rcomps.get(tname) or []):
+                            checkpoint()
                             rts.append((tname, robj))
                     if not rts:
                         continue
@@ -8513,6 +9403,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
                         continue
                     rel = mat_mul(inv_root, world_of(tab, r_tid, wcache))
                     for tname, robj in rts:
+                        checkpoint()
                         try:
                             rd = robj.read()
                             mp = rd.m_Mesh if tname == "SkinnedMeshRenderer" else None
@@ -8529,8 +9420,10 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
                         except Exception:                  # noqa: BLE001
                             continue
                 for d in doorways:
+                    checkpoint()
                     p = d["pos"]
                     for i in range(3):
+                        checkpoint()
                         acc[i] = min(acc[i], p[i])
                         acc[i + 3] = max(acc[i + 3], p[i])
                     anyp = True
@@ -8562,6 +9455,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
     tilesets, tset_key = [], {}
     unresolved = 0
     for f, rec in tset_raw:
+        checkpoint()
         try:
             tree = tree_of(rec)
         except Exception:                                      # noqa: BLE001
@@ -8569,6 +9463,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
         name = str(tree.get("m_Name", "") or "")
         refs = []
         for w in (((tree.get("TileWeights") or {}).get("Weights")) or ()):
+            checkpoint()
             v = w.get("Value") or w.get("Tile")
             k = _dungeon_pptr_key(v, f, tables[f]["exts"]) if isinstance(v, dict) else None
             ti = tkey_comp.get(k, -1)
@@ -8579,11 +9474,14 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
         tset_key[key] = len(tilesets)
         tilesets.append(dict(name=name, file=f, path_id=int(rec[1].path_id), tile_refs=refs))
     for ts in tilesets:
+        checkpoint()
         for r in ts["tile_refs"]:
+            checkpoint()
             if 0 <= r["tile"] < len(tiles):
                 tiles[r["tile"]]["tile_refs"].append(dict(tileset=ts["name"], tile=r["tile"], main=r["main"], branch=r["branch"]))
     flows, flow_unresolved = [], 0
     for f, rec in flow_raw:
+        checkpoint()
         try:
             tree = tree_of(rec)
         except Exception:                                      # noqa: BLE001
@@ -8591,6 +9489,7 @@ def collect_dungeon_tiles(data_dir, files=None, gen=None, log=print, rep=None):
         name = str(tree.get("m_Name", "") or "")
         refs, seen = [], set()
         for p in _dungeon_walk_tileset_refs(tree):
+            checkpoint()
             k = _dungeon_pptr_key(p, f, tables[f]["exts"])
             tsi = tset_key.get(k, -1)
             if tsi < 0:
@@ -8649,12 +9548,15 @@ def ambient_probe_zero(rs):
             vals.append(float(v))
         elif isinstance(v, dict):
             for x in v.values():
+                checkpoint()
                 walk(x, depth + 1)
         elif isinstance(v, (list, tuple)):
             for x in v:
+                checkpoint()
                 walk(x, depth + 1)
         else:                                                  # UnityPy generated classes use slots: read the public attributes
             for k in dir(v):
+                checkpoint()
                 if k.startswith("_"):
                     continue
                 x = getattr(v, k, None)
@@ -8700,6 +9602,7 @@ def player_color_space(data_dir):
     try:
         env = _unitypy().load(p)
         for o in env.objects:
+            checkpoint()
             if o.type.name == "PlayerSettings":
                 try:
                     t = o.read_typetree(check_read=False)
@@ -8841,6 +9744,7 @@ def _i2_term(d, p):
     p += 4
     langs = []
     for _ in range(nl):
+        checkpoint()
         t, p = _i2_str(d, p)
         langs.append(t)
     nf = struct.unpack_from("<i", d, p)[0]
@@ -8848,6 +9752,7 @@ def _i2_term(d, p):
     nt = struct.unpack_from("<i", d, p)[0]
     p += 4
     for _ in range(nt):
+        checkpoint()
         _, p = _i2_str(d, p)
     return term, langs, p
 
@@ -8861,6 +9766,7 @@ def _i2_source(raw):
     p += 4
     terms = {}
     for _ in range(n):
+        checkpoint()
         t, langs, p = _i2_term(raw, p)
         terms[t] = langs
     p += 4                                                    # CaseInsensitiveTerms
@@ -8870,6 +9776,7 @@ def _i2_source(raw):
     p += 4
     languages = []
     for _ in range(nl):
+        checkpoint()
         name, p = _i2_str(raw, p)
         code, p = _i2_str(raw, p)
         p = _i2_align4(p + 1)
@@ -8884,10 +9791,12 @@ def i2_terms(data_dir, log=print):
     env = UnityPy.load(data_dir)
     scripts = set()
     for o in env.objects:
+        checkpoint()
         if o.type.name == "MonoScript":
             if getattr(o.read(), "m_ClassName", "") == "LanguageSourceAsset":
                 scripts.add((o.assets_file.name, o.path_id))
     for o in env.objects:
+        checkpoint()
         if o.type.name != "MonoBehaviour":
             continue
         h = o.read_typetree(check_read=False)
@@ -8924,6 +9833,7 @@ def build_loct(data_dir, profile, rep):
     cols = [i for i, k in enumerate(keys) if k not in drop]
     out = {}
     for t in sorted(terms):
+        checkpoint()
         if t in names or (pre and t.startswith(pre)):
             tx = terms[t]
             out[t] = [tx[i] if i < len(tx) else "" for i in cols]
@@ -8936,6 +9846,7 @@ def _goi_path(goi, tr, gid):
     """hierarchy path ("A/B/C") of a game object id ("" for the scene root / unknown)."""
     parts, seen = [], set()
     while gid and gid not in seen:
+        checkpoint()
         seen.add(gid)
         g = goi.get(gid)
         if not g:
@@ -8950,6 +9861,7 @@ def _goi_path(goi, tr, gid):
 def _goi_by_path(goi, tr, path):
     """game object id whose hierarchy path ("A/B/C") equals path, or None (first in id order)."""
     for gid in sorted(goi):
+        checkpoint()
         if "Transform" in goi[gid] and goi[gid].get("name") == path.rsplit("/", 1)[-1] and _goi_path(goi, tr, gid) == path:
             return gid
     return None
@@ -8969,6 +9881,7 @@ def psx_effect(objs, gid, gen, path):
     if not objs or not gid:
         return None
     for o in objs:
+        checkpoint()
         if o.type.name != "MonoBehaviour":
             continue
         try:
@@ -8992,6 +9905,7 @@ def psx_effect(objs, gid, gen, path):
 
         out = {}
         for key, k, dflt in PSX_FIELDS:
+            checkpoint()
             v = t.get(key, dflt)
             if isinstance(v, bool):
                 v = int(v)
@@ -9012,7 +9926,9 @@ def build_profile(profile, goi, tr, world, rep, objs=None, gen=None):
     prof = dict(profile or {})
     best = None
     for gid, g in goi.items():
+        checkpoint()
         for c in g.get("Camera", []):
+            checkpoint()
             d = c.read()
             if not getattr(d, "m_Enabled", 1) or d.orthographic or d.m_TargetTexture.path_id != 0 or "Transform" not in g:
                 continue
@@ -9055,6 +9971,7 @@ def build_profile(profile, goi, tr, world, rep, objs=None, gen=None):
             rep["psx"] = psx
             prof["psx"] = dict(psx, **(prof.get("psx") or {}))   # merged per key: a profile file key wins over the component's value
         for k, v in auto.items():
+            checkpoint()
             prof.setdefault(k, v)
     prof.pop("extra_textures", None)
     prof.pop("skip_lights", None)
@@ -9076,6 +9993,7 @@ def export_bundle(data_dir, scene_file="auto", progress=None, **kw):
         cap = TEX_CAP_DEFAULT                                  # pack format v2 default: DXT, at most 2048 px (memory tight -> 1024 below)
     mem_mb = float(kw.pop("tex_mem_budget_mb", TEX_MEM_BUDGET_MB) or 0)
     while True:
+        checkpoint()
         try:
             main, parts, rep = export_scene_once(data_dir, scene_file, tex_cap=cap, progress=progress, **kw)
         except UnityGameError as e:
@@ -9117,6 +10035,7 @@ def export_common(data_dir, scenes, out_dir="", game="", log=print, **opts):
         raise UnityGameError("export_common needs at least one scene")
     built = []
     for sc in scenes:
+        checkpoint()
         main, parts, rep = export_bundle(data_dir, sc, log=log, **opts)
         built.append(dict(scene=sc, main=main, parts=parts, report=rep))
     parsed = [read_pack(b["main"]) for b in built]
@@ -9131,12 +10050,14 @@ def export_common(data_dir, scenes, out_dir="", game="", log=print, **opts):
     before_total = sum(len(b["main"]) + sum(p["size"] for p in b["parts"]) for b in built)
     paths, scene_report, after_total = [], {}, 0
     for b, s, a in zip(built, parsed, assets):
+        checkpoint()
         if common_bytes is None:
             new_main, new_parts = b["main"], b["parts"]
         else:
             new_main, new_parts = _rewrite_scene_for_common(s, b["parts"], a, shared)
             validate_pack(new_main)
             for p in new_parts:
+                checkpoint()
                 validate_part(p["bytes"], read_pack(new_main))
         before = len(b["main"]) + sum(p["size"] for p in b["parts"])
         after = len(new_main) + sum(p["size"] for p in new_parts)
@@ -9155,6 +10076,7 @@ def export_common(data_dir, scenes, out_dir="", game="", log=print, **opts):
                 fh.write(common_bytes)
             paths.append(cp)
         for b in built:
+            checkpoint()
             sp = os.path.join(out_dir, "%s_%s.gup" % (stem, b["scene"]))
             with open(sp, "wb") as fh:
                 fh.write(b["main"])
@@ -9162,6 +10084,7 @@ def export_common(data_dir, scenes, out_dir="", game="", log=print, **opts):
             b["part_paths"] = []
             key = os.path.splitext(os.path.basename(sp))[0]
             for p in b["parts"]:
+                checkpoint()
                 pp = part_path(sp, key, p["name"])
                 with open(pp, "wb") as fh:
                     fh.write(p["bytes"])
@@ -9224,6 +10147,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     if bundle_scene_info:
         externals_by_file = {}
         for a in getattr(env, "assets", None) or ():
+            checkpoint()
             a_objs = [o for o in objs if getattr(o, "assets_file", None) is a]
             if a_objs:
                 externals_by_file[os.path.basename(getattr(a, "name", ""))] = _externals_of(a_objs)
@@ -9277,6 +10201,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     lm_settings = None
     rs_obj = None
     for o in objs:
+        checkpoint()
         t = o.type.name
         if t in SCENE_RENDERER_KEYS:
             rep["renderers"]["raw"][SCENE_RENDERER_KEYS[t]] += 1
@@ -9325,10 +10250,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             return world_cache[tid]
         chain, cur = [], tid
         while cur and cur in tr and cur not in world_cache:
+            checkpoint()
             chain.append(cur)
             cur = tr[cur]["father"]
         m = world_cache.get(cur) if cur in world_cache else mat_identity()
         for t in reversed(chain):
+            checkpoint()
             x = tr[t]
             m = mat_mul(m, mat_trs(rect_local_pos(tr, t), x["q"], x["s"]))
             world_cache[t] = m
@@ -9337,6 +10264,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     def active(gid):
         seen = set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             g = goi.get(gid)
             if not g or not g.get("active", True):
@@ -9382,6 +10310,25 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         usable_cache[k] = ok
         return ok
 
+    shader_memo = {}
+
+    def _read_shader(sptr):
+        """m_Shader PPtr -> parsed Shader object, parsed once per (file, path id) per level (a Shader typetree is large; hundreds of
+        materials share a few dozen shaders and every consumer only reads it). Failures are cached as the same exception."""
+        k = _ptr_key(sptr)
+        if k is None:
+            return sptr.read()
+        hit = shader_memo.get(k)
+        if hit is None:
+            try:
+                hit = (True, sptr.read())
+            except Exception as e:                         # noqa: BLE001
+                hit = (False, e)
+            shader_memo[k] = hit
+        if not hit[0]:
+            raise hit[1]
+        return hit[1]
+
     def mat_raw(ptr):
         """material pointer -> raw look (shader name, keywords, floats, colours, texture envs, queue) or None. Shared by meshes,
         sprites and lines so all three classify a material the same way."""
@@ -9393,7 +10340,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             return None
         shobj, shn = None, ""
         try:
-            shobj = m.m_Shader.read()
+            shobj = _read_shader(m.m_Shader)
             shn = (getattr(shobj, "m_ParsedForm", None) and shobj.m_ParsedForm.m_Name) or getattr(shobj, "m_Name", "") or ""
         except Exception:                                  # noqa: BLE001
             shobj = None
@@ -9469,6 +10416,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             screen_fb = ""
             if needs_fallback:
                 for nm in emission_candidates(shobj, props, profile, matname):
+                    checkpoint()
                     env = texs.get(nm)
                     if env is not None and texture_usable(env):
                         screen_fb = nm
@@ -9621,6 +10569,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             return None, "no_weights"
         weights, any_weight = [], False
         for k in range(len(verts)):
+            checkpoint()
             r = normalize_skin_weights(bi[k], bw[k], nb)
             if r is None:
                 r = ((0, 0, 0, 0), (0.0, 0.0, 0.0, 0.0))
@@ -9631,10 +10580,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             return None, "no_weights"
         bone_slot = {}
         for i, t in enumerate(tids):
+            checkpoint()
             if t and t not in bone_slot:
                 bone_slot[t] = i
         bones = []
         for k, t in enumerate(tids):
+            checkpoint()
             x = tmap.get(t)
             if x is None:
                 bones.append(dict(name="", parent=-1, pos=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)))
@@ -9647,6 +10598,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 return None, "bad_transform"
             parent, f, seen = -1, x["father"], set()
             while f and f in tmap and f not in seen:
+                checkpoint()
                 seen.add(f)
                 if f in bone_slot:
                     parent = bone_slot[f]
@@ -9678,6 +10630,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     def terrain_for(gid, g, pos, quat, scale):
         """one Terrain component -> TERR record + a render / collision mesh node on the ordinary MESH / NODE path."""
         for tobj in g.get("Terrain", []):
+            checkpoint()
             try:
                 tdobj = tobj.read()
             except Exception as e:                             # noqa: BLE001
@@ -9715,6 +10668,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             layers = []
             first_tile, first_off = (1.0, 1.0), (0.0, 0.0)
             for lp in layer_ptrs:
+                checkpoint()
                 try:
                     ld = lp.read()
                 except Exception:                              # noqa: BLE001
@@ -9749,6 +10703,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             else:
                 details = 0
                 for p in (_tget(dd, "m_Patches", default=()) or ()):
+                    checkpoint()
                     cov = _tget(p, "coverage", default=()) or ()
                     details += sum(1 for v in cov if v)
             mres = terrain_mesh_resolution(res, terrain_tris)
@@ -9839,6 +10794,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         """True when the topmost Canvas above gid renders in screen space (overlay / camera): no place in a 3D scene."""
         top, seen = None, set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             g = goi.get(gid)
             if not g:
@@ -9853,6 +10809,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     def node_path(gid):
         parts, seen = [], set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             g = goi.get(gid)
             if not g:
@@ -9869,10 +10826,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     # to the node path the world already knows.
     anim_paths = {}
     for gid in goi:
+        checkpoint()
         if "Transform" not in goi[gid] or "name" not in goi[gid]:
             continue
         p = node_path(gid)
         while p:
+            checkpoint()
             anim_paths.setdefault(anim_path_hash(p), p)
             k = p.find("/")
             if k < 0:
@@ -9907,9 +10866,11 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         ScreenCamera and the UI camera). Such models are not part of the player's 3D scene."""
         cur, seen = gid, set()
         while cur and cur not in seen:
+            checkpoint()
             seen.add(cur)
             g2 = goi.get(cur) or {}
             for c in g2.get("Camera", []):
+                checkpoint()
                 try:
                     cd = c.read()
                     if getattr(getattr(cd, "m_TargetTexture", None), "path_id", 0) != 0 or cd.orthographic:
@@ -9950,13 +10911,16 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     #   "hide_materials": ["name"]   -> a renderer whose materials are ALL in this list (debug materials the game never shows) is not exported.
     hide_layer_set, hide_mat_names = set(), set((profile or {}).get("hide_materials", []) or [])
     for _l in (profile or {}).get("hide_layers", []) or []:
+        checkpoint()
         hide_layer_set.add(int(_l))
     if (profile or {}).get("cull_by_camera_mask"):
         _best = None
         for _gid2, _g2 in goi.items():
+            checkpoint()
             if _g2.get("tag") != 5 and str(_g2.get("name", "")).replace(" ", "").lower() != "maincamera":   # tag 5 = MainCamera (built games often store 0)
                 continue
             for _c in _g2.get("Camera", []):
+                checkpoint()
                 try:
                     _cd = _c.read()
                 except Exception:                              # noqa: BLE001
@@ -10026,7 +10990,9 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 return mat_decompose(world(goi[sgid]["Transform"]))[0]
         best = None
         for gid2, g2 in goi.items():
+            checkpoint()
             for c in g2.get("Camera", []):
+                checkpoint()
                 try:
                     cd = c.read()
                 except Exception:                          # noqa: BLE001
@@ -10064,9 +11030,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     def swap_ptr(name):
         if not swap_ptrs:
             for g2 in goi.values():
+                checkpoint()
                 for r2 in g2.get("MeshRenderer", []):
+                    checkpoint()
                     try:
                         for mp in r2.read().m_Materials:
+                            checkpoint()
                             if _ptr_key(mp) is not None:
                                 swap_ptrs.setdefault(mp.read().m_Name, mp)
                     except Exception:                          # noqa: BLE001
@@ -10100,7 +11069,17 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                    if af != scene_file and not af.startswith("level") and af not in ("globalgamemanagers", "unity default resources")]
         sources += [(bf, os.path.join(data_dir, bf)) for bf in bundle_files]
         bundle_set = set(bundle_files)
-        for af, a_path in sources:
+        # The prefab pass converts every prefab (meshes, materials, DXT textures) of every asset file: on a big game it is the longest
+        # part of a level and the same for every level. Report it as its own stage with real progress (files + roots done / 1000).
+        _pf_n = max(1, len(sources))
+
+        def _pf_progress(fi, ri=0, rn=1):
+            if progress is not None:
+                progress.set("prefabs", int(1000 * (fi + ri / float(max(1, rn))) / _pf_n), 1000)
+        _pf_progress(0)
+        for _pf_i, (af, a_path) in enumerate(sources):
+            checkpoint()
+            _pf_progress(_pf_i)
             is_bundle = af in bundle_set
             try:
                 aenv = UnityPy.load(a_path)
@@ -10116,6 +11095,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             prefab_lod_excluded = lod_excluded_renderers(a_objs, profile)
             atr, agoi = {}, {}
             for o in a_objs:
+                checkpoint()
                 t = o.type.name
                 if t in ("Transform", "RectTransform"):
                     try:
@@ -10145,8 +11125,10 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                     agoi.setdefault(g, {}).setdefault(t, []).append(o)
             achildren = {}
             for tid, x in atr.items():
+                checkpoint()
                 achildren.setdefault(x["father"], []).append(tid)
             for v in achildren.values():
+                checkpoint()
                 v.sort()
             lw_cache = {}
 
@@ -10163,7 +11145,10 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
 
             roots = [tid for tid, x in atr.items() if not x["father"] and x["go"] in agoi]
             roots.sort(key=lambda tid: (agoi[atr[tid]["go"]].get("name", ""), tid))
-            for rtid in roots:
+            for _pf_r, rtid in enumerate(roots):
+                checkpoint()
+                if _pf_r % 4 == 0:
+                    _pf_progress(_pf_i, _pf_r, len(roots))
                 nodes, seen = [], set()
 
                 def collect(tid, parent_local, depth=0):
@@ -10176,6 +11161,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                     mine = len(nodes)
                     nodes.append((gid, tid, parent_local))
                     for ct in achildren.get(tid, []):
+                        checkpoint()
                         collect(ct, mine, depth + 1)
 
                 collect(rtid, -1)
@@ -10187,6 +11173,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 try:
                     first = len(pb.pnodes)
                     for (gid, tid, parent_local) in nodes:
+                        checkpoint()
                         g = agoi.get(gid, {})
                         x = atr[tid]
                         lpos = rect_local_pos(atr, tid)
@@ -10253,6 +11240,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                                         mesh, baked = mi, True
                         box = None
                         for mc in g.get("MeshCollider", []):
+                            checkpoint()
                             try:
                                 md = mc.read()
                             except Exception:              # noqa: BLE001
@@ -10261,6 +11249,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                                 flags |= PREF_COLLIDER
                                 rep["prefab_colliders"] += 1
                         for bc in g.get("BoxCollider", []):
+                            checkpoint()
                             try:
                                 bd = bc.read()
                             except Exception:              # noqa: BLE001
@@ -10294,18 +11283,24 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                         pb.add_prefab(root_name, af, atr[rtid]["go"], first, len(pb.pnodes) - first)
                         rel_names = []
                         for (gid2, _t2, pl2) in nodes:
+                            checkpoint()
                             rel_names.append(((rel_names[pl2] + "/") if pl2 >= 0 else "") + agoi.get(gid2, {}).get("name", ""))
                         for full2 in rel_names:                       # prefab clips resolve their path hashes against the prefab hierarchy too
+                            checkpoint()
                             p2 = full2
                             while p2:
+                                checkpoint()
                                 anim_paths.setdefault(anim_path_hash(p2), p2)
                                 k2 = p2.find("/")
                                 if k2 < 0:
                                     break
                                 p2 = p2[k2 + 1:]
                         for ni2, (gid2, _t2, pl2) in enumerate(nodes):
+                            checkpoint()
                             for kind2, tname2 in ((ANOW_KIND_ANIMATOR, "Animator"), (ANOW_KIND_ANIMATION, "Animation")):
+                                checkpoint()
                                 for co2 in agoi.get(gid2, {}).get(tname2, []):
+                                    checkpoint()
                                     rel2 = rel_names[ni2].split("/", 1)[1] if "/" in rel_names[ni2] else ""
                                     prefab_animators.append((pf_index, kind2, rel2, co2))
                         rep["prefabs"] += 1
@@ -10316,6 +11311,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 except Exception as e:                     # noqa: BLE001 - a broken prefab must not break the scene pack
                     rep["prefab_errors"] += 1
                     log("prefab %s/%s failed: %s" % (af, rtid, str(e)[:100]))
+        _pf_progress(_pf_n)
         rep["prefab_materials"] = len(pf_mats)
         rep["prefab_meshes_unique"] = len(pb.prefab_meshes)
 
@@ -10346,12 +11342,14 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     if progress is not None:
         progress.set("objects", 0, max(1, len(goi)))
     for _pi, gid in enumerate(sorted(goi)):
+        checkpoint()
         g = goi[gid]
         if progress is not None and (_pi % 16 == 0 or _pi + 1 == len(goi)):
             progress.set("objects", _pi + 1, max(1, len(goi)))
         _cur_gid[0] = gid
         if "Transform" not in g or "name" not in g:
             for tname, key in SCENE_RENDERER_KEYS.items():
+                checkpoint()
                 if g.get(tname):
                     skip_renderer(key, "no_transform", len(g[tname]))
             continue
@@ -10371,8 +11369,10 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["skipped_inactive_at_start"] = (rep.get("skipped_inactive_at_start", 0) + len(g.get("MeshRenderer", [])) + len(g.get("Light", []))
                                                 + len(g.get("SpriteRenderer", [])) + len(g.get("LineRenderer", [])))
             for _ in g.get("SpriteRenderer", []):
+                checkpoint()
                 skip_count("sprites", "inactive_at_start")
             for _ in g.get("LineRenderer", []):
+                checkpoint()
                 skip_count("lines", "inactive_at_start")
             rep["skipped_inactive_at_start"] += len(g.get("SkinnedMeshRenderer", []))  # key set just above
             rep["skipped_skinned"] += len(g.get("SkinnedMeshRenderer", []))
@@ -10383,6 +11383,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         if terrain and g.get("Terrain"):
             terrain_for(gid, g, pos, quat, scale)
         for r in g.get("MeshRenderer", []):
+            checkpoint()
             rd = r.read()
             why = renderer_visibility_reason(r, rd, lod_excluded, profile, node_path(gid))
             if why:
@@ -10437,6 +11438,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["renderers"]["exported"]["mesh"] += 1
         # SpriteRenderer: one quad in the node's local XY plane (Unity sprites face -Z), the sprite texture through tex_ix
         for srobj in g.get("SpriteRenderer", []):
+            checkpoint()
             try:
                 sd = srobj.read()
             except Exception:                                  # noqa: BLE001
@@ -10510,6 +11512,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["renderers"]["exported"]["sprites"] += 1
         # LineRenderer: one flat triangle strip (TransformZ inside the local XY plane / View towards the player's eye)
         for lrobj in g.get("LineRenderer", []):
+            checkpoint()
             try:
                 ld = lrobj.read()
             except Exception:                                  # noqa: BLE001
@@ -10592,6 +11595,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["renderers"]["exported"]["lines"] += 1
         # skinned renderers: bake the stored pose into a static world-space mesh, identity node transform (no animation in the pack)
         for sr in g.get("SkinnedMeshRenderer", []):
+            checkpoint()
             rd = sr.read()
             why = renderer_visibility_reason(sr, rd, lod_excluded, profile, node_path(gid))
             if why:
@@ -10646,6 +11650,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 rep["skins_skipped_" + why] += 1
             rep["skinned_exported"] += 1
         for (to, kind, asm, ns, cls, enabled) in g.get("Text", []):
+            checkpoint()
             if not enabled:
                 rep["texts_disabled"] += 1
                 continue
@@ -10677,10 +11682,12 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["texts"] += 1
             rep["text_kinds"] = dict(rep.get("text_kinds", {}), **{kind: rep.get("text_kinds", {}).get(kind, 0) + 1})
         for b in g.get("BoxCollider", []):
+            checkpoint()
             d = b.read()
             if getattr(d, "m_Enabled", 1) and not getattr(d, "m_IsTrigger", 0):
                 pb.boxes.append(tuple(pos) + tuple(quat) + tuple(scale) + (d.m_Center.x, d.m_Center.y, d.m_Center.z, d.m_Size.x, d.m_Size.y, d.m_Size.z))
         for c in g.get("CapsuleCollider", []):
+            checkpoint()
             d = c.read()
             if getattr(d, "m_Enabled", 1) is False:
                 continue
@@ -10693,6 +11700,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                                                                                float(direction + 4 * trig)))
             rep["colliders_capsule"] += 1
         for s in g.get("SphereCollider", []):
+            checkpoint()
             d = s.read()
             if getattr(d, "m_Enabled", 1) is False:
                 continue
@@ -10701,6 +11709,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                                                                               1.0 if field_bool(d, "m_IsTrigger", False) else 0.0, 0.0))
             rep["colliders_sphere"] += 1
         for r in g.get("Rigidbody", []):
+            checkpoint()
             d = r.read()
             if getattr(d, "m_Enabled", 1) is False:
                 continue
@@ -10716,7 +11725,9 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                                    field_float(d, "m_SleepThreshold", 0.005), 0.0, 0.0, 0.0])
             rep["rigidbodies"] += 1
         for jt in JOINT_TYPES:
+            checkpoint()
             for j in g.get(jt, []):
+                checkpoint()
                 d = j.read()
                 if getattr(d, "m_Enabled", 1) is False:
                     continue
@@ -10760,6 +11771,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                                   field_float(d, "m_MassScale", 1.0), field_float(d, "m_ConnectedMassScale", 1.0), *extra])
                 rep["joints"] += 1
         for l in g.get("Light", []):
+            checkpoint()
             d = l.read()
             if not getattr(d, "m_Enabled", 1):
                 continue
@@ -10771,6 +11783,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             pb.lights.append((float(typ), c.r, c.g, c.b, d.m_Intensity, d.m_Range, d.m_SpotAngle) + tuple(pos) + tuple(quat) + (float(d.m_Shadows.m_Type if hasattr(d.m_Shadows, "m_Type") else 0), 0.0))
         # ParticleSystem: main / emission / shape / colour- and size-over-lifetime / renderer material + texture sheet as data.
         for psobj in g.get("ParticleSystem", []):
+            checkpoint()
             try:
                 pd = psobj.read()
                 ptree = typetree(psobj)
@@ -10826,6 +11839,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 if siz.get("separateAxes"):
                     rep["particle_skipped_size_separate_axes"] = rep.get("particle_skipped_size_separate_axes", 0) + 1
             for mod_name, mod in ptree.items():
+                checkpoint()
                 if mod_name.endswith("Module") and mod_name not in PARTICLE_MODULES and isinstance(mod, dict) and mod.get("enabled"):
                     key = "particle_skipped_" + mod_name
                     rep[key] = rep.get(key, 0) + 1
@@ -10835,6 +11849,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             mats = getattr(rd, "m_Materials", None) or () if rd is not None else ()
             mat = mat_ix(mats[0]) if mats else -1
             for bu in (em.get("m_Bursts") or ()):
+                checkpoint()
                 try:
                     cc = bu.get("countCurve")
                     if isinstance(cc, dict):
@@ -10891,6 +11906,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             cd = cp.deref().read()
             ctrl_objs[ck] = cd
             for clip_ptr in (getattr(cd, "m_AnimationClips", None) or ()):
+                checkpoint()
                 key = _ptr_key(clip_ptr)
                 if key is not None and key not in clip_objs:
                     clip_objs[key] = clip_ptr.deref()
@@ -10901,6 +11917,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     def add_clips(ad):
         first_key = None
         for clip_ptr in (getattr(ad, "m_Animations", None) or ()):
+            checkpoint()
             key = _ptr_key(clip_ptr)
             if key is not None and key not in clip_objs:
                 clip_objs[key] = clip_ptr.deref()
@@ -10914,14 +11931,17 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                     first_key = None
         if first_key is None:
             for clip_ptr in (getattr(ad, "m_Animations", None) or ()):
+                checkpoint()
                 first_key = _ptr_key(clip_ptr)
                 break
         return first_key
 
     for gid in sorted(goi):
+        checkpoint()
         if not include_inactive and not active(gid):
             continue
         for ao in goi[gid].get("Animator", []):
+            checkpoint()
             try:
                 ad = ao.read()
             except Exception:                          # noqa: BLE001
@@ -10934,6 +11954,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             if ck is not None:
                 add_controller(ad.m_Controller)
         for anobj in goi[gid].get("Animation", []):
+            checkpoint()
             try:
                 ad = anobj.read()
                 clk = add_clips(ad)
@@ -10941,6 +11962,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             except Exception:                          # noqa: BLE001
                 rep["anim_failed_clips"] = rep.get("anim_failed_clips", 0) + 1
     for (pfi, kind, rel, co) in prefab_animators:
+        checkpoint()
         try:
             ad = co.read()
             if kind == ANOW_KIND_ANIMATOR:
@@ -10955,6 +11977,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["anim_failed_prefab_owners"] = rep.get("anim_failed_prefab_owners", 0) + 1
     clip_index, clips = {}, []
     for key in sorted(clip_objs, key=lambda k: (str(k[0]), int(k[1]))):
+        checkpoint()
         try:
             d = clip_objs[key].read()
             clip = decode_animation_clip(d, anim_paths, rep)
@@ -10966,6 +11989,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             rep["anim_failed_clips"] = rep.get("anim_failed_clips", 0) + 1
     controllers, ctrl_first = [], {}
     for key in sorted(ctrl_objs, key=lambda k: (str(k[0]), int(k[1]))):
+        checkpoint()
         try:
             recs = animator_controller_records(ctrl_objs[key], clip_index, rep)
             if recs:
@@ -10976,6 +12000,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     # ANOW: owners (+ the flat scene nodes below each scene owner, with their path below it)
     npaths = {}
     for (src, pfi, where, kind, ad, ck, clk) in owner_src:
+        checkpoint()
         enabled = bool(getattr(ad, "m_Enabled", 1))
         ci = ctrl_first.get(ck, -1) if ck is not None else -1
         cl = clip_index.get(clk, -1) if clk is not None else -1
@@ -10993,6 +12018,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             base = row["path"]
             if len(node_gids) == len(pb.nodes):
                 for ni, ng in enumerate(node_gids):
+                    checkpoint()
                     if ng not in goi:
                         continue
                     if ng not in npaths:
@@ -11027,6 +12053,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     if extra_textures:
         want = set(extra_textures)
         for f in list(data_files(data_dir)) + list(bundle_files):
+            checkpoint()
             if f.startswith("level") or not want:
                 continue
             try:
@@ -11034,6 +12061,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             except Exception:                                  # noqa: BLE001
                 continue
             for o in sorted(e2.objects, key=lambda o: o.path_id):
+                checkpoint()
                 if o.type.name != "Texture2D":
                     continue
                 t = o.read()
@@ -11063,6 +12091,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             log("icon_renders failed: %s" % str(e)[:120])
             icons = {}
         for nm, img in sorted(icons.items()):
+            checkpoint()
             pb.add_texture(("icon", nm), lambda img=img, nm=nm: _img_texture(img, True, pb.name(nm)))
         rep["icon_renders"] = sorted(icons)
     gfont_info, sprite_m = {}, {}
@@ -11070,8 +12099,10 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         gn2 = _text_generator(data_dir, objs[0].assets_file.unity_version, log=log, dummy_assemblies=dummy) if objs else None
         if gn2 is not None:
             for fname, (atlas_entries, info) in tmp_glyph_fonts(data_dir, profile.get("glyph_fonts"), gn2, log).items():
+                checkpoint()
                 added = []
                 for tex, key, desc in atlas_entries:
+                    checkpoint()
                     if tex is None or key is None:
                         added.append(-1)
                         continue
@@ -11086,6 +12117,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 if added and added[0] >= 0:
                     gfont_info[fname] = info
             for nm, img in sorted(tmp_sprite_icons(data_dir, profile.get("tmp_sprites"), gn2, log).items()):
+                checkpoint()
                 if pb.add_texture(("tmpsprite", nm), lambda img=img, nm=nm: _img_texture(img, False, pb.name(nm))) >= 0:
                     sprite_m[nm] = [round(float(v), 3) for v in img.info.get("metrics", [])]     # w, h, bearingX, bearingY, advance, sprite point size
             rep["glyph_fonts"] = sorted(gfont_info)
@@ -11135,6 +12167,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                     rep["data_il2cpp_skipped"] = n
                     log("unitygame: IL2CPP: no dummy assemblies; %d MonoBehaviours skipped, built-in types still exported" % n)
             for f in data_files(data_dir):
+                checkpoint()
                 if f.startswith("level") or f in ("globalgamemanagers", "unity default resources"):
                     continue
                 try:
@@ -11145,6 +12178,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
                 externals_by_file[os.path.basename(f)] = _externals_of(e2_objs)
                 recs += data_objects_from_objects(e2_objs, f, gen=gn, include_assemblies=game_asm, rep=rep) if gn else []
             for f in bundle_files:
+                checkpoint()
                 try:
                     e2 = UnityPy.load(os.path.join(data_dir, f))
                 except Exception:                              # noqa: BLE001 - one unreadable bundle must not break DATA
@@ -11162,6 +12196,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             for k in ("data_records", "data_scriptable", "data_skipped_engine", "data_no_typetree", "data_unreadable",
                       "data_assemblies", "data_assemblies_skipped", "data_typetree_fallback", "data_refs", "data_refs_resolved",
                       "data_refs_external", "data_refs_target_exported", "data_refs_unresolved"):
+                checkpoint()
                 if k in rep:
                     dobj[k] = rep[k]
             rep["dataobjects"] = dobj
@@ -11176,6 +12211,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
     clip_keys = set()
     audio_envs = [env]                                         # keep the environments alive: o.read() / samples need their resource readers
     for f in [scene_file] + [n for n in data_files(data_dir) if not n.startswith("level")] + list(bundle_files):
+        checkpoint()
         try:
             e2 = env if f == scene_file else UnityPy.load(os.path.join(data_dir, f))
         except Exception:                                      # noqa: BLE001
@@ -11186,6 +12222,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             audio_envs.append(e2)
         externals_by_file[os.path.basename(f)] = _externals_of(objs2)
         for o in objs2:
+            checkpoint()
             if o.type.name == "AudioClip":
                 key = (os.path.basename(f), int(o.path_id))
                 clip_keys.add(key)
@@ -11197,6 +12234,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         progress.set("audio", 0, max(1, len(selected)))
     failed = []
     for _ai, (f, o, key) in enumerate(selected):
+        checkpoint()
         if progress is not None and (_ai % 4 == 0 or _ai + 1 == len(selected)):
             progress.set("audio", _ai + 1, max(1, len(selected)))
         try:
@@ -11235,6 +12273,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
         progress.set("write", 1, 1)
     validate_pack(data)
     for p in parts:
+        checkpoint()
         validate_part(p["bytes"], read_pack(data))
     _sec = read_pack(data)
     rep.update(pack_bytes=len(data), scene=scene_file, counts=json.loads(_sec["INDX"][0])["counts"], audio_bytes=used)
@@ -11263,6 +12302,7 @@ def export_scene_once(data_dir, scene_file="auto", tex_cap=0, audio_budget_mb=12
             bundle_scene_info["name"], bundle_scene_info["dependencies"], rep["peak_rss_mb"]))
     if bundle_scene_info:
         for e in audio_envs:
+            checkpoint()
             if e is not env:
                 _release_env(e)
         _release_env(env)
@@ -11314,7 +12354,9 @@ def object_export_index(objects):
     """data-object export ({"classes": {name: {"objects": [{path, fields, ...}]}}}) -> {hierarchy path: [(script, fields), ...]}."""
     by_path = {}
     for cls, c in (objects or {}).get("classes", {}).items():
+        checkpoint()
         for o in c.get("objects", []):
+            checkpoint()
             by_path.setdefault(o.get("path", ""), []).append((cls, o.get("fields", {})))
     return by_path
 
@@ -11335,8 +12377,10 @@ def runtime_gap(path, objects):
         return ""
     by_path = objects if isinstance(objects, dict) and all(isinstance(v, list) for v in objects.values()) else object_export_index(objects)
     for i in range(len(parts), 0, -1):
+        checkpoint()
         pref = "/".join(parts[:i])
         for cls, fields in by_path.get(pref, []):
+            checkpoint()
             hits = [k for k in fields if any(t in SCREEN_FIELDS for t in _field_tokens(k))]
             if hits:
                 return "%s (runtime %s)" % (cls, ", ".join(hits[:4]))
@@ -11377,6 +12421,7 @@ def _audit_index(env):
     """scene index for the audit: transforms, game objects (names / active / transform), component lists, paths."""
     tr, goi = {}, {}
     for o in env.objects:
+        checkpoint()
         t = o.type.name
         if t in ("Transform", "RectTransform"):
             d = o.read()
@@ -11393,6 +12438,7 @@ def _audit_index(env):
     def path(gid):
         parts, seen = [], set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             g = goi.get(gid)
             if not g:
@@ -11406,6 +12452,7 @@ def _audit_index(env):
     def active(gid):
         seen = set()
         while gid and gid not in seen:
+            checkpoint()
             seen.add(gid)
             g = goi.get(gid)
             if not g or not g.get("active", True):
@@ -11423,6 +12470,7 @@ def _legacy_albedo(texs):
     """the converter's pre-audit rule: _MainTex / _BaseMap / _BaseColorMap / _Albedo with a non-null pointer (no shader metadata,
     no fallback, no profile). Used to report untextured -> textured."""
     for nm in ("_MainTex", "_BaseMap", "_BaseColorMap", "_Albedo"):
+        checkpoint()
         env = texs.get(nm)
         if env is not None and _ptr_key(getattr(env, "m_Texture", None)) is not None:
             return nm
@@ -11500,6 +12548,7 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
             mb = sec["MATS"][0]
             slots = struct.unpack("<%di" % sec["NMAT"][1], sec["NMAT"][0]) if "NMAT" in sec else ()
             for mi in sorted(set(slots)):                      # only materials the SCENE nodes use (prefab-only materials share names)
+                checkpoint()
                 if not 0 <= mi < sec["MATS"][1]:
                     continue
                 w = struct.unpack_from("<24i", mb, mi * 96)
@@ -11520,6 +12569,7 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
         return m["type"] == "Texture2D" and m["image"]
 
     for gid in sorted(goi):
+        checkpoint()
         g = goi[gid]
         if "MeshRenderer" not in g or "Transform" not in g:
             continue
@@ -11539,12 +12589,14 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
             summary["renderers_with_vertex_colour"] += 1
         gap = runtime_gap(p, obj_index)
         for ri, r in enumerate(g["MeshRenderer"]):
+            checkpoint()
             rd = r.read()
             rb, ra = [], []
             row0 = len(rows)
             mats_here = []
             gaps_here = []
             for si, mp in enumerate(rd.m_Materials):
+                checkpoint()
                 if not getattr(mp, "path_id", 0):
                     rows.append(dict(path=p, gameobject_id=gid, renderer_id=r.path_id, renderer_index=ri, active=act, enabled=bool(rd.m_Enabled),
                                      mesh=meshname, node_exported="no", material_slot=si, material="<null>", shader="", **{"class": ""},
@@ -11582,6 +12634,7 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
                 fb_nm = ""
                 if needs_fb:
                     for nm in emission_candidates(shobj, props, profile, mname):
+                        checkpoint()
                         if nm in texs and usable(texs[nm].m_Texture):
                             fb_nm = nm
                             break
@@ -11618,6 +12671,7 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
                             queue=queue, albedo_property=alb_nm, albedo_property_legacy=leg_nm, **look)
                 listed = set()
                 for nm, e in props:
+                    checkpoint()
                     ptr = getattr(e, "m_Texture", None)
                     if _ptr_key(ptr) is None:
                         continue
@@ -11669,14 +12723,17 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
             if node_exported and not tex_new:
                 summary["renderers_without_texture"].append(p)
             for rr in rows[row0:]:
+                checkpoint()
                 rr["node_exported"] = "yes" if node_exported else "no"
                 rr["renderer_textured"] = "yes" if tex_new else "no"
                 rr["renderer_textured_legacy"] = "yes" if tex_old else "no"
             for shn2 in mats_here:
+                checkpoint()
                 summary["shaders"][shn2] = summary["shaders"].get(shn2, 0) + 1
     summary["materials"] = len(mat_names)
     # property / setting histograms + worst-case texture settings
     for rr in rows:
+        checkpoint()
         if pack_mats:
             role = rr.get("texture_role")
             pm = pack_mats.get(rr.get("material", ""), [False, False])
@@ -11690,6 +12747,7 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
         if rr["texture_type"]:
             summary["texture_types"][rr["texture_type"]] = summary["texture_types"].get(rr["texture_type"], 0) + 1
         for k in ("filter", "wrap_u", "wrap_v", "srgb", "mips"):
+            checkpoint()
             if rr[k] not in ("", None):
                 d = summary["texture_settings"].setdefault(k, {})
                 d[str(rr[k])] = d.get(str(rr[k]), 0) + 1
@@ -11697,6 +12755,7 @@ def audit_scene(data_dir, scene_file="auto", profile=None, include_inactive=Fals
     summary["textures_lost_renderers"] = summary.pop("lost_renderers")
     summary["data_gaps"] = sorted(set(summary["data_gaps"]))
     for rr in rows:
+        checkpoint()
         rr.setdefault("look_source", "")
         rr.setdefault("look_detail", "")
         rr.setdefault("data_gap", "")
@@ -11707,6 +12766,7 @@ def pp_overrides(tree):
     """PostProcessEffectSettings typetree dict -> {parameter: value} of the parameters the profile overrides (overrideState = 1)."""
     out = {}
     for k, v in (tree or {}).items():
+        checkpoint()
         if k in ("m_GameObject", "m_Script", "m_Name", "active", "enabled") or not isinstance(v, dict):
             continue
         if v.get("overrideState") in (1, True):
@@ -11736,6 +12796,7 @@ def audit_postprocess(data_dir, scene_file="auto", log=print, allow_il2cpp=False
             return None
 
     for o in sorted(env.objects, key=lambda x: x.path_id):
+        checkpoint()
         if o.type.name != "MonoBehaviour":
             continue
         try:
@@ -11758,6 +12819,7 @@ def audit_postprocess(data_dir, scene_file="auto", log=print, allow_il2cpp=False
                     pscript = po.read(check_read=False).m_Script.read()
                     pt = _mono_typetree(po, gen, pscript.m_AssemblyName, pscript.m_Namespace, pscript.m_ClassName) if gen is not None else {}
                     for s in (pt or {}).get("settings", []):
+                        checkpoint()
                         if not s.get("m_PathID"):
                             continue
                         so = PPtr(m_FileID=s["m_FileID"], m_PathID=s["m_PathID"], assetsfile=po.assets_file).deref()
@@ -11794,6 +12856,7 @@ def _ext_name(env, ptr):
         return ""
     cands = []
     for attr in ("assetsfile", "assets_file"):
+        checkpoint()
         af = getattr(ptr, attr, None)
         if af is not None:
             cands.append(af)
@@ -11802,6 +12865,7 @@ def _ext_name(env, ptr):
     except Exception:                                          # noqa: BLE001
         pass
     for af in cands:
+        checkpoint()
         try:
             return os.path.basename(af.externals[fid - 1].path).lower()
         except Exception:                                      # noqa: BLE001
@@ -11823,7 +12887,9 @@ _UNITY_VERSION_RE = re.compile(rb"(?<![0-9])((?:19|20)[0-9]{2}\.[0-9]+\.[0-9]+[a
 
 def _any_file(dirs, names):
     for d in dirs:
+        checkpoint()
         for n in names:
+            checkpoint()
             if os.path.isfile(os.path.join(d, n)):
                 return os.path.join(d, n)
     return ""
@@ -11878,6 +12944,7 @@ def unity_version(data_dir):
     the fixed-size header. Also checks UnityPlayer.dll for unusual bundled layouts. Pure stdlib, so this runs before UnityPy."""
     d = os.path.abspath(str(data_dir or "."))
     for name in ("globalgamemanagers", "data.unity3d", "UnityPlayer.dll"):
+        checkpoint()
         v = _version_in_file(os.path.join(d, name))
         if v:
             return v
@@ -11979,6 +13046,7 @@ def find_data_dir(root):
         return root
     try:
         for e in sorted(os.listdir(root)):
+            checkpoint()
             p = os.path.join(root, e)
             if e.endswith("_Data") and is_data_dir(p):
                 return p
@@ -12020,8 +13088,9 @@ def _cached_parts(final, key, main, log):
     secs = read_pack(main)
     out = []
     for e in _manifest_entries(secs):
+        checkpoint()
         p = part_path(final, key, e["name"])
-        if not os.path.isfile(p) or os.path.getsize(p) != e["size"]:
+        if not os.path.isfile(p) or cacheguard.size(p) != e["size"]:
             raise UnityGameError("missing / wrong sized part %s" % e["name"])
         with open(p, "rb") as fh:
             b = fh.read()
@@ -12045,6 +13114,7 @@ def stale_keys(cache_dir, scene, keep_key, pfx="unity"):
     except OSError:
         return out
     for n in names:
+        checkpoint()
         if n.startswith(pre) and n.endswith(".gup"):
             k = n[len(pre):].split(".", 1)[0]
             if re.fullmatch(r"[0-9a-f]{16}", k) and k != keep_key:
@@ -12060,6 +13130,7 @@ def _stale_key_busy(cache_dir, pre, now, grace_s):
     """True when any file of the cache key `pre` (main pack + parts) was touched (served / cache hit) within grace_s."""
     try:
         for n in os.listdir(cache_dir):
+            checkpoint()
             if n == pre + ".gup" or (n.startswith(pre + ".") and n.endswith(".gup")):
                 try:
                     if now - os.path.getmtime(os.path.join(cache_dir, n)) < grace_s:
@@ -12079,10 +13150,12 @@ def cleanup_stale(cache_dir, scene, keep_key, log=print, pfx="unity", grace_s=No
     grace_s = STALE_GRACE_S if grace_s is None else grace_s
     now = time.time() if now is None else now
     for k in stale_keys(cache_dir, scene, keep_key, pfx):
+        checkpoint()
         pre = "%s-%s-%s" % (pfx, scene, k)
         if grace_s > 0 and _stale_key_busy(cache_dir, pre, now, grace_s):
             continue
         for n in os.listdir(cache_dir):
+            checkpoint()
             if n == pre + ".gup" or n.startswith(pre + ".") and n.endswith(".gup") or n == pre + ".gup.tmp":
                 fp = os.path.join(cache_dir, n)
                 try:
@@ -12101,7 +13174,9 @@ def _find_stale(cache_dir, scene, keep_key, log, pfx="unity", fallback=()):
     prefixes (a v2 request may be served a v1 pack while its own pack builds: a v2 loader reads both); a v1 request never gets a v2 pack."""
     best = None
     for pf in (pfx,) + tuple(fallback):
+        checkpoint()
         for k in stale_keys(cache_dir, scene, keep_key if pf == pfx else "", pf):
+            checkpoint()
             fp = os.path.join(cache_dir, "%s-%s-%s.gup" % (pf, scene, k))
             if _is_v1_prefix(pf) and _pack_header_ver(fp) >= PACK_REV_DXT:
                 continue                                       # a v1 request never gets a v2 pack (belt and braces: migrate_v2_prefix moves them)
@@ -12117,7 +13192,7 @@ def _find_stale(cache_dir, scene, keep_key, log, pfx="unity", fallback=()):
         validate_pack(main)
         parts = _cached_parts(best[1], "%s-%s-%s" % (best[2], scene, best[0]), main, log)
         _touch_pack(best[1], parts)
-        return dict(path=best[1], size=os.path.getsize(best[1]), key="%s-%s-%s" % (best[2], scene, best[0]), cached=True, parts=parts, report=None, stale=True)
+        return dict(path=best[1], size=cacheguard.size(best[1]), key="%s-%s-%s" % (best[2], scene, best[0]), cached=True, parts=parts, report=None, stale=True)
     except (UnityGameError, OSError):
         return None
 
@@ -12144,6 +13219,7 @@ def migrate_legacy_nogame(cache_dir, log=print, now=None, grace_s=None):
     except OSError:
         return 0
     for n in names:
+        checkpoint()
         if LEGACY_NOGAME_RE.match(n):
             fp = os.path.join(cache_dir, n)
             try:
@@ -12161,6 +13237,7 @@ def migrate_legacy_nogame(cache_dir, log=print, now=None, grace_s=None):
 def _touch_pack(final, parts):
     """mark a pack (main + parts) as used now: v1 packs are only deleted when no v1 world asked for them for V1_KEEP_DAYS."""
     for fp in [final] + [p.get("path") for p in parts or [] if p.get("path")]:
+        checkpoint()
         try:
             os.utime(fp, None)
         except OSError:
@@ -12176,6 +13253,7 @@ def cleanup_unused_v1(cache_dir, log=print, days=V1_KEEP_DAYS, now=None):
     except OSError:
         return 0
     for n in names:
+        checkpoint()
         if n.startswith("unity-") and n.endswith(".gup"):
             fp = os.path.join(cache_dir, n)
             try:
@@ -12211,6 +13289,7 @@ def _pack_section_json(path, tags=("INDX", "PROF")):
             if len(dirb) < DIR_ENTRY * n:
                 return out
             for i in range(n):
+                checkpoint()
                 tag, off, size, _count = struct.unpack_from("<4s3i", dirb, i * DIR_ENTRY)
                 name = tag.decode("ascii", "replace")
                 if name not in tags or size < 0 or size > 64 * 1024 * 1024:
@@ -12238,6 +13317,7 @@ def pack_game(path):
     """The game id stored in a pack: INDX "game" -> PROF "game" -> a sidecar .json next to it ("game" or "spec"). None when not derivable."""
     secs = _pack_section_json(path)
     for tag in ("INDX", "PROF"):
+        checkpoint()
         d = secs.get(tag)
         if isinstance(d, dict):
             g = re.sub(r"[^a-z0-9_]", "", str(d.get("game") or "").lower())[:24]
@@ -12247,6 +13327,7 @@ def pack_game(path):
             if g:
                 return g
     for side in (path[:-4] + ".json", path + ".json"):
+        checkpoint()
         try:
             with open(side, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
@@ -12294,6 +13375,7 @@ def migrate_game_names(cache_dir, log=print, now=None, keep_s=MIGRATE_KEEP_S):
     marks = _marker_load(cache_dir)
     seen = set()
     for n in sorted(names):
+        checkpoint()
         m = PACK_GAME_RE.match(n)
         if not m or m.group(4):                                   # part files follow their main pack; never treat one as a main
             continue
@@ -12315,6 +13397,7 @@ def migrate_game_names(cache_dir, log=print, now=None, keep_s=MIGRATE_KEEP_S):
                 continue
             did = True
             for mm in names:
+                checkpoint()
                 if mm == stem + ".gup" or mm == stem + ".gup.tmp" or mm == stem + ".json" or \
                         (mm.startswith(stem + ".") and mm.endswith((".gup", ".gup.tmp", ".json"))):
                     dst = os.path.join(cache_dir, new_stem + mm[len(stem):])
@@ -12340,6 +13423,7 @@ def migrate_game_names(cache_dir, log=print, now=None, keep_s=MIGRATE_KEEP_S):
         if now - first >= keep_s:
             try:
                 for mm in names:
+                    checkpoint()
                     if mm == stem + ".gup" or mm == stem + ".gup.tmp" or mm == stem + ".json" or \
                             (mm.startswith(stem + ".") and mm.endswith((".gup", ".gup.tmp", ".json"))):
                         fp = os.path.join(cache_dir, mm)
@@ -12389,6 +13473,7 @@ def migrate_v2_prefix(cache_dir, log=print):
     except OSError:
         return 0
     for n in names:
+        checkpoint()
         if not (n.startswith("unity-") and n.endswith(".gup")) or n.count(".") != 1:       # main packs only: unity-<scene>-<16 hex>.gup
             continue
         main = os.path.join(cache_dir, n)
@@ -12401,6 +13486,7 @@ def migrate_v2_prefix(cache_dir, log=print):
                 os.remove(main)
             else:
                 for m in names:
+                    checkpoint()
                     if m == stem + ".gup" or (m.startswith(stem + ".") and m.endswith(".gup")):
                         os.replace(os.path.join(cache_dir, m), os.path.join(cache_dir, new + m[len(stem):]))
                 moved += 1
@@ -12411,6 +13497,7 @@ def migrate_v2_prefix(cache_dir, log=print):
     return moved
 
 
+@cacheguard.protected_build
 def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, progress=None, on_build=None, **opts):
     """cache key = converter rev + input file contents + options; file names unity[2]-<game>-<scene>-<key>.gup (the game id keeps two games with the
     same levelN apart: stale lookup / cleanup never cross games). `game` (kwarg, not part of the key) defaults to 'any'.
@@ -12422,6 +13509,9 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, p
     opts["allow_il2cpp"], opts["dummy_assemblies"] = allow, dummy
     check_supported(data_dir, allow_il2cpp=allow)              # IL2CPP: detected before cache / conversion work
     os.makedirs(cache_dir, exist_ok=True)
+    set_leaf_dir(os.path.join(cache_dir, "unity-leaf"))        # cross-level leaf cache (DXT chains), same lifetime as the cache folder
+    if not os.environ.get("GSVR_TYPEDB_DIR"):
+        set_typedb_dir(os.path.join(cache_dir, "typetree"))    # persistent type database: later levels / companion starts skip the generator
     migrate_game_names(cache_dir, log)
     migrate_v2_prefix(cache_dir, log)
     migrate_legacy_nogame(cache_dir, log)
@@ -12440,7 +13530,7 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, p
             parts = _cached_parts(final, key, main, log)
             cleanup_stale(cache_dir, scene, key, log, pfx)
             _touch_pack(final, parts)
-            return dict(path=final, size=os.path.getsize(final), key=key, cached=True, parts=parts, report=None)
+            return dict(path=final, size=cacheguard.size(final), key=key, cached=True, parts=parts, report=None)
         except UnityGameError as e:
             log("unitygame: cached pack rejected (%s), rebuilding" % e)
     if stale_ok:                                               # serve the older pack while the new format builds in the background (no blank screen)
@@ -12452,11 +13542,20 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, p
                 _REBUILDING.add(tag)
             if fresh:
                 def _bg():
+                    import buildsched
+                    scheduler, work = buildsched.SCHED, [None]
+                    def begin_rebuild():
+                        work[0] = scheduler.begin("unity.%s.%s" % (game, scene), game="unity." + game, kind=buildsched.BG)
+                        scheduler.attach_inproc(work[0])
+                    progress = BuildProgress("unity.%s.%s" % (game, scene), log=log,
+                                             checkpoint=lambda: scheduler.checkpoint(work[0]))
                     try:
-                        build_cached(data_dir, cache_dir, scene, log=log, stale_ok=False, game=game, **opts)
+                        build_cached(data_dir, cache_dir, scene, log=log, stale_ok=False, game=game,
+                                     on_build=begin_rebuild, progress=progress, **opts)
                     except Exception as e:                     # noqa: BLE001
                         log("unitygame: background rebuild of %s failed: %r (the older pack stays)" % (scene, e))
                     finally:
+                        scheduler.finish(work[0])
                         with _REBUILD_LOCK:
                             _REBUILDING.discard(tag)
                 __import__("threading").Thread(target=_bg, name="unity-rebuild", daemon=True).start()
@@ -12471,7 +13570,9 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, p
         progress = BuildProgress("unity.%s.%s" % (game, scene), log=log)
     progress.start()
     try:
-        data, parts, rep = export_bundle(data_dir, scene, log=log, progress=progress, **opts)
+        from buildcheckpoint import scope as checkpoint_scope
+        with checkpoint_scope(progress.checkpoint):
+            data, parts, rep = export_bundle(data_dir, scene, log=log, progress=progress, **opts)
         validate_pack(data)
         tmp = final + ".tmp"
         with open(tmp, "wb") as fh:
@@ -12479,6 +13580,7 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, p
         os.replace(tmp, final)
         out = []
         for p in parts:
+            checkpoint()
             dst = part_path(final, key, p["name"])
             tmp = dst + ".tmp"
             with open(tmp, "wb") as fh:
@@ -12493,6 +13595,11 @@ def build_cached(data_dir, cache_dir, scene="auto", log=print, stale_ok=False, p
     except BaseException as e:
         progress.finish(False, error=e)
         raise
+    finally:
+        try:
+            flush_typedbs()
+        except Exception:                                      # noqa: BLE001 - the database is an optimisation only
+            pass
 
 
 # ───────────────────────── companion wiring (ownership / index / GAME-FOLDERS row / pack builder; mirrors nfsu2.py) ─────────────────────────
@@ -12524,7 +13631,9 @@ def _steam_installs(steam_root=None):
     root = steam_root if steam_root is not None else steam.find_steam_root()
     out = []
     for lib in steam.library_folders(root) if root else []:
+        checkpoint()
         for gid in sorted(GAMES):
+            checkpoint()
             m = steam.read_manifest(lib, GAMES[gid]["appid"])
             if not m or not m["installed"]:
                 continue
@@ -12552,8 +13661,10 @@ def find_installs(manual=(), steam_root=None):
                       "unity": info["unity"], "supported": info["supported"], "hint": info.get("message", "")})
 
     for r in manual or ():
+        checkpoint()
         add(r, "manual")
     for root, source in _steam_installs(steam_root):
+        checkpoint()
         add(root, source)
     return found
 
@@ -12592,6 +13703,7 @@ def build_index(own):
     root = inst[0]["root"]
     roots = {}                                              # game id -> ITS install root (models= requests build from the install of the game they name)
     for f in inst:
+        checkpoint()
         if f.get("game") and f["game"] not in roots:
             roots[f["game"]] = f["root"]
     return {MOD: {"appid": e["appid"], "name": e["name"], "game_root": root, "maps": {}, "games": games, "roots": roots}}
@@ -12632,6 +13744,21 @@ class CompanionBuilder:
         return "v-" + hashlib.sha1(("unitygame|" + rev).encode()).hexdigest()[:12]
 
     def build(self, cache_dir, mod, game_root, log=print):
+        # Scene selection and hashing are conversion work too. Register before
+        # either can scan the install, including main aliases and cache hits.
+        import buildsched
+        from buildcheckpoint import scope
+        scheduler = buildsched.SCHED
+        kind, _ = scheduler.label()
+        work = scheduler.begin(mod, game=buildsched.game_id(mod), kind=kind)
+        try:
+            scheduler.attach_inproc(work)
+            with scope(lambda: scheduler.checkpoint(work)):
+                return self._build(cache_dir, mod, game_root, log, pause=lambda: scheduler.checkpoint(work))
+        finally:
+            scheduler.finish(work)
+
+    def _build(self, cache_dir, mod, game_root, log=print, pause=None):
         t0 = time.monotonic()
 
         def fail(msg):
@@ -12657,41 +13784,13 @@ class CompanionBuilder:
             import TypeTreeGeneratorAPI                    # noqa: F401  (DATA / TEXT / FONT need the game's MonoBehaviour type trees)
         except ImportError as e:
             raise fail("TypeTreeGeneratorAPI missing (broken install): the pack would have no game data: %r" % (e,))
-        # comp-scheduler: an in-process converter cannot be SIGSTOPed. begin() only happens on a cache MISS (on_build); attach_inproc + the
-        # progress checkpoint make it pausable (world change / newer live request) without losing work. The job also publishes stage + pct to
-        # status.json "build" (the Labs load room shows the real conversion %).
-        S, work = None, [None]
-
-        def begin():
-            nonlocal S
-            try:
-                import buildsched
-            except ImportError:                            # plain CLI / tests without the companion package
-                return
-            if not buildsched.SCHED.enabled:
-                return
-            S = buildsched.SCHED
-            kind, _game = S.label()
-            work[0] = S.begin(mod, game=game, kind=kind)
-            if work[0] is not None:
-                S.attach_inproc(work[0])
-
-        def checkpoint():
-            if S is not None and work[0] is not None:
-                S.checkpoint(work[0])
-
-        def end():
-            if S is not None and work[0] is not None:
-                S.finish(work[0])
-                work[0] = None
-
         job = None
         try:
             import buildprog                              # status.json "build" row (stage + pct), the same tracker as the subprocess converters
             job = buildprog.TRACKER.job("models", mod, mod)
         except ImportError:
             job = None
-        progress = BuildProgress(mod, log=log, feed=(job.feed if job is not None else None), checkpoint=checkpoint)
+        progress = BuildProgress(mod, log=log, feed=(job.feed if job is not None else None), checkpoint=pause)
         if job is not None:
             job.__enter__()
         err = [None]
@@ -12699,13 +13798,14 @@ class CompanionBuilder:
             try:
                 try:
                     r = build_cached(data, cache_dir, scene, log=log, game=game, extra_textures=tuple(prof.get("extra_textures", ())), profile=prof,
-                                     part_limit_mb=self.part_limit_mb, stale_ok=True, progress=progress, on_build=begin,
+                                     part_limit_mb=self.part_limit_mb, stale_ok=True, progress=progress,
                                      tex_fmt="dxt" if spec_fmt(mod) == 2 else "rgba32")
                 except UnsupportedGameError as e:          # models.run_job / GUI show this localized line
                     raise RuntimeError(str(e))
                 rep = r.get("report") or {}
                 if rep.get("data_no_typetree_generator"):        # the game's DLLs did not load: never serve / cache a pack without DATA / TEXT / FONT
                     for p in [r["path"]] + [x.get("path") for x in r.get("parts", []) if x.get("path")]:
+                        checkpoint()
                         try:
                             os.remove(p)
                         except OSError:
@@ -12721,7 +13821,6 @@ class CompanionBuilder:
                     progress.finish(False, error=e)
                 raise
         finally:
-            end()
             if job is not None:
                 job.__exit__(type(err[0]) if err[0] else None, err[0], None)
 
@@ -12731,8 +13830,10 @@ def write_tsv(path, columns, rows):
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\t".join(columns) + "\n")
         for r in rows:
+            checkpoint()
             cells = []
             for c in columns:
+                checkpoint()
                 v = r.get(c, "")
                 if isinstance(v, (list, tuple, dict)):
                     v = json.dumps(v, sort_keys=True)
@@ -12745,24 +13846,30 @@ def pp_rows(pp):
     """audit_postprocess() -> flat TSV rows (volume / effect / parameter = value)."""
     rows = []
     for vol in pp.get("volumes", []):
+        checkpoint()
         rows.append(dict(component=vol["component"], game_object=vol["game_object"], effect="(volume)", active="", parameter="profile",
                          value=vol.get("profile") or "none", note="global=%s weight=%s priority=%s" % (vol.get("is_global"), vol.get("weight"), vol.get("priority"))))
         if not vol["effects"]:
             rows.append(dict(component=vol["component"], game_object=vol["game_object"], effect="(none)", active="", parameter="", value="",
                              note="profile: " + (vol.get("profile") or "none")))
         for e in vol["effects"]:
+            checkpoint()
             rows.append(dict(component=vol["component"], game_object=vol["game_object"], effect=e["effect"], active=e["active"], parameter="",
                              value="", note="enabled=%s" % e["enabled"]))
             for k, v in e["overrides"].items():
+                checkpoint()
                 rows.append(dict(component=vol["component"], game_object=vol["game_object"], effect=e["effect"], active=e["active"], parameter=k,
                                  value=json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else v, note="override"))
     for l in pp.get("layers", []):
+        checkpoint()
         rows.append(dict(component=l["component"], game_object=l["game_object"], effect="PostProcessLayer", active="",
                          parameter="settings", value=json.dumps({k: v for k, v in l.items() if k not in ("component", "game_object")}, sort_keys=True), note=""))
     for c in pp.get("camera_effects", []):
+        checkpoint()
         rows.append(dict(component=c["component"], game_object=c["game_object"], effect=c["component"], active="",
                          parameter="settings", value=json.dumps(c["fields"], sort_keys=True), note="camera effect"))
     for n in pp.get("notes", []):
+        checkpoint()
         rows.append(dict(component="", game_object="", effect="", active="", parameter="", value="", note=n))
     return rows
 
@@ -12926,6 +14033,7 @@ def main(argv=None):
         with open(a.out, "wb") as fh:
             fh.write(data)
         for p in parts:
+            checkpoint()
             pth = part_path(a.out, os.path.splitext(os.path.basename(a.out))[0], p["name"])
             with open(pth, "wb") as fh:
                 fh.write(p["bytes"])

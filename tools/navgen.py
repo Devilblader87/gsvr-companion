@@ -22,11 +22,18 @@ parameters and their provenance ([obs] read from the decompile, [inf] our choice
      rays blocked within 100 u, or a ceiling right above); places from func_bomb_target (BombsiteA/B), hostages,
      func_buyzone and spawns (TSpawn/CTSpawn). No approach areas / encounter paths / sniper flags (pack.py
      does not use them).
-usage: python3 -I tools/navgen.py <map.bsp | pack.bin> [--out map.nav] [--png out.png] [--json out.json]
+usage: python3 -I tools/navgen.py <map.bsp | pack.bin> [--out map.nav] [--png out.png] [--json out.json] [--workers N]
+
+Trace batches (flood fill, hiding-spot cover rays) can run on N processes (`--workers`, env GSVR_NAV_WORKERS, default
+1). Results are merged in the fixed sequential order, so the generated .nav bytes are identical to the serial path
+(tools/test_nav_parallel.py, and byte-for-byte on c1a0); a pool failure falls back to one process.
 """
 import math, os, re, struct, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gstrace
+import parpool
 
 STEP = 25.0             # [obs] GenerationStepSize
 STEP_HEIGHT = 18.0      # [obs] StepHeight = ducking waist height in LearnStep; also our box-fit lift [inf]
@@ -87,7 +94,29 @@ class Clip:
                 heads, _o, mn, mx = models[mi]
                 o = num3(e.get("origin", "0 0 0"))
                 self.blockers.append((heads, o, mn, mx))
+        # trace() prefilter: the same bounds, precomputed (mn[i] - 17 etc. are the very values the inline test computed)
+        self._bq = [(heads, o, o[0], o[1], o[2], mn[0] - 17, mx[0] + 17, mn[1] - 17, mx[1] + 17, mn[2] - 37, mx[2] + 37)
+                    for heads, o, mn, mx in self.blockers]
+        # xy bucket grid over the blockers (cell BG, 1e-3 margin >> float rounding of the exact per-blocker test): trace() only
+        # runs the exact test on blockers whose cells the segment box touches, in the original order
+        BG = 128.0
+        self._bg = {}
+        for i, (heads, o, o0, o1, o2, l0, h0, l1, h1, l2, h2) in enumerate(self._bq):
+            for cx in range(int(math.floor((o0 + l0 - 1e-3) / BG)), int(math.floor((o0 + h0 + 1e-3) / BG)) + 1):
+                for cy in range(int(math.floor((o1 + l1 - 1e-3) / BG)), int(math.floor((o1 + h1 + 1e-3) / BG)) + 1):
+                    self._bg.setdefault((cx, cy), []).append(i)
         self.ntrace = 0
+        self.native = gstrace.attach(self)      # optional C kernel for contents / _trace1 (GSVR_NATIVE_TRACE=1 + self-test; else Python)
+
+    def __getstate__(self):                     # worker processes (spawn) get the plain data and re-attach on their side
+        d = dict(self.__dict__)
+        for k in ("contents", "_trace1", "native"):
+            d.pop(k, None)
+        return d
+
+    def __setstate__(self, d):
+        self.__dict__.update(d)
+        self.native = gstrace.attach(self)
 
     def contents(self, num, x, y, z):
         px, py, pz, pd, pt, npl, c0, c1 = self.px, self.py, self.pz, self.pd, self.pt, self.npl, self.c0, self.c1
@@ -121,32 +150,39 @@ class Clip:
         dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
 
         def rec(num, f1, f2):
-            if num < 0:
-                if num != SOLID and num != SKY:
-                    tr[5] = False
+            # tail calls (same f1, f2) are a loop: the segment ends a, b are then computed once, bit-identical to the recursive form
+            ax = ay = az = bx = by = bz = None
+            while True:
+                if num < 0:
+                    if num != SOLID and num != SKY:
+                        tr[5] = False
+                    else:
+                        tr[4] = True
+                    return True
+                p = npl[num]
+                if ax is None:
+                    ax, ay, az = x1 + dx * f1, y1 + dy * f1, z1 + dz * f1
+                    bx, by, bz = x1 + dx * f2, y1 + dy * f2, z1 + dz * f2
+                t = pt[p]
+                if t == 2:
+                    s = 1.0 if pz[p] > 0 else -1.0
+                    t1 = s * az - pd[p]; t2 = s * bz - pd[p]
+                elif t == 0:
+                    s = 1.0 if px[p] > 0 else -1.0
+                    t1 = s * ax - pd[p]; t2 = s * bx - pd[p]
+                elif t == 1:
+                    s = 1.0 if py[p] > 0 else -1.0
+                    t1 = s * ay - pd[p]; t2 = s * by - pd[p]
                 else:
-                    tr[4] = True
-                return True
-            p = npl[num]
-            ax, ay, az = x1 + dx * f1, y1 + dy * f1, z1 + dz * f1
-            bx, by, bz = x1 + dx * f2, y1 + dy * f2, z1 + dz * f2
-            t = pt[p]
-            if t == 2:
-                s = 1.0 if pz[p] > 0 else -1.0
-                t1 = s * az - pd[p]; t2 = s * bz - pd[p]
-            elif t == 0:
-                s = 1.0 if px[p] > 0 else -1.0
-                t1 = s * ax - pd[p]; t2 = s * bx - pd[p]
-            elif t == 1:
-                s = 1.0 if py[p] > 0 else -1.0
-                t1 = s * ay - pd[p]; t2 = s * by - pd[p]
-            else:
-                t1 = px[p] * ax + py[p] * ay + pz[p] * az - pd[p]
-                t2 = px[p] * bx + py[p] * by + pz[p] * bz - pd[p]
-            if t1 >= 0 and t2 >= 0:
-                return rec(c0[num], f1, f2)
-            if t1 < 0 and t2 < 0:
-                return rec(c1[num], f1, f2)
+                    t1 = px[p] * ax + py[p] * ay + pz[p] * az - pd[p]
+                    t2 = px[p] * bx + py[p] * by + pz[p] * bz - pd[p]
+                if t1 >= 0 and t2 >= 0:
+                    num = c0[num]
+                    continue
+                if t1 < 0 and t2 < 0:
+                    num = c1[num]
+                    continue
+                break
             if t1 < 0:
                 frac = (t1 + EPS) / (t1 - t2); side = 1
             else:
@@ -184,10 +220,29 @@ class Clip:
         x1, y1, z1 = a; x2, y2, z2 = b
         tr = self._trace1(self.world[hull], x1, y1, z1, x2, y2, z2)
         if self.blockers:
-            lx, hx, ly, hy, lz, hz = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2), min(z1, z2), max(z1, z2)
-            for heads, o, mn, mx in self.blockers:
-                if hx - o[0] < mn[0] - 17 or lx - o[0] > mx[0] + 17 or hy - o[1] < mn[1] - 17 or \
-                   ly - o[1] > mx[1] + 17 or hz - o[2] < mn[2] - 37 or lz - o[2] > mx[2] + 37:
+            lx, hx = (x2, x1) if x2 < x1 else (x1, x2)
+            ly, hy = (y2, y1) if y2 < y1 else (y1, y2)
+            lz, hz = (z2, z1) if z2 < z1 else (z1, z2)
+            fl_ = math.floor
+            bg = self._bg
+            c0_, c1_, d0_, d1_ = int(fl_(lx / 128.0)), int(fl_(hx / 128.0)), int(fl_(ly / 128.0)), int(fl_(hy / 128.0))
+            if c0_ == c1_ and d0_ == d1_:
+                cl = bg.get((c0_, d0_))
+                if not cl:
+                    f = tr[0]
+                    self.last_normal = (tr[1], tr[2], tr[3])
+                    return f, (x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, z1 + (z2 - z1) * f), tr[3], tr[4]
+            else:
+                cand = set()
+                for cx in range(c0_, c1_ + 1):
+                    for cy in range(d0_, d1_ + 1):
+                        c_ = bg.get((cx, cy))
+                        if c_:
+                            cand.update(c_)
+                cl = sorted(cand)
+            bq = self._bq
+            for heads, o, o0, o1, o2, l0, h0, l1, h1, l2, h2 in [bq[i] for i in cl]:
+                if hx - o0 < l0 or lx - o0 > h0 or hy - o1 < l1 or ly - o1 > h1 or hz - o2 < l2 or lz - o2 > h2:
                     continue
                 t = self._trace1(heads[hull], x1 - o[0], y1 - o[1], z1 - o[2], x2 - o[0], y2 - o[1], z2 - o[2])
                 ss = tr[4] or t[4]
@@ -410,33 +465,67 @@ class Gen:
                     return n
         return None
 
-    def flood(self, seeds):
+    def flood(self, seeds, workers=None):
         queue = [s for s in seeds if s is not None and s.fit is not None]
         seen = set(n.i for n in queue)
-        k = 0
-        while k < len(queue):
-            n = queue[k]; k += 1
-            for d in range(4):
-                if n.to[d] is not None:
-                    continue
-                r, extras = self.step(n, d)
-                gx, gy = n.gx + DIRS[d][0], n.gy + DIRS[d][1]
-                for li, g in enumerate([r] + extras):
-                    if g is None:
-                        continue
-                    m = self.find(gx, gy, g[0])
-                    if m is None:
-                        m = self.add(gx, gy, g[0], g[1])
-                        m.n3 = g[2]
-                    if m.fit is None or m is n.to[d] or not self.passable(n, m):
-                        continue
-                    if li == 0:
-                        n.to[d] = m
-                    else:
-                        n.extra.append((d, m))
-                    if m.i not in seen:
-                        seen.add(m.i)
-                        queue.append(m)
+        pool = parpool.WorkerPool(workers, _flood_init, (self.C, self.max_drop), log=self.log)
+        try:
+            k = 0
+            while k < len(queue):
+                # Trace a fixed window of ALREADY DISCOVERED nodes in parallel, then apply the results in queue order.
+                # step() is pure with respect to the node graph (it only traces C), so the window's node creation order,
+                # indices and links are exactly the sequential ones. Nodes discovered inside a window are appended after
+                # it and trace in the next window - the queue order never changes.
+                end = min(len(queue), k + NAV_BATCH)
+                chunk = queue[k:end]
+                steps = pool.map(_flood_steps, [(n.gx, n.gy, n.z) for n in chunk])
+                for n, (res, tr) in zip(chunk, steps):
+                    if pool.pooled:
+                        self.C.ntrace += tr              # each child counted its own traces; keep the summary truthful
+                    for d in range(4):
+                        if n.to[d] is not None:
+                            continue
+                        r, extras = res[d]
+                        gx, gy = n.gx + DIRS[d][0], n.gy + DIRS[d][1]
+                        for li, g in enumerate([r] + extras):
+                            if g is None:
+                                continue
+                            m = self.find(gx, gy, g[0])
+                            if m is None:
+                                m = self.add(gx, gy, g[0], g[1])
+                                m.n3 = g[2]
+                            if m.fit is None or m is n.to[d] or not self.passable(n, m):
+                                continue
+                            if li == 0:
+                                n.to[d] = m
+                            else:
+                                n.extra.append((d, m))
+                            if m.i not in seen:
+                                seen.add(m.i)
+                                queue.append(m)
+                    k += 1
+        finally:
+            pool.close()
+
+
+# ---- parallel trace batches (worker side; read-only map data in a module global) ----
+NAV_BATCH = 16          # nodes per parallel trace batch: enough work to pay the IPC, small enough for the cache
+_FLOOD = None
+
+
+def _flood_init(C, max_drop):
+    global _FLOOD
+    _FLOOD = Gen(C)
+    _FLOOD.max_drop = max_drop
+
+
+def _flood_steps(item):
+    """One already-discovered node's four LearnStep results + traces used (list order = DIRS order)."""
+    gx, gy, z = item
+    n = Node(0, gx, gy, z, 1.0)
+    t0 = _FLOOD.C.ntrace
+    out = [_FLOOD.step(n, d) for d in range(4)]
+    return out, _FLOOD.C.ntrace - t0
 
 
 # ───────────────────────── cells → areas ─────────────────────────
@@ -997,39 +1086,68 @@ def in_cover(C, x, y, z):
     return hits > 7
 
 
-def hiding_spots(C, areas):
-    sid = 0
+def hiding_spots(C, areas, workers=None):
+    """Hiding spots at closed area corners. The corner scan is geometry (cheap); the cover check is 17 traces per
+    candidate, so all candidates of the map are traced as one parallel batch, merged back in AREA ORDER (the ids stay
+    exactly the single-process ones: one global counter, areas and corners in the same order)."""
+    per_area = []
     for a in areas:
-        if a.flags & 2:
-            continue
-        x0, y0, x1, y1 = a.nw.x, a.nw.y, a.se.x, a.se.y
-        # coverage of each edge by bi-directionally connected, non-jump neighbours
-        cov = []
-        for d in range(4):
-            lo, hi = 1e9, -1e9
-            for b in a.connect[d]:
-                if b.flags & 2 or a not in b.connect[OPP[d]]:
+        ps = [s["pos"] for s in a.spots]
+        if not a.flags & 2:
+            x0, y0, x1, y1 = a.nw.x, a.nw.y, a.se.x, a.se.y
+            # coverage of each edge by bi-directionally connected, non-jump neighbours
+            cov = []
+            for d in range(4):
+                lo, hi = 1e9, -1e9
+                for b in a.connect[d]:
+                    if b.flags & 2 or a not in b.connect[OPP[d]]:
+                        continue
+                    if d in (0, 2):
+                        lo, hi = min(lo, b.nw.x), max(hi, b.se.x)
+                    else:
+                        lo, hi = min(lo, b.nw.y), max(hi, b.se.y)
+                cov.append((lo, hi))
+            def open_lo(d, v): return cov[d][0] - v < 20.0      # [obs] 20 u: neighbour reaches the corner
+            def open_hi(d, v): return v - cov[d][1] < 20.0
+            corners = (
+                (not open_lo(0, x0)) + (not open_lo(3, y0)) == 2 and (x0 + 12.5, y0 + 12.5, a.nw.z),
+                (not open_hi(0, x1)) + (not open_lo(1, y0)) == 2 and (x1 - 12.5, y0 + 12.5, a.ne.z),
+                (not open_lo(2, x0)) + (not open_hi(3, y1)) == 2 and (x0 + 12.5, y1 - 12.5, a.sw.z),
+                (not open_hi(2, x1)) + (not open_hi(1, y1)) == 2 and (x1 - 12.5, y1 - 12.5, a.se.z))
+            for p in corners:
+                if not p:
                     continue
-                if d in (0, 2):
-                    lo, hi = min(lo, b.nw.x), max(hi, b.se.x)
-                else:
-                    lo, hi = min(lo, b.nw.y), max(hi, b.se.y)
-            cov.append((lo, hi))
-        def open_lo(d, v): return cov[d][0] - v < 20.0      # [obs] 20 u: neighbour reaches the corner
-        def open_hi(d, v): return v - cov[d][1] < 20.0
-        corners = (
-            (not open_lo(0, x0)) + (not open_lo(3, y0)) == 2 and (x0 + 12.5, y0 + 12.5, a.nw.z),
-            (not open_hi(0, x1)) + (not open_lo(1, y0)) == 2 and (x1 - 12.5, y0 + 12.5, a.ne.z),
-            (not open_lo(2, x0)) + (not open_hi(3, y1)) == 2 and (x0 + 12.5, y1 - 12.5, a.sw.z),
-            (not open_hi(2, x1)) + (not open_hi(1, y1)) == 2 and (x1 - 12.5, y1 - 12.5, a.se.z))
-        for p in corners:
-            if not p:
-                continue
-            if any((p[0] - s["pos"][0]) ** 2 + (p[1] - s["pos"][1]) ** 2 + (p[2] - s["pos"][2]) ** 2 < 900.0
-                   for s in a.spots):                                     # [obs] 30 u apart
-                continue
+                if any((p[0] - s[0]) ** 2 + (p[1] - s[1]) ** 2 + (p[2] - s[2]) ** 2 < 900.0
+                       for s in ps):                                # [obs] 30 u apart
+                    continue
+                ps.append(p)
+        per_area.append((a, ps))
+    added = [p for a, ps in per_area for p in ps[len(a.spots):]]
+    pool = parpool.WorkerPool(workers, _cover_init, (C,))
+    try:
+        flags = pool.map(_cover_flag, added)
+    finally:
+        pool.close()
+    sid = 0
+    fi = 0
+    for a, ps in per_area:
+        new = ps[len(a.spots):]
+        for p in new:
             sid += 1
-            a.spots.append({"id": sid, "pos": p, "flags": 1 if in_cover(C, *p) else 0})
+            a.spots.append({"id": sid, "pos": p, "flags": 1 if flags[fi] else 0})
+            fi += 1
+
+
+_COVER = None
+
+
+def _cover_init(C):
+    global _COVER
+    _COVER = C
+
+
+def _cover_flag(pos):
+    return in_cover(_COVER, pos[0], pos[1], pos[2])
 
 
 # stock maps whose first func_bomb_target is site B (read off the CZ meshes' place names, navgen_validate) [inf]
@@ -1097,9 +1215,15 @@ def box_of(C, e, pad):
 
 # ───────────────────────── driver ─────────────────────────
 
-def generate(path, log=print, special=False):
-    t0 = time.time()
+def generate(path, log=print, special=False, workers=None):
     C, bsp_size = load(path)
+    return generate_from_clip(C, bsp_size, os.path.splitext(os.path.basename(path))[0].lower(), log=log,
+                              special=special, workers=workers)
+
+
+def generate_from_clip(C, bsp_size, mapname="", log=print, special=False, workers=None):
+    """The driver body without the file load (synthetic fixtures / tests use the same path as a real BSP)."""
+    t0 = time.time()
     G = Gen(C, log)
     if special:
         G.max_drop = MAX_DROP_SPECIAL
@@ -1118,7 +1242,7 @@ def generate(path, log=print, special=False):
             sy = cy + oy + (hi[1] - lo[1]) / 2 * (1 if oy > 0 else -1 if oy < 0 else 0)
             seeds.append(G.seed(sx, sy, hi[2] + 20.0))
             seeds.append(G.seed(sx, sy, lo[2] + 40.0))
-    G.flood(seeds)
+    G.flood(seeds, workers)
     t1 = time.time()
     cells = build_cells(G.nodes)
     regs = regions(cells)
@@ -1145,8 +1269,8 @@ def generate(path, log=print, special=False):
         grid = AreaGrid(areas)
         links = ladder_links(C, grid, log) + teleport_links(C, areas, grid, log) + push_links(C, areas, grid, log)
     t2 = time.time()
-    hiding_spots(C, areas)
-    pl = places(C, areas, os.path.splitext(os.path.basename(path))[0].lower())
+    hiding_spots(C, areas, workers)
+    pl = places(C, areas, mapname)
     t3 = time.time()
     nav = {"version": 5, "bsp_size": bsp_size, "places": pl, "areas": [], "trailing": 0, "generated": True, "links": links}
     for a in areas:
@@ -1155,7 +1279,7 @@ def generate(path, log=print, special=False):
             "lo": (a.nw.x, a.nw.y, a.nw.z), "hi": (a.se.x, a.se.y, a.se.z), "neZ": a.ne.z, "swZ": a.sw.z,
             "connect": [sorted(b.id for b in a.connect[d]) for d in range(4)],
             "spots": a.spots, "approach": [], "encounters": [], "place": a.place})
-    log(f"navgen {os.path.basename(path)}: {len(G.nodes)} nodes, {len(cells)} cells, {len(regs)} regions, "
+    log(f"navgen {mapname or 'map'}: {len(G.nodes)} nodes, {len(cells)} cells, {len(regs)} regions, "
         f"{len(areas)} areas, {sum(len(a.spots) for a in areas)} spots, {len(pl)} places, {C.ntrace} traces; "
         f"nodes {t1 - t0:.1f}s areas {t2 - t1:.1f}s spots {t3 - t2:.1f}s total {t3 - t0:.1f}s")
     return nav
@@ -1183,12 +1307,13 @@ def write_nav(nav):
 def main():
     args = sys.argv[1:]
     opts = {}
-    for k in ("--out", "--png", "--json"):
+    for k in ("--out", "--png", "--json", "--workers"):
         if k in args:
             i = args.index(k); opts[k] = args[i + 1]; del args[i:i + 2]
     import nav5
+    workers = int(opts.get("--workers", 0)) or None
     for p in args:
-        nav = generate(p)
+        nav = generate(p, workers=workers)
         bad = nav5.check(nav)
         print(f"  check: {bad} bad references")
         if "--out" in opts:

@@ -16,6 +16,16 @@ except ImportError:  # pragma: no cover
     np = None
 
 
+def source_fixture(cache):
+    from pathlib import Path
+    source = Path(cache) / 'source'
+    source.mkdir(exist_ok=True)
+    asset = source / 'level7'
+    if not asset.exists():
+        asset.write_bytes(b'synthetic Unity source')
+    return str(source)
+
+
 def _img(w, h, alpha=False):
     y, x = np.mgrid[0:h, 0:w]
     a = np.where((x // 8 + y // 8) % 2 == 0, 255, 60) if alpha else np.full((h, w), 255)
@@ -120,7 +130,7 @@ class CacheReplace(unittest.TestCase):
             ug.export_bundle = lambda *a, **k: calls.append(1) or (main, [], {})
             try:
                 ug.cache_key = lambda *a, **k: "d" * 16
-                r = ug.build_cached("data", d, "level7", log=lambda *a: None, stale_ok=True)
+                r = ug.build_cached(source_fixture(d), d, "level7", log=lambda *a: None, stale_ok=True)
                 self.assertTrue(r.get("stale"))
                 self.assertEqual(r["key"], "unity2-any-level7-" + old)                       # the older pack is served right away
                 import time
@@ -132,7 +142,7 @@ class CacheReplace(unittest.TestCase):
                 ug.cleanup_stale(d, "level7", "d" * 16, lambda *a: None, "unity2-any", now=time.time() + 2 * ug.STALE_GRACE_S)
                 self.assertFalse(os.path.exists(os.path.join(d, "unity2-any-level7-%s.gup" % old)))
                 self.assertTrue(os.path.exists(os.path.join(d, "unity2-any-level7-%s.gup" % ("d" * 16))))
-                r2 = ug.build_cached("data", d, "level7", log=lambda *a: None, stale_ok=True)
+                r2 = ug.build_cached(source_fixture(d), d, "level7", log=lambda *a: None, stale_ok=True)
                 self.assertFalse(r2.get("stale"))
                 self.assertEqual(r2["key"], "unity2-any-level7-" + "d" * 16)
             finally:
@@ -158,7 +168,7 @@ class V1V2Coexist(unittest.TestCase):
         self.assertEqual((ug.cache_prefix(False), ug.cache_prefix(True)), ("unity", "unity2"))
 
     def _run(self, d, tex_fmt, stale_ok=True):
-        return ug.build_cached("data", d, "level7", log=lambda *a: None, stale_ok=stale_ok, tex_fmt=tex_fmt)
+        return ug.build_cached(source_fixture(d), d, "level7", log=lambda *a: None, stale_ok=stale_ok, tex_fmt=tex_fmt)
 
     def test_v1_request_never_gets_v2_and_v2_build_keeps_v1(self):
         import time
@@ -250,7 +260,7 @@ class CompanionFmtRoute(unittest.TestCase):
         self.assertEqual(self._handle({"models": "unity.cloverpit.main", "req": "u1", "fmt": "1"}).models_job[0], "unity.cloverpit.main")
         self.assertEqual(self._handle({"models": "unity.cloverpit.main", "req": "u1", "fmt": "2"}).models_job[0], "unity.cloverpit.main@v2")
         self.assertEqual(self._handle({"models": "unity.lethal.level7", "req": "u1", "fmt": "junk"}).models_job[0], "unity.lethal.level7")
-        self.assertEqual(self._handle({"models": "unity.lethal.level7", "req": "w", "fmt": "2", "warm": "1"}).models_warm_job[0], "unity.lethal.level7@v2")
+        self.assertEqual(self._handle({"models": "unity.lethal.level7", "req": "w", "fmt": "2", "warm": "1"}).models_job[0], "unity.lethal.level7@v2")
         self.assertEqual(self._handle({"models": "nfsu2.car.rx7", "req": "1", "fmt": "2"}).models_job[0], "nfsu2.car.rx7")      # other games untouched
 
 

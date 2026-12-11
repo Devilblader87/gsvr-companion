@@ -12,9 +12,12 @@ Cache (<cache dir>):
   ut2004-work/meshes/<key>/                              stage: umodel static mesh exports per package (key = package file stats + converter version)
 Nothing of the game is shipped: the converter reads the install read only and the packs live in the player's cache.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import hashlib, json, os, re, shlex, subprocess, sys, time
 
-import buildprog, runtime, ut2004_ucc
+import buildprog, convequiv, runtime, ut2004_ucc
 
 MOD = "ut2004"
 NAME = "Unreal Tournament 2004"
@@ -126,7 +129,7 @@ def build_index(own):
     e = own.get(MOD)
     if not e or not e.get("allowed"):
         return {}
-    return {MOD: {"appid": STEAM_APPID, "name": NAME, "game_root": e["game_root"], "maps": {n: {"title": n} for n in map_names(e["game_root"])}}}
+    return {MOD: {"appid": STEAM_APPID, "name": NAME, "game_root": e["game_root"], "maps": {n: {"title": n, "size": 0, "dir": "Maps"} for n in map_names(e["game_root"])}}}
 
 
 def game_entry(own):
@@ -202,7 +205,8 @@ class PackBuilder:
         self.timeout = timeout
         self.umodel = umodel or os.environ.get("UMODEL") or self.bundled_umodel() or ""      # skeletal weapon / bot meshes need UE Viewer: the build bundles it (tools/umodel)
         self.template = runtime.script_prefix(self.frozen) + " build {map} --game-root {game_root} --out {out} --cache {cache} --fmt {fmt}"
-        self.version = "v-" + hashlib.sha1((source_version(os.path.dirname(self.converter)) + "|" + self.template).encode()).hexdigest()[:12]
+        self.raw_version = "v-" + hashlib.sha1((source_version(os.path.dirname(self.converter)) + "|" + self.template).encode()).hexdigest()[:12]
+        self.version = convequiv.canonical(CONVERTER, self.raw_version)      # a byte-identical converter update keeps the packs (convequiv.py)
 
     @staticmethod
     def bundled_umodel():
@@ -243,6 +247,7 @@ class PackBuilder:
     def cache_path(self, cache_dir, mod, game_root):
         return self.cache_key(cache_dir, mod, game_root)[1]
 
+    @cacheguard.protected_build
     def build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
         os.makedirs(cache_dir, exist_ok=True)
@@ -280,7 +285,7 @@ class PackBuilder:
         if r.returncode != 0:
             tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
             raise RuntimeError("ut2004 converter exit %d: %s" % (r.returncode, tail[0][:200]))
-        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        if not os.path.isfile(tmp) or cacheguard.size(tmp) == 0:
             raise RuntimeError("ut2004 converter produced no output")
         try:
             size = validate_pack(tmp)

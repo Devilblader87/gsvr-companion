@@ -182,7 +182,15 @@ def classify(X, Y, Z, tris, ref_y=None):
 
     def plane_y(p, px, pz):
         """_pV.y - (n.x * (px - a.x) + n.z * (pz - a.z)) / n.y in float32."""
-        return r(p[1] - r(r(r(p[9] * r(px - p[0])) + r(p[11] * r(pz - p[2]))) / p[10]))
+        c = _cell
+        c[0] = px - p[0]; a = p[9] * c[0]
+        c[0] = a; a = c[0]
+        c[0] = pz - p[2]; b = p[11] * c[0]
+        c[0] = b; b = c[0]
+        c[0] = a + b; a = c[0]
+        c[0] = a / p[10]; a = c[0]
+        c[0] = p[1] - a
+        return c[0]
 
     def plane_y_fast(p, px, pz):
         return p[1] - (p[9] * (px - p[0]) + p[11] * (pz - p[2])) / p[10]
@@ -208,7 +216,19 @@ def classify(X, Y, Z, tris, ref_y=None):
     skip_ceil = [False]
     wib_dep = [False]
 
+    fb_memo = {}
+    fb_memo_on = [False]       # stages 12 / 13 only: there K of the up-facing triangles (all floor_below reads) no longer changes
+
     def floor_below(px, py, pz):
+        if fb_memo_on[0]:
+            key = (px, py, pz)
+            v = fb_memo.get(key)
+            if v is None:
+                v = fb_memo[key] = _floor_below(px, py, pz)
+            return v
+        return _floor_below(px, py, pz)
+
+    def _floor_below(px, py, pz):
         best = NONE_LOW
         top = r(py + TOLY)
         for lst in (gup.at(px, pz), gup.big):
@@ -220,7 +240,7 @@ def classify(X, Y, Z, tris, ref_y=None):
                     continue
                 if skip_ceil[0] and K[t] != 0:
                     continue
-                yd = plane_y_fast(p, px, pz)
+                yd = p[1] - (p[9] * (px - p[0]) + p[11] * (pz - p[2])) / p[10]
                 if yd > top + GUARD or yd <= best - GUARD:
                     continue
                 y = plane_y(p, px, pz)
@@ -238,7 +258,7 @@ def classify(X, Y, Z, tris, ref_y=None):
                 continue
             if p[10] > -C001:
                 continue
-            if abs(plane_y_fast(p, px, pz) - py) > 0.04 + GUARD:
+            if abs(p[1] - (p[9] * (px - p[0]) + p[11] * (pz - p[2])) / p[10] - py) > 0.04 + GUARD:
                 continue
             y = plane_y(p, px, pz)
             if abs(r(y - py)) > TOLY:
@@ -255,7 +275,7 @@ def classify(X, Y, Z, tris, ref_y=None):
                 continue
             if p[10] > -C001:
                 continue
-            dd = py - plane_y_fast(p, px, pz)
+            dd = py - (p[1] - (p[9] * (px - p[0]) + p[11] * (pz - p[2])) / p[10])
             if dd < -0.04 - GUARD or dd > 0.20 + GUARD:
                 continue
             y = plane_y(p, px, pz)
@@ -276,7 +296,7 @@ def classify(X, Y, Z, tris, ref_y=None):
                 continue
             if p[10] > -C001:
                 continue
-            dd = py - plane_y_fast(p, px, pz)
+            dd = py - (p[1] - (p[9] * (px - p[0]) + p[11] * (pz - p[2])) / p[10])
             if dd < 0.005 - GUARD or dd > max_thick + GUARD:
                 continue
             y = plane_y(p, px, pz)
@@ -405,6 +425,8 @@ def classify(X, Y, Z, tris, ref_y=None):
             fl = REF
         return r(under - fl) >= MINCLEAR
 
+    PDLIM = 0.01 + GUARD
+
     def in_face_below(t, px, py, pz, tx, tz):
         nx, ny, nz = NRM[t]
         pdt = PD[t]
@@ -413,7 +435,7 @@ def classify(X, Y, Z, tris, ref_y=None):
             for u in lst:
                 if u == t or K[u] != 0:
                     continue
-                if abs(PD[u] - pdt) > 0.01 + GUARD:
+                if abs(PD[u] - pdt) > PDLIM:
                     continue
                 if abs(r(PD[u] - pdt)) > C001:
                     continue
@@ -534,6 +556,7 @@ def classify(X, Y, Z, tris, ref_y=None):
     # stages 12 / 13: rule 4
     wall_cand = [t for t in range(n) if NRM[t] is not None and abs(NRM[t][1]) < 0.5]
     re = bytearray(n)
+    fb_memo_on[0] = True
     for stage in (12, 13):
         for t in wall_cand:
             if K[t] != 0:
@@ -545,6 +568,8 @@ def classify(X, Y, Z, tris, ref_y=None):
                 seeds += 1
             elif stage == 12 and wib_dep[0]:
                 re[t] = 1
+    fb_memo_on[0] = False
+    fb_memo.clear()
     # stage 6: coplanar runs of the same face (kind 3)
     if seeds > 0:
         zero = (0.0, 0.0, 0.0)

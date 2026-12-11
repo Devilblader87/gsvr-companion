@@ -240,7 +240,7 @@ class Prune(unittest.TestCase):
         return p
 
     def test_budgets_are_per_kind_and_always_pinned(self):
-        self.assertEqual(nfsu2.ALWAYS_PINNED_KINDS, frozenset(("room", "events", "art", "sound", "career", "city")))
+        self.assertEqual(nfsu2.ALWAYS_PINNED_KINDS, frozenset(("room", "events", "art", "sound", "career", "city", "feng")))
         self.assertIn(("music", "index"), nfsu2.ALWAYS_PINNED_IDS)
         self.assertGreaterEqual(nfsu2.kind_budget_bytes("track"), 105 * 20 * self.MB)      # all 105 catalogue routes fit even without pins
 
@@ -347,7 +347,7 @@ class Companion(unittest.TestCase):
         import companion
         with open(os.path.join(HERE, "companion.py"), encoding="utf-8") as fh:
             src = fh.read()
-        self.assertIn("if not warm:\n                self.boost_same(job[0])", src)                  # comp-scheduler: boost to live priority, never cancel
+        self.assertIn("if not warm:\n                with buildsched.SCHED.scope(buildsched.LIVE, request=(\"models\", job[0], job[1])):\n                    self.boost_same(job[0])", src)                  # comp-scheduler: boost to live priority, never cancel
         self.assertNotIn("self.nfspre.preempt(", src)
         self.assertIn("self.nfspre.wait_same((mjob or wjob)[0], cancel=tok)", src)
         self.assertIn("st.nfspre = nfsprebuild.Prebuilder(a.cache_dir, st.nfsu2_ctx, st.nfsu2_pause_reason", src)

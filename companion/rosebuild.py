@@ -37,6 +37,7 @@ request path (the real converter's install_extra() walks the Sound folder, far t
 Log lines:  [rose] build <name> started / NN% <stage> / done in N s / failed: ... / cancelled
 Converter selection: `import rose_conv`; GSVR_ROSE_CONV=stub selects companion/rose_conv_stub.py (tests / dev only).
 """
+import cacheguard
 import collections, datetime, glob, hashlib, importlib, json, os, re, subprocess, sys, threading, time
 
 import buildsched, rose, ro
@@ -161,13 +162,20 @@ def first_contact(conv, zone=None):
 
 def prebuild_order(conv, names, zone=None):
     """background prebuild order: the first-contact packs first (lobby, avatar, likely zone), then the rest in PACKS order.
-    A converter with PREBUILD_ORDER (ro_conv: the RO world loads every map at once, start map first) keeps that fixed order instead."""
-    names = [n for n in names if n not in getattr(conv, "NO_PREBUILD", ())]       # ro_conv NO_PREBUILD: on-demand packs (the dungeons lane), built only when the world asks
+    A converter with PREBUILD_ORDER (ro_conv: the RO world loads every map at once, start map first) keeps that fixed order instead.
+    Every pack is prebuilt - also the NO_PREBUILD set (ro_conv: dungeon / job maps): the standing rule is "pre-convert everything on
+    detection, no on-demand waiting in VRChat". Those packs are queued LAST so the towns / audio the world needs first stay front."""
+    packs = getattr(conv, "PACKS", None) or {}
+    names = [n for n in names if n in packs] if packs else list(names)
+    on_demand = set(getattr(conv, "NO_PREBUILD", ()) or ())
     fixed = getattr(conv, "PREBUILD_ORDER", None)
     if fixed:
-        return [n for n in fixed if n in names] + [n for n in names if n not in fixed]
-    fc = first_contact(conv, zone)
-    return [n for n in fc if n in names] + [n for n in names if n not in fc]
+        head = [n for n in fixed if n in names]
+    else:
+        fc = first_contact(conv, zone)
+        head = [n for n in fc if n in names]
+    rest = [n for n in names if n not in head and n not in on_demand]
+    return head + rest + [n for n in names if n in on_demand and n not in head]
 
 
 def warm_after(conv, name, zone=None):
@@ -221,7 +229,8 @@ def child_popen_kwargs():
     """below normal priority + no console window (Windows); POSIX: the child calls os.nice itself (no preexec_fn: the
     companion has threads)."""
     if sys.platform == "win32":
-        return {"creationflags": runtime.BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW}
+        return {"creationflags": (0 if buildsched.SCHED.env is not None and buildsched.SCHED.env.speed is not None
+                                   and buildsched.SCHED.env.speed() == "max" else runtime.BELOW_NORMAL_PRIORITY_CLASS) | CREATE_NO_WINDOW}
     return {}
 
 
@@ -300,7 +309,7 @@ def child_main(argv, fl=None):
         print("usage: %s NAME INSTALL OUT" % (fl or ROSE).child_flag, file=sys.stderr)
         return 2
     name, install, out = argv
-    if sys.platform != "win32":
+    if sys.platform != "win32" and os.environ.get("GSVR_CONVERT_SPEED") != "max":
         try:
             os.nice(CHILD_NICE)
         except (AttributeError, OSError):
@@ -589,9 +598,9 @@ class Manager:
             return "stale"
         try:                                     # comp-status: a truncated / half-copied pack is not "fresh" (the sidecar records its size)
             want = sc.get("bytes")
-            if isinstance(want, int) and want > 0 and os.path.getsize(pack_path(self.rose_dir, name, **self._fk)) != want:
+            if isinstance(want, int) and want > 0 and cacheguard.size(pack_path(self.rose_dir, name, **self._fk)) != want:
                 return "stale"
-        except OSError:
+        except (OSError, cacheguard.CacheDenied):
             return "missing"
         return "fresh"
 
@@ -673,6 +682,12 @@ class Manager:
                         and not usable:
                     r["error"] = f"{r['error']}; {self._no_install_text()}"
                 return r
+            existing = pack_path(self.rose_dir, name, **self._fk)
+            if os.path.isfile(existing):
+                try:
+                    cacheguard.protect(existing, cacheguard.fingerprint(install))
+                except (cacheguard.CacheDenied, OSError) as e:
+                    return {"state": "error", "size": 0, "path": None, "error": str(e)}
             fp = fingerprint(self.conv, install)
             if self.pack_state(name, fp) == "fresh":
                 r = self.fl.mod.prepare(self.rose_dir, name)
@@ -906,15 +921,15 @@ class Manager:
         for n in self.packs():
             sc = read_sidecar(self.rose_dir, n, **self._fk) or {}
             try:
-                size = os.path.getsize(pack_path(self.rose_dir, n, **self._fk))
-            except OSError:
+                size = cacheguard.size(pack_path(self.rose_dir, n, **self._fk))
+            except (OSError, cacheguard.CacheDenied):
                 size = 0
             spec = self.conv.PACKS.get(n) if isinstance(self.conv.PACKS, dict) else None
             label = spec.get("label") if isinstance(spec, dict) else None
             packs[n] = {"state": self.pack_state(n, fp), "bytes": size, "built": sc.get("built"), "label": label or n,
                         "seconds": sc.get("seconds")}       # gameprogress: a recent duration per pack for the per-game ETA
             if n in getattr(self.conv, "NO_PREBUILD", ()):
-                packs[n]["ondemand"] = True       # never queued by the background prebuild / "build all": only built when the world asks (GUI: not part of "all ready")
+                packs[n]["ondemand"] = True       # Bestandsschutz: status field kept byte-identical for old worlds / the compat replay; the packs are now prebuilt LAST (prebuild_order) too
         return packs
 
     def _refresh_loop(self):
@@ -1059,6 +1074,8 @@ class Manager:
             env.pop(self.fl.env, None)
         env["PYTHONUTF8"] = "1"
         env.update(self.child_env)
+        policy = buildsched.SCHED.env
+        env["GSVR_CONVERT_SPEED"] = policy.speed() if policy is not None and policy.speed is not None else "default"
         return env
 
     @staticmethod
@@ -1159,12 +1176,14 @@ class Manager:
         result, err, cancelled = None, None, False
         try:
             os.makedirs(self.rose_dir, exist_ok=True)
+            source = cacheguard.fingerprint(install)
             if self.isolate:
                 res = self._build_child(cur, install, out)
             else:
                 res = self.conv.build(name, install, out, progress=lambda s, f: self._progress(cur, s, f),
                                       cancel=cur["cancel"].is_set)
             size = self.fl.mod.validate(out)
+            cacheguard.protect(out, source)
             secs = round(time.monotonic() - cur["t0"], 1)
             write_sidecar(self.rose_dir, name, **self._fk, data={"conv": conv_version(self.conv, name), "install": fp, "bytes": size,
                                                 "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),

@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, 'rose_conv'))
+import ro_warpcap as wc  # noqa: E402
 from ro_conv import api, dungeons, maps2, maps3, maps3_data, mobsets, towns  # noqa: E402
 
 ED = os.path.join(ROOT, 'unity', 'Assets', 'GoldSrcVR', 'Editor')
@@ -53,8 +54,8 @@ class Table(unittest.TestCase):
         self.assertEqual(maps3.MAPS3_BASE, len(towns.NAMES) + 4 + 12 + 7 + len(maps2.NAMES))               # 27 + 4 + 12 + 7 + 12 == 62
         self.assertEqual(tuple(api.MAP_ORDER[maps3.MAPS3_BASE:maps3.MAPS3_BASE + 13]), maps3.NAMES)
         self.assertEqual([maps3.world_id(m) for m in maps3.NAMES], list(range(62, 75)))
-        self.assertLessEqual(len(api.MAP_ORDER), towns.MAX_MAPS)
-        self.assertEqual(len(api.MAP_ORDER), 110)                                         # w54: + the 12 maps of the maps4a lane (ids 75..86) + the 11 maps4b maps (87..97)
+        self.assertLessEqual(len(api.LEGACY_MAP_ORDER), towns.MAX_MAPS)                   # ids above 254 are extended (docs/ro_map_limit.md)
+        self.assertEqual(len(api.LEGACY_MAP_ORDER), 110)                                  # w54: + the 12 maps of the maps4a lane (ids 75..86) + the 11 maps4b maps (87..97)
         for n in maps3.NAMES:
             self.assertRegex(n, r'^[a-z0-9_]{1,32}$')
             self.assertIn(maps3.AREA[n], maps3.AREAS)
@@ -166,7 +167,7 @@ class Warps(unittest.TestCase):
         n = 0
         for f in ('ro_warps.txt', 'ro_culvert_warps.txt', 'ro_dungeon_warps.txt', 'ro_jobmap_warps.txt', 'ro_maps2_warps.txt', 'ro_maps3_warps.txt'):
             n += len([ln for ln in rd(ED, f).splitlines() if ln.strip() and not ln.startswith('#')])
-        self.assertLessEqual(n, 512)                                                     # GsvrRoMaps.MaxWarps
+        self.assertLessEqual(n, wc.max_warps())                                          # GsvrRoMaps.MaxWarps, read from the source
         self.assertEqual(n, 492)
 
     def test_chains_are_real_hops(self):
@@ -180,7 +181,7 @@ class Builder(unittest.TestCase):
     def test_builder_tables(self):
         src = rd(ED, 'GsvrSceneBuilder.Ragnarok.cs')
         names = builder_list(src, 'RoMapNames', True)
-        self.assertEqual(names, list(api.MAP_ORDER))
+        self.assertEqual(names, list(api.LEGACY_MAP_ORDER))                                # the static table keeps every legacy id; wave A appends the rest at build time
         b = maps3.MAPS3_BASE
         self.assertIn('RoMaps3Base = %d' % b, src)
         self.assertEqual(builder_list(src, 'RoMapLabels', True)[b:b + len(maps3.NAMES)], [maps3.LABEL[m] for m in maps3.NAMES])

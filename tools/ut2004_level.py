@@ -140,8 +140,13 @@ def read_terrain(inst, p):
         w, h = t["w"], t["h"]
         hm = struct.unpack("<%dH" % (w * h), t["mips"][0][2][:w * h * 2])
         layers = []
-        for k in sorted((d.get("Layers") or {})):
-            s = p.sprops(d["Layers"][k])
+        # Layers is one TerrainLayer struct in some maps (raw bytes, e.g. DM-1on1-Irondust) and an indexed property dict
+        # {index: struct bytes} in others (DM-Antalus). Indexing the raw bytes raised IndexError on the first layer count.
+        raw_layers = d.get("Layers") or {}
+        if isinstance(raw_layers, (bytes, bytearray)):
+            raw_layers = {0: raw_layers}
+        for k in sorted(raw_layers):
+            s = p.sprops(raw_layers[k])
             tr = s.get("Texture")
             if not isinstance(tr, tuple) or not tr[1]:
                 continue

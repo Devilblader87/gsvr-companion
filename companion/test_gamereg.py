@@ -89,6 +89,7 @@ def make_install(root):
     index["plugdemo"] = {"game_root": "/x", "maps": {"mp_map%02d" % i: {} for i in range(25)}}
     index["nfsu2"] = {"game_root": "/x", "cars": ["car%02d" % i for i in range(29, 57)] + list(nfsu2.GARAGE_CARS), "rooms": list(nfsu2.ROOMS),
                       "tracks": ["a%04d" % (4000 + i) for i in range(105)]}
+    index["nfsu2"]["car_classes"] = {c: {"vehicle_class": "player", "tuning": True} for c in index["nfsu2"]["cars"]}   # fresh capability index: every car buildable
     index["unity"] = {"game_root": os.path.join(root, "cloverpit_Data"), "maps": {}, "games": sorted(UNITY_LEVELS),
                       "roots": {g: os.path.join(root, g + "_Data") for g in UNITY_LEVELS}}
     with patch.object(unitygame, "_unitypy", return_value=SettingsLoader()):
@@ -208,6 +209,24 @@ class Universal(unittest.TestCase):
     def views(self, st, memory=None):
         return {v["id"]: v for v in gamereg.view(st, None, memory or {}, True)}
 
+    # ---- every registry game with an install has background work, or the registry says why not
+    def test_every_installed_game_has_background_work_or_is_flagged(self):
+        jobs = self.fx.plan(("valve",))
+        by_game = {j.game for j in jobs if not j.external}
+        for g in gamereg.games():
+            self.assertIn(g.preconvert, (gamereg.PRECONVERT_PLAN, gamereg.PRECONVERT_MANAGER,
+                                         gamereg.PRECONVERT_UNCONVERTIBLE), g.id)
+            if g.preconvert == gamereg.PRECONVERT_MANAGER:
+                self.assertIn(g.id, ("rose", "ro"), g.id)              # rosebuild.py prebuilds every pack on detection
+                self.assertNotIn(g.id, by_game, "%s is duplicated by plan()" % g.id)
+                self.assertFalse(g.on_demand, g.id)
+            elif g.preconvert == gamereg.PRECONVERT_UNCONVERTIBLE:
+                self.assertTrue(g.preconvert_reason, g.id)
+                self.assertNotIn(g.id, by_game, g.id)
+            else:
+                self.assertIn(g.id, by_game, "%s has an install but no background job" % g.id)
+                self.assertFalse(g.on_demand, "%s stays on request" % g.id)
+
     # ---- every registry game has a fixture, appears in all three tabs
     def test_every_game_in_every_tab(self):
         st = self.fx.status()
@@ -276,6 +295,9 @@ class Universal(unittest.TestCase):
         self.assertEqual(self.views(paused)["hl"]["state"], "paused")
         waiting = self.fx.status(holds={"ro": "world", "nfsu2": "play"})
         self.assertEqual(self.views(waiting)["ro"]["state"], "waiting_world")
+        self.assertEqual(self.views(waiting)["ro"]["hold"], "world")              # the row carries the reason ...
+        self.assertNotEqual(gui.game_state_text(self.views(waiting)["ro"]), i18n.tr("gr.state.waiting_world"))  # ... and the GUI says it
+        self.assertEqual(self.views(waiting)["nfsu2"]["hold"], "play")
         disk = self.fx.status(holds={"ro": "disk"})
         self.assertEqual(self.views(disk)["ro"]["state"], "disk_low")
         job = {"kind": "map", "mod": "valve", "name": "c0a0", "pct": 40, "eta_s": 20}
@@ -316,7 +338,7 @@ class Universal(unittest.TestCase):
         st = self.fx.status()
         st.update(map="cstrike/de_dust2", state="ready", size=10, models={"mod": "unity.cloverpit.main", "state": "ready", "size": 5})
         gamereg.note_requests(mem, st, 1.0)
-        self.assertEqual(set(mem), {"cs", "unity.cloverpit"})
+        self.assertEqual(set(mem) - {"_requests"}, {"cs", "unity.cloverpit"})
         self.assertEqual(mem["cs"]["label"], "gr.item.map")
         self.assertEqual(mem["unity.cloverpit"]["label"], "gr.item.scene")
 

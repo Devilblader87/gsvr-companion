@@ -25,6 +25,9 @@ tools/modelpack_rev.json) plus the old key tails; while the mod's version is sti
 same mod + input hash is validated and renamed to the new key instead of rebuilding. After the first bump of that mod's
 PACK_REV nothing is adopted any more.
 """
+
+import cacheguard
+from cacheguard import open_cache as open
 import hashlib, os, re, shlex, struct, subprocess, sys, time
 
 import buildprog, plugins, runtime, steam
@@ -41,7 +44,7 @@ HEADER = 64          # v1 header; v2 = 80 (4 more counts: players Q, player anim
 def validate_models(path):
     """GSM1 sanity check (same arithmetic as GsvrModelLoader.cs) → size. Raises RuntimeError with the reason."""
     try:
-        size = os.path.getsize(path)
+        size = cacheguard.size(path)
         with open(path, "rb") as fh:
             head = fh.read(80)
     except OSError as e:
@@ -182,6 +185,7 @@ class ModelBuilder:
             out[1:1] = ["-X", "utf8"]
         return out
 
+    @cacheguard.protected_build
     def build(self, cache_dir, mod, game_root, log=print):
         t0 = time.monotonic()
         os.makedirs(cache_dir, exist_ok=True)
@@ -219,7 +223,7 @@ class ModelBuilder:
         if r.returncode != 0:
             tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
             raise RuntimeError(f"model converter exit {r.returncode}: {tail[0][:200]}")
-        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        if not os.path.isfile(tmp) or cacheguard.size(tmp) == 0:
             raise RuntimeError("model converter produced no output")
         try:
             size = validate_models(tmp)
@@ -314,6 +318,11 @@ def run_job(state, mconv, job, log, cancel=None, build_id=None):
             state.seq += 1
     try:
         mod = (mod or "").lower()
+        import loadpkg
+        if loadpkg.is_bundle(mod):              # load package: models=<mod>.bundle.<name> -> the companion expands it into one box (manifest = part 0)
+            r = loadpkg.run_bundle(state, mod, req, log, _notify)
+            _gp_failure(state, mod, None)
+            return r
         if "," in mod:                          # nfsu2 box (models=a,b,c): one download with several packs (nfsu2.build_batch, GSB1 head in nfsu2.box_head)
             return run_box(state, mconv, mod, req, log)
         if not steam.SAFE_NAME.match(mod.split("@", 1)[0]):          # "@v2" = the companion's internal pack-format suffix (unity.<game>.<scene>@v2)
@@ -356,7 +365,7 @@ def run_job(state, mconv, job, log, cancel=None, build_id=None):
         return r
     except buildprog.Cancelled:
         with state.lock:
-            if state.models.get("req") == req and state.models.get("state") == "building":
+            if (state.models.get("mod"), state.models.get("req")) == (mod, req) and state.models.get("state") == "building":
                 state.models.update(state="idle", error=None)      # nobody got this warm pack; a live request owns the slot next
                 state.seq += 1
         log(f"models: warm {mod} aborted: a live request goes first")
@@ -396,8 +405,8 @@ def run_box(state, mconv, mod, req, log):
     """models=nfsu2.car.x,tune.x,...: raises RuntimeError like a single build (run_job turns it into the error slot)."""
     import nfsu2
     base = mod.split(".", 1)[0]
-    if base != nfsu2.MOD or not hasattr(mconv, "build_batch"):
-        raise RuntimeError("batch requests are for nfsu2 packs only")
+    if base not in (nfsu2.MOD, "gtavc") or not hasattr(mconv, "build_batch"):
+        raise RuntimeError("batch requests are for nfsu2 / gtavc packs only")
     with state.lock:
         entry = state.index.get(base)
         own = state.ownership.get(base)
@@ -407,7 +416,7 @@ def run_box(state, mconv, mod, req, log):
     head = nfsu2.box_head(req, r["sizes"])
     with state.lock:
         state.models.update(state="ready", mod=mod[:64], size=r["size"] + len(head), key=r["key"], path=None, seconds=r["seconds"],
-                            _parts=r["parts"], _head=head, box=len(r["parts"]))
+                            _parts=r["parts"], _head=head, box=len(r["parts"]), box_errors=list(r.get("errors") or []))
         state.seq += 1
         _notify(state)
     log(f"models: ready box {len(r['parts'])} packs {r['size']} bytes ({'all cached' if r['cached'] else 'built'} in {r['seconds']} s): " + ",".join(r["specs"]))

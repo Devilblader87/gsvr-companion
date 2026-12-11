@@ -287,6 +287,9 @@ def resolve_material(inst, pkg, idx, _depth=0, _mat=None, key=None):
         pick = second if op == 1 and second else (first or second)
         if pick:
             resolve_material(inst, P, pick, _depth + 1, m)
+        other = (first if pick == second else second) if first and second else 0
+        if other and m.tex is None:                  # ut2004pack-12: Material1 is an env map / constant colour (no texture) -> the other operand carries the texture (Shock core, Link glass fx)
+            resolve_material(inst, P, other, _depth + 1, m)
         m.notes.append("combiner")
         return m
     if cls == "FinalBlend":
