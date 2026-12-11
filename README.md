@@ -87,7 +87,7 @@ Test builds for new games (right now Need for Speed Underground 2 and Unreal Tou
 
 **Deutsch:** Testversionen für neue Spiele (derzeit Need for Speed Underground 2 und Unreal Tournament 2004) erscheinen ab 0.9.67-beta.1 als Vorabversionen mit dem Tag `beta/<Version>`. Du bekommst sie, indem du einmal `GSVR-Setup-beta.exe` aus der neuesten Beta-Version installierst (startet im Beta-Kanal) oder in einem Companion ab 0.9.67 **Einstellungen -> Update-Kanal -> Beta** wählst (erweiterte Ansicht); der Companion aktualisiert sich dann selbst auf die neueste Testversion. **Stabil** bleibt der Standard und bekommt nur reguläre Versionen. Beta-Versionen können unfertig sein; du kannst jederzeit zurück auf Stabil wechseln (die installierte Version bleibt, bis eine neuere stabile Version erscheint).
 
-Latest beta: **0.9.67-beta.25** (testers first, the public pre-release follows) - faster loading with ready-made start bundles, own Half-Life / Counter-Strike / UT2004 maps and mods listed with a per-map report, the original Need for Speed Underground 2 menus, steering wheel support over VRChat OSC (off by default, Settings), GTA Vice City side job rules and fixes, a faster and more robust converter, and fixes (UT2004 map crash, a failing pack is no longer retried every 30 minutes). Everything new is opt-in for worlds.
+Latest beta: **0.9.67-beta.26** - sharper Need for Speed Underground 2 city textures (shared texture atlas), Lethal Company and other Unity conversions about 4 times faster, and an optional Rust audio path (`GSVR_RUST_PCM=1`, off by default); native helper sources are in `tools/native`. Includes everything of beta.25. Everything new is opt-in for worlds. See the [changelog](CHANGELOG.md).
 
 ## Save backup / import (experimental)
 

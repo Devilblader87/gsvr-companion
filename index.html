@@ -45,27 +45,21 @@
   </div>
 
   <div class="card">
-    <b>What&rsquo;s new in beta.25</b> <small class="muted">(beta channel, testers first)</small>
+    <b>What&rsquo;s new in beta.26</b> <small class="muted">(beta channel; includes everything of beta.25)</small>
     <ul>
-      <li>Faster loading: worlds can ask for ready-made start bundles, so joining a world needs far fewer round trips.</li>
-      <li>Own Half-Life / Counter-Strike / Unreal Tournament 2004 maps and mods are listed with a per-map report of what can be offered.</li>
-      <li>Need for Speed Underground 2: the original menus from your own install, and the original brake values of each car.</li>
-      <li>Steering wheel support: the companion can send a wheel (steering, pedals, paddles) to VRChat over OSC while you sit in the driver seat of a supported world. Off by default, Settings.</li>
-      <li>GTA Vice City: structured rules for the taxi, paramedic, firefighter and vigilante jobs from your own install, plus fixes for map tiles.</li>
-      <li>Faster, more robust converter: updates that are proven identical keep your existing packs; a pack that fails twice is no longer retried every 30 minutes; fix for an Unreal Tournament 2004 map crash.</li>
+      <li>Need for Speed Underground 2: sharper city textures. The city tiles share one big texture atlas that is built once; requests without the new token get exactly the old answers.</li>
+      <li>Faster Unity conversion (Lethal Company and others): about 4 times faster (shaders read once per level, faster audio mix, cached textures); the packs are byte-identical.</li>
+      <li>Optional Rust audio path (<code>GSVR_RUST_PCM=1</code>, off by default): the same audio mix as a small native library, identical output. The sources of the native helpers are in <a href="https://github.com/Devilblader87/gsvr-companion/tree/beta/tools/native">tools/native</a>.</li>
       <li>Beta only.</li>
     </ul>
     <details><summary>Deutsch</summary><ul>
-      <li>Schnelleres Laden: Welten können fertige Startpakete anfordern, das Betreten einer Welt braucht deutlich weniger Anfragen.</li>
-      <li>Eigene Half-Life- / Counter-Strike- / Unreal-Tournament-2004-Maps und -Mods werden mit einem Bericht pro Map aufgelistet.</li>
-      <li>Need for Speed Underground 2: die originalen Menüs aus deiner eigenen Installation und die originalen Bremswerte jedes Autos.</li>
-      <li>Lenkrad-Unterstützung: Der Companion kann ein Lenkrad (Lenkung, Pedale, Schaltwippen) per OSC an VRChat senden, solange du in einer unterstützten Welt auf dem Fahrersitz sitzt. Standardmäßig aus, Einstellungen.</li>
-      <li>GTA Vice City: strukturierte Regeln für Taxi, Sanitäter, Feuerwehr und Bürgerwehr aus deiner eigenen Installation sowie Korrekturen an Kartenkacheln.</li>
-      <li>Schnellerer, robusterer Converter: nachweislich identische Updates behalten deine vorhandenen Pakete; ein Paket, das zweimal scheitert, wird nicht mehr alle 30 Minuten neu versucht; Absturz einer Unreal-Tournament-2004-Map behoben.</li>
+      <li>Need for Speed Underground 2: schärfere Stadt-Texturen. Die Stadt-Kacheln teilen sich einen großen Textur-Atlas, der einmal gebaut wird; Anfragen ohne das neue Token bekommen genau die alten Antworten.</li>
+      <li>Schnellere Unity-Konvertierung (Lethal Company und andere): etwa 4-mal schneller (Shader einmal pro Level gelesen, schnellerer Audio-Mix, zwischengespeicherte Texturen); die Pakete sind byte-identisch.</li>
+      <li>Optionaler Rust-Audio-Pfad (<code>GSVR_RUST_PCM=1</code>, standardmäßig aus): derselbe Audio-Mix als kleine native Bibliothek, identisches Ergebnis. Die Quellen der nativen Helfer liegen in <a href="https://github.com/Devilblader87/gsvr-companion/tree/beta/tools/native">tools/native</a>.</li>
       <li>Nur Beta.</li>
     </ul></details>
     <details><summary>日本語</summary><ul>
-      <li>ベータ25：スタートバンドルで読み込みが高速化、自分のマップ／MODの一覧表示、NFSU2の原作メニュー、OSC経由のステアリングホイール対応（初期設定はオフ）、GTA Vice Cityのサイドジョブとタイル修正、コンバーターの改善。ベータ版のみ。</li>
+      <li>ベータ26：NFSU2のシティテクスチャが鮮明に（共有アトラス）、Unity変換（Lethal Companyなど）が約4倍高速、任意のRustオーディオパス（<code>GSVR_RUST_PCM=1</code>、初期設定はオフ）。ネイティブヘルパーのソースは tools/native にあります。ベータ版のみ。</li>
     </ul></details>
   </div>
 
