@@ -2,6 +2,13 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.26 (beta channel test build)
+
+- Need for Speed Underground 2: shared city texture atlas. Worlds can ask for one atlas per city region (built once, about 80 MB) and for city tiles that point into it, so the city is sharper and the tiles build faster. Requests without the new token get exactly the old answers.
+- Faster Unity conversion (Lethal Company and others): shaders are read once per level, the audio mix uses numpy and compressed material textures are cached between levels. Lethal Company levels 1-3 in a row: about 4 times faster; packs are byte-identical.
+- Optional Rust audio kernel (`GSVR_RUST_PCM=1`, off by default): the same audio mix as a small native library; output identical. Sources of the native helpers: `tools/native`.
+- Includes everything of beta.22 to beta.25 (ready-made start bundles, own Half-Life / Counter-Strike / UT2004 maps and mods, steering wheel support over OSC, GTA Vice City side jobs, a faster and more robust converter, fixes).
+
 ## 0.9.67-beta.21 (beta channel test build)
 
 - Local-only: listens on 127.0.0.1 only, checks the Host header, no export of converted packs; building checks that your own install is present. Personal-use notice (EN/DE/JA).
