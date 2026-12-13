@@ -428,6 +428,31 @@ class Builds(Base):
         self.mk()
         self.assertEqual(os.listdir(self.rdir), [])
 
+    def test_unavailable_content_not_prebuilt_one_log_line(self):
+        """Wave B without its data (conv.unavailable): no background prebuild / warm-up / retry; a live request answers as before
+        (build error) but the log carries one plain line per pack (no started/failed lines, no developer instructions)."""
+        stub.FAIL = {A}
+        stub.unavailable = lambda n: n == A
+        self.addCleanup(lambda: delattr(stub, "unavailable"))
+        self.m.set_install(self.inst, prebuild=True)
+        self.assertTrue(self.m.wait_idle(20))
+        self.assertNotIn(A, [c for c in stub.CALLS])
+        self.assertNotIn("background prebuild: " + A, "\n".join(self.logs))
+        self.assertNotIn(A, self.m.queue)
+        self.assertEqual(self.m.build_all(force=True) and A in self.m.queue, False)
+        self.assertTrue(self.m.wait_idle(20))
+        self.assertFalse(any(c == A or (isinstance(c, (tuple, list)) and A in c) for c in stub.CALLS))
+        for _ in range(3):
+            self.m.request(A)
+            self.assertTrue(self.m.wait_idle(20))
+        u = self.last(A)
+        self.assertEqual(u["state"], "error")
+        self.assertIn(f"ROSE build of {A} failed: stub failure", u["error"])    # answer unchanged
+        lg = "\n".join(self.logs)
+        self.assertEqual(lg.count(f"[rose] {A}: Wave B content not installed, skipped"), 1)
+        self.assertNotIn(f"build {A} started", lg)
+        self.assertNotIn(f"build {A} failed", lg)
+
     def test_build_error(self):
         stub.FAIL = {A}
         self.m.set_install(self.inst, prebuild=False)

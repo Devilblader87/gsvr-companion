@@ -68,6 +68,11 @@ def prune(cache_dir, log=print, apply=True, files=None):
                 os.remove(os.path.join(cache_dir, name))
             except OSError:
                 continue
+            if name.endswith(".bin"):
+                try:
+                    os.remove(os.path.join(cache_dir, name[:-4] + ".deps.json"))
+                except OSError:
+                    pass
         n += 1
         freed += size
     if n:

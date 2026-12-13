@@ -233,6 +233,11 @@ RULES = {
     'rating_curve': [[s, 500 * s] for s in range(11)],
     'package_discount_pct': 90, 'package_discount_megalow_pct': 80, 'megalow_shop': 'CC_MEGALOW',   # FUN_005415e0
     'debug_start_cash': 1000000,   # FUN_00551320 (debug flag only, not the career start)
+    # NEW CAREER start state (docs/career.md 1d): FUN_00532830 (career reset, called by the new-game ctor FUN_005346f0 and the save loader FUN_005344d0) sets
+    # cash (+0x7134) = FUN_00576090() = DAT_0086512c + DAT_00865130, two .bss words that only the cheat-code table (FUN_005760a0 via FUN_00579cb0 / FUN_0057b8b0) ever
+    # writes (+200 / +1000); on a normal start both are 0, so the career starts with NO cash, stage 0 (+0x7af8 = 0), no won events, no sponsor signed. No car is granted
+    # in code: FUN_00516500 builds the garage / lot list from every car record with +0x844 == 0 (all career cars; the career then hides the ones whose unlock event is not won).
+    'start_cash': 0, 'start_stage': 0, 'cheat_cash': [200, 1000],
 }
 
 
@@ -428,6 +433,24 @@ def exe_rules(exe):
     cd = struct.unpack('<170i', rd(0x802960, 680))
     return {'stage_targets': st, 'rating_curve': rc, 'carslot_db_ok': cd == CARSLOT_DB,
             'ok': st == RULES['stage_targets'] and rc == RULES['rating_curve'] and cd == CARSLOT_DB}
+
+
+def exe_start(exe):
+    """verifies the start-state evidence in the owner's SPEED2.EXE (build Feb 9 2005): FUN_00576090 = DAT_0086512c + DAT_00865130, the only writers are the two cheat
+    constants 200 / 1000 (FUN_005760a0), the career reset FUN_00532830 stores the sum into +0x7134 right after calling it -> {ok, cheat_cash}."""
+    rd = _pe_reader(exe)
+    sum_fn = rd(0x576090, 14) == bytes.fromhex('a12c5186008b0d3051860003c1c3')
+    c1 = struct.unpack_from('<I', rd(0x5760BC, 10), 6)[0]; c2 = struct.unpack_from('<I', rd(0x5760F0, 10), 6)[0]
+    reset = rd(0x532908, 1) == b'\xe8' and rd(0x53290d, 2) == b'\x89\x86' and struct.unpack('<I', rd(0x53290f, 4))[0] == 0x7134
+    return {'ok': bool(sum_fn and reset and [c2, c1] == RULES['cheat_cash']), 'cheat_cash': [c2, c1]}
+
+
+def start_state(car_names_list, car_unlocks):
+    """new-career start (docs/career.md 1d): {cash, stage, free_cars}. free_cars = the career cars that have no unlock event (car_unlocks rows with event None are
+    never locked, and cars without a 0x34A1F row are free): the 8 tuner cars the lot offers from the first minute."""
+    locked = {u['car'] for u in car_unlocks if u['event']}
+    cars = [n for n in car_names_list[:31] if n not in locked]
+    return {'cash': RULES['start_cash'], 'stage': RULES['start_stage'], 'free_cars': cars}
 
 
 def perf_part_names(exe):

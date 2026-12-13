@@ -934,7 +934,7 @@ class State:
                     self.models_warm_job = job                      # never overwrites a pending live job
                 else:
                     self.models_job = job
-                    self.models_flags = {"mphy": 2 if str(cmd.get("mphy", "")) == "2" else str(cmd.get("mphy", "")) == "1", "vphy": str(cmd.get("vphy", "")) == "1", "catlas": str(cmd.get("catlas", "")) == "1"}        # nfsu2pack-16 negotiation (nfsu2.REQUEST): only this live job's builds may carry the MPHY section; catlas=1 (city tiles): geometry only, rectangles into the shared city atlas (nfsu2.catlas.<r>)
+                    self.models_flags = {"mphy": 2 if str(cmd.get("mphy", "")) == "2" else str(cmd.get("mphy", "")) == "1", "vphy": str(cmd.get("vphy", "")) == "1", "catlas": str(cmd.get("catlas", "")) == "1", "wc": str(cmd.get("wc", "")) == "1"}        # nfsu2pack-16 negotiation (nfsu2.REQUEST): only this live job's builds may carry the MPHY section; catlas=1 (city tiles): geometry only, rectangles into the shared city atlas (nfsu2.catlas.<r>)
                     if self.models_flags.get("catlas"):
                         self.tileprebuild.catlas = True                    # a world that negotiates the shared atlas: the background tile prebuild builds that variant (+ the atlas) from now on
                     if self.models_warm_cancel is not None and self.models_warm_mod != job[0]:   # a warm build of ANOTHER pack runs: the live request must not wait behind it

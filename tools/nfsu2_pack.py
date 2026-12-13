@@ -77,6 +77,11 @@ Progress: '@plan' / '@progress <stage> <done> <total>' lines (same protocol as t
        (0 stock, 1..3 upgrade level), u8 flags (bit 0 = the stock option, bit 1 = pulsing neon), u8 inch (rim size), i32 meshA, i32 meshB (indices into MESH,
        -1 = none; rim: A = left hand wheel, B = right hand wheel, both hub-local like the car pack's role 2; spoiler: A), u8 r, g, b, 0 (neon colour / 0),
        f32 0, 0}. Meshes use role 0 (spoiler) / 2 (rim), tag = cat << 16 | option << 1 | side; a loader without kind 4 never asks for this pack.
+       cat 4 body kit (spec nfsu2.tunek / tunep only): meshA = body, meshB = decals, i32 at +40 = glass mesh or -1. Spec nfsu2.tunep.<car> only: the kit bodies carry
+       NO hood / headlights / tail lights / widebody set, and the cats 5 hood, 6 headlight (left + right in one mesh), 7 tail light, 8 widebody (BODY + doors +
+       panels + sills), 9 BASE (exactly one record: the stock body without those parts) follow, each with a STOCK record first (flag 1, the KIT00 part set), i32 +40 =
+       glass mesh or -1, meshB -1, u8 at +27 = the shop category (tools/career.category_of: hood 11 / 34 (group 5, two-piece hood) / 75 carbon, 15, 14, 22). level = part
+       byte >> 5 (0..4). Carbon hoods share the mesh of the plain hood of the same name (the carbon texture is not in the car atlas).
  TMNT  tune pack only: f32 x 8: [0..2] spoiler mount (Unity, car-model local, the origin of the car pack's body), [3] the car's stock tyre radius (m),
        [4..7] 0 (HEURISTIC mount: rear edge of the body, top of the trunk lid there; the game's per-car attach points are not decoded yet)
  PHYS  car only, f32 x PHYS_COUNT (indices P_* below; values from GLOBALB.BUN chunk 0x34600, docs/formats.md)
@@ -92,7 +97,7 @@ import array, hashlib, json, math, os, struct, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ug2geom, tpk, dxt, globalb_dump, carparts, trackdata, scenery, paints, nfsu2_race, tuning, cartex, vinyls, nfsu2_physics, shared_atlas    # noqa: E402
 
-VERSION = "nfsu2pack-18"       # 18: original traffic bodies/tyres, capability index and exit-3 skips; player bytes unchanged. 17: negotiated MPHY v2 Drift curves (--mphy-v2); v1 and plain packs unchanged. 16: car packs carry the additive MPHY section (per-race-type handling adjustments extracted from the player's own SPEED2.EXE, nfsu2-mode-physics; no change to any existing section); 15: room: the rims (PLATFORMBASE) of the unused DISC02 / DISC03 are not emitted (stray collidable pedestals beside the turntable); 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
+VERSION = "nfsu2pack-18"       # (nfsu2.tunek.<car> = tune pack with body kits is a NEW spec, nfsu2.tune.<car> and every other pack unchanged byte for byte: no version bump) 18: original traffic bodies/tyres, capability index and exit-3 skips; player bytes unchanged. 17: negotiated MPHY v2 Drift curves (--mphy-v2); v1 and plain packs unchanged. 16: car packs carry the additive MPHY section (per-race-type handling adjustments extracted from the player's own SPEED2.EXE, nfsu2-mode-physics; no change to any existing section); 15: room: the rims (PLATFORMBASE) of the unused DISC02 / DISC03 are not emitted (stray collidable pedestals beside the turntable); 14: PAN additive cards + XO_VISTA beams not emitted (nfs-city-track-dup); 13: panorama glow cards dropped (PAN_GLOW_EDGE), MIRROR dark (nfsu2-int10-vis); vinyls baked into the skin overlay; GSN1 header rev unchanged
 PACK_REV = 1
 MAX_PACK = 100 * 1024 * 1024
 KIND_CAR, KIND_ROOM, KIND_TRACK, KIND_TUNE = 1, 2, 3, 4
@@ -784,6 +789,22 @@ def ride_lift(body_parts_, mounts):
     return max(0.0, sum(m['radius'] - m['pos'][2] for m in mounts) / len(mounts))
 
 
+def car_surface(car, body, wheel_items, tx, lmats):
+    keys = car_texture_keys(body + [(q, r) for q, r in wheel_items if q is not None], tx)
+    texs, cut = {}, set()
+    for k in sorted(keys, key=str):
+        try: texs[k] = tx.rgba(k)
+        except Exception:          # noqa: BLE001 - an undecodable texture is drawn untextured
+            continue
+        if tx.cutout(k): cut.add(k)
+    catl, rects = None, {}
+    if texs:
+        W, H, levels, rects = pack_atlas(texs, CAR_ATLAS_PX, mips=CAR_MIPS, big={cartex.SKIN: CAR_SKIN_PX}, max_w=2048, max_h=2048)
+        catl = (W, H, levels)
+    tc = {'tex': tx, 'rects': rects, 'cut': cut, 'mats': lmats}
+    return catl, tc, texs
+
+
 def build_car(root, cid, paint=(200, 20, 30), vinyl=None, mphy=False):
     car = cid.upper()
     items, _m = carparts.build(root, car, paint)
@@ -818,18 +839,7 @@ def build_car(root, cid, paint=(200, 20, 30), vinyl=None, mphy=False):
     pl_item = plate_part(root, body, car)
     body = mount_exhaust(body)
     if pl_item is not None: body.append(pl_item)
-    keys = car_texture_keys(body + [(q, r) for q, r in wheel_items if q is not None], tx)
-    texs, cut = {}, set()
-    for k in sorted(keys, key=str):
-        try: texs[k] = tx.rgba(k)
-        except Exception:          # noqa: BLE001 - an undecodable texture is drawn untextured
-            continue
-        if tx.cutout(k): cut.add(k)
-    catl, rects = None, {}
-    if texs:
-        W, H, levels, rects = pack_atlas(texs, CAR_ATLAS_PX, mips=CAR_MIPS, big={cartex.SKIN: CAR_SKIN_PX}, max_w=2048, max_h=2048)
-        catl = (W, H, levels)
-    tc = {'tex': tx, 'rects': rects, 'cut': cut, 'mats': lmats}
+    catl, tc, texs = car_surface(car, body, wheel_items, tx, lmats)
     # opaque + glass of the body
     for want_glass in (False, True):
         g.begin(ROLE_GLASS if want_glass else ROLE_BODY)
@@ -918,7 +928,9 @@ def emit_car_part(g, p, role, paint, want_glass, off, tc=None, decal=False, insi
 
 # ───────────────────────── tune pack (garage options of one car, docs/tuning.md) ─────────────────────────
 TUNE_REC = '<24s4B2i4Bff'          # 48 B
-TC_RIM, TC_SPOILER, TC_NEON = 1, 2, 3
+TC_RIM, TC_SPOILER, TC_NEON, TC_BODYKIT = 1, 2, 3, 4
+TC_HOOD, TC_HEAD, TC_TAIL, TC_WIDE, TC_BASE = 5, 6, 7, 8, 9        # nfsu2.tunep.<car> only (swappable stock parts + the base body without them)
+TC_PARTS = ((TC_HOOD, tuning.S_HOOD), (TC_HEAD, tuning.S_HEAD), (TC_TAIL, tuning.S_TAIL), (TC_WIDE, tuning.S_BODY))
 TUNE_MAX_OPTIONS = 512
 
 
@@ -940,7 +952,7 @@ def spoiler_mount(parts, car):
     return (x, 0.0, top if top is not None else 0.9)
 
 
-def build_tune(root, cid, paint=(200, 20, 30)):
+def build_tune(root, cid, paint=(200, 20, 30), kits=False, swap=False):
     car = cid.upper()
     gb = open(find_dir(root, 'GLOBAL', 'GLOBALB.BUN'), 'rb').read()
     # Reject inapplicable requests before touching shared tuning libraries.
@@ -961,7 +973,7 @@ def build_tune(root, cid, paint=(200, 20, 30)):
     radius = max(abs(wp['bmax'][0]), abs(wp['bmin'][0])) if wp else 0.33
     wc = carparts.wheel_centre(wp)          # carfix: rims sit in the car pack's centred wheel frame (centre on the mount)
     mount = spoiler_mount(parts, car)
-    g = Geo(); recs = []
+    g = Geo(); recs = []; kit_glass = {}
     # rims: per style the size whose outer radius is closest to the car's stock wheel; 2 meshes (left / right hand, hub-local)
     for oi, r in enumerate(cat['rims']):
         lib = libparts[r['brand']]; best = None
@@ -988,9 +1000,93 @@ def build_tune(root, cid, paint=(200, 20, 30)):
             recs.append((s['name'], TC_SPOILER, s['level'], 0, 0, len(g.meshes) - 1, -1, (0, 0, 0)))
     for i, n in enumerate(cat['neon']):
         recs.append((n['name'], TC_NEON, n['level'], (1 if i == 0 else 0) | (2 if n['pulse'] else 0), 0, -1, -1, tuple(n['rgb'])))
+    if kits:        # nfsu2pack-19: only the spec nfsu2.tunek.<car> carries body kits; nfsu2.tune.<car> stays the old pack byte for byte
+        # Full opaque-body replacements preserve the stock car until the tune pack arrives.
+        # Mesh B replaces badges/plate decals, reserved +40 references glass. No guessed kit count.
+        items, mounts = carparts.build(root, car, paint)
+        stock = [(p, r) for p, r in items if r in ('body', 'brake')]
+        lift = ride_lift([], mounts)
+        stock_plate = plate_part(root, stock, car)
+        stock = mount_exhaust(stock)
+        if stock_plate is not None: stock.append(stock_plate)
+        tx = cartex.CarTextures.load(root, car, find_dir, gb)
+        wheels = [(ow['front_wheel'], 'wheel')]
+        if ow['rear_wheel'] is not ow['front_wheel']: wheels.append((ow['rear_wheel'], 'wheel'))
+        _atlas, tc, _textures = car_surface(car, stock, [(p, r) for p, r in wheels if p is not None], tx, cartex.materials(gb))
+        if swap:
+            swh = tuning.swap_hashes(car); swap_set = {h for hs in swh.values() for h in hs}
+        recs.append(('STOCK', TC_BODYKIT, 0, 1, 0, -1, -1, (0, 0, 0)))
+        for oi, kit in enumerate(cat['bodykits']):
+            replacement = tuning.kit_parts(parts, car, kit)
+            if replacement is None or all('_KIT00_' in p['name'] for p in replacement): continue
+            body = [(p, r) for p, r in items if r in ('body', 'brake') and
+                    not (r == 'body' and p['hash'] in {ug2geom.bhash(car + '_KIT00_' + suffix + '_A') for _, suffix in tuning.KIT_SLOTS})]
+            body += [(p, 'body') for p in replacement]
+            plate = plate_part(root, body, car)
+            body = mount_exhaust(body)
+            if plate is not None: body.append(plate)
+            if swap: body = [(p, r) for p, r in body if p.get('hash') not in swap_set]          # tunep: hood / lights / widebody set come from their own records
+            indices = []
+            for side in (0, 1, 2):
+                tag = (TC_BODYKIT << 16) | (oi << 2) | side
+                # Both records live in MESH (role 0). They are assigned explicitly by Tune,
+                # never auto-rendered; keeping them here preserves TUNE mesh indices.
+                g.begin(ROLE_BODY, (0, 0, 0), tag)
+                for p, role in body:
+                    emit_car_part(g, p, role, paint, side == 2, (0, 0, lift if role == 'body' else 0), tc, decal=side == 1)
+                g.end()
+                indices.append(len(g.meshes) - 1 if g.meshes and g.meshes[-1][7] == tag else -1)
+            if indices[0] >= 0:
+                kit_glass[len(recs)] = indices[2]
+                recs.append((kit['name'], TC_BODYKIT, kit['level'], 0, 0, indices[0], indices[1], (0, 0, 0)))
+        if swap:
+            # nfsu2pack tunep: base body without the swappable parts + one record per option of hood / headlights / tail lights / widebody.
+            def emit_set(plist, tag, want_glass):
+                g.begin(ROLE_BODY, (0, 0, 0), tag)
+                for p in plist: emit_car_part(g, p, 'body', paint, want_glass, (0, 0, lift), tc)
+                g.end()
+                return len(g.meshes) - 1 if g.meshes and g.meshes[-1][7] == tag else -1
+            tid = tuning.car_type_ids(db, [r[:0x20].split(b'\0')[0].decode('latin1') for r in globalb_dump.records(gb)])[car]
+            geoh = {p['hash'] for p in parts}; byhash = {p['hash']: p for p in parts}
+            opts = tuning.part_options(db, car, tid, geoh)
+            base = [(p, r) for p, r in stock if p.get('hash') not in swap_set]
+            btag = (TC_BASE << 16)
+            g.begin(ROLE_BODY, (0, 0, 0), btag)
+            for p, role in base: emit_car_part(g, p, role, paint, False, (0, 0, lift if role == 'body' else 0), tc)
+            g.end()
+            bi = len(g.meshes) - 1 if g.meshes and g.meshes[-1][7] == btag else -1
+            if bi >= 0:
+                g.begin(ROLE_BODY, (0, 0, 0), btag | 2)
+                for p, role in base: emit_car_part(g, p, role, paint, True, (0, 0, lift if role == 'body' else 0), tc)
+                g.end()
+                kit_glass[len(recs)] = len(g.meshes) - 1 if g.meshes and g.meshes[-1][7] == btag | 2 else -1
+                recs.append(('BASE', TC_BASE, 0, 0, 0, bi, -1, (0, 0, 0)))
+            for tcat, slot in TC_PARTS:
+                shop0 = tuning.SWAP_CATEGORY[slot][0]
+                stock_set = [p for p, r in items if r == 'body' and p['hash'] in swh[slot]]
+                def add(name, level, flag, shop, plist, oi, cache):
+                    key = tuple(id(p) for p in plist)
+                    if key not in cache:
+                        tag = (tcat << 16) | (oi << 2)
+                        a = emit_set(plist, tag, False)
+                        cache[key] = (a, emit_set(plist, tag | 2, True) if a >= 0 else -1)
+                    a, gl = cache[key]
+                    if a < 0 and not flag: return          # a STOCK record may stay empty (the car has no such stock part)
+                    kit_glass[len(recs)] = gl
+                    recs.append((name, tcat, level, flag, shop, a, -1, (0, 0, 0)))
+                cache = {}
+                if not opts[slot] and not stock_set: continue          # the car has no such slot
+                add('STOCK', 0, 1, shop0, stock_set, 0, cache)
+                for oi, o in enumerate(opts[slot], 1):
+                    add(o['name'], o['level'], 0, o['shop'], [byhash[h] for h in o['hashes']], oi, cache)
     recs = recs[:TUNE_MAX_OPTIONS]
     tb = b''.join(struct.pack(TUNE_REC, n.encode('latin1')[:23], c, lv, fl, inch, ma, mb, rgb[0], rgb[1], rgb[2], 0, 0.0, 0.0)
                   for n, c, lv, fl, inch, ma, mb, rgb in recs)
+    # Category 4 uses the previously reserved +40 word as an i32 glass mesh.
+    tb = bytearray(tb)
+    for i, record in enumerate(recs):
+        if kits and record[1] >= TC_BODYKIT: struct.pack_into('<i', tb, i*48+40, kit_glass.get(i, -1))
+    tb = bytes(tb)
     # carfix4: the spoiler mount was measured on the raw body; the car pack's body rides lift higher over the tyre ground plane
     try:
         rec_t = carparts.phys_record(root, car)
@@ -999,10 +1095,11 @@ def build_tune(root, cid, paint=(200, 20, 30)):
     mu = conv(mount[0], mount[1], mount[2] + lift_t)
     tm = [mu[0], mu[1], mu[2], radius, 0.0, 0.0, 0.0, 0.0]
     name = "%s tuning" % car.title()
-    cnt = {k: sum(1 for r in recs if r[1] == k) for k in (TC_RIM, TC_SPOILER, TC_NEON)}
+    cnt = {k: sum(1 for r in recs if r[1] == k) for k in (TC_RIM, TC_SPOILER, TC_NEON, TC_BODYKIT)}
+    if swap: cnt.update({k: sum(1 for r in recs if r[1] == k) for k in (TC_HOOD, TC_HEAD, TC_TAIL, TC_WIDE, TC_BASE)})
     return {'kind': KIND_TUNE, 'geo': g, 'name': name, 'tune': (tb, len(recs)), 'tmnt': tm,
             'stats': {'tris': len(g.idx) // 3, 'rims': cnt[TC_RIM], 'spoilers': cnt[TC_SPOILER], 'neon': cnt[TC_NEON], 'meshes': len(g.meshes),
-                      'bodykits_catalog': len(cat['bodykits']), 'tyre_radius': round(radius, 3), 'spoiler_mount': [round(v, 3) for v in mount]}}
+                      'bodykits': cnt[TC_BODYKIT], **({'hoods': cnt[TC_HOOD], 'headlights': cnt[TC_HEAD], 'taillights': cnt[TC_TAIL], 'widebody': cnt[TC_WIDE], 'base': cnt[TC_BASE]} if swap else {}), 'bodykits_catalog': len(cat['bodykits']), 'tyre_radius': round(radius, 3), 'spoiler_mount': [round(v, 3) for v in mount]}}
 
 
 # ───────────────────────── textured world geometry (rooms, tracks) ─────────────────────────
@@ -1012,10 +1109,10 @@ ROLE_OF_CLASS = {CL_ADD: ROLE_ADD, CL_BLEND: ROLE_BLEND, CL_SKY: ROLE_SKY}
 PAN_GLOW_EDGE = 600.0     # nfsu2-int10-vis: panorama / vista additive cards with a triangle edge over this (m) are dropped (see emit_world_parts)
 
 
-def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0), classes=None, keymap=None, role_of=None):
+def emit_world_parts(g, parts, texrect, skip_keys, role, origin=(0.0, 0.0, 0.0), recentre=(0.0, 0.0, 0.0), classes=None, keymap=None, role_of=None, tag=0):
     """parts in NFS world space; texrect {key: rect}; one mesh for all parts (role). classes {key: CL_*} (nfsu2pack-2): only the submeshes whose
     class maps to `role` (ROLE_OF_CLASS, others = the opaque role) are emitted, with the class in VFLG. keymap {key: key} swaps textures (sky)."""
-    g.begin(role, origin)
+    g.begin(role, origin, tag)
     for p in parts:
         V = p['verts']; remap = {}
         # nfsu2-int10-vis: the game draws its PAN_* panorama cards (skyline, hills, ocean) and the XO_VISTA_SPOTLIGHT beams camera-centred, far behind
@@ -1500,7 +1597,24 @@ def _ground_cells(quads, cell=8.0):
     return g, big
 
 
-def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
+def _tri_nz(A, B, C):
+    """z component of the unit normal of triangle ABC (1 = flat, 0 = vertical)"""
+    ux, uy, uz = B[0] - A[0], B[1] - A[1], B[2] - A[2]; vx, vy, vz = C[0] - A[0], C[1] - A[1], C[2] - A[2]
+    cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+    n = math.sqrt(cx * cx + cy * cy + cz * cz) or 1e-9
+    return abs(cz) / n
+
+
+def _tri_z(A, B, C, x, y):
+    """height of the plane of triangle ABC at (x, y) (flat fallback for a degenerate xy projection)"""
+    d = (B[1] - C[1]) * (A[0] - C[0]) + (C[0] - B[0]) * (A[1] - C[1])
+    if abs(d) < 1e-9: return (A[2] + B[2] + C[2]) / 3
+    l1 = ((B[1] - C[1]) * (x - C[0]) + (C[0] - B[0]) * (y - C[1])) / d
+    l2 = ((C[1] - A[1]) * (x - C[0]) + (A[0] - C[0]) * (y - C[1])) / d
+    return l1 * A[2] + l2 * B[2] + (1 - l1 - l2) * C[2]
+
+
+def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0, sloped=False):
     """Fill route samples with no 0x34134 ground quad from the rendered road surface (nfsu2-dragfloor).
 
     The drag strips are built from TRN_RDP_DRAG* / TRN_RDP_RUNWAY / TEMP_ROAD solids whose surface exists only as rendered
@@ -1509,6 +1623,8 @@ def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
     that (x, y) and lie within dz of the route height (the surrounding collision / path height), and return them as synthetic
     ground quads.  Ground/road-ish parts only (shader flag 0x40 or ROAD / RUNWAY / TRACK / TEMP / DRAG / FOUNDATION /
     PARKINGLOT / GRASS in the object name), which keeps terrain shells, building roofs and moving props out.
+    sloped (negotiated wc=1, nfsu2-city-fullload): ramps and bridges of the open city are rendered road chops that climb more than 1.2 m per triangle; with
+    sloped=True a triangle is accepted when its normal is within ~40 deg of up and its height is read from its plane at the sample (default off = legacy).
     -> ([(0x11000000, [3 vertices])], number of samples that were missing)."""
     if not keep: return [], 0
     cells, big = _ground_cells(ground_q)
@@ -1520,6 +1636,7 @@ def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
     for i in range(n if closed else n - 1):
         ax, ay, az = pts3[i]; bx, by, bz = pts3[(i + 1) % n]
         L = math.hypot(bx - ax, by - ay); k = max(1, int(round(L)))
+        if sloped and L > 150.0: continue          # a sector route jumps between road pieces: no samples over the jump
         for j in range(k):
             t = j / k; samples.append((ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t))
     missing = [p for p in samples if not has_ground(p[0], p[1])]
@@ -1532,14 +1649,15 @@ def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
         V = w['verts']; idx = w['idx']
         for si, (cnt, _mat, _slot, start) in enumerate(w['subs']):
             flag = w['subflags'][si] if si < len(w['subflags']) else 0
-            if not (flag & 0x40 or any(k in nm for k in ('ROAD', 'RUNWAY', 'TRACK', 'TEMP', 'DRAG', 'TUNNEL', 'UNDERPASS', 'FOUNDATION', 'PARKINGLOT', 'GRASS'))): continue
+            if not (flag & 0x40 or any(k in nm for k in ('ROAD', 'RUNWAY', 'TRACK', 'TEMP', 'DRAG', 'TUNNEL', 'UNDERPASS', 'FOUNDATION', 'PARKINGLOT', 'GRASS') + (('TERRAIN',) if sloped else ()))): continue
             cnt = min(cnt, len(idx) - start)
             for t in range(start, start + cnt - 2, 3):
                 a, b, c = idx[t], idx[t + 1], idx[t + 2]
                 if max(a, b, c) >= len(V): continue
                 A, B, C = V[a], V[b], V[c]
                 zs = (A[2], B[2], C[2])
-                if max(zs) - min(zs) > 1.2: continue
+                if max(zs) - min(zs) > 1.2:
+                    if not sloped or _tri_nz(A, B, C) < 0.75: continue
                 key = (round(A[0], 2), round(A[1], 2), round(A[2], 2), round(B[0], 2), round(B[1], 2), round(B[2], 2),
                        round(C[0], 2), round(C[1], 2), round(C[2], 2))
                 if key in tris: continue
@@ -1553,6 +1671,18 @@ def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
     out = {}; hits = 0
     for x, y, zref in missing:
         found = False
+        if sloped:
+            # wc=1: the route height of a sample with no collision at all is only an interpolation (4-7 m off on the open-city hill roads): take the
+            # rendered road / terrain triangle nearest to it (<= 12 m), one per sample, so stacked decks never both become ground
+            best = None
+            for A, B, C in list(grid.get((int(x // 8), int(y // 8)), ())) + bigt:
+                if not point_in_quad([A, B, C], x, y): continue
+                d = abs(_tri_z(A, B, C, x, y) - zref)
+                if d <= 12.0 and (best is None or d < best[0]): best = (d, (A, B, C))
+            if best is not None:
+                found = True; out.setdefault(best[1], (0x13000000, list(best[1])))
+            hits += found
+            continue
         for A, B, C in list(grid.get((int(x // 8), int(y // 8)), ())) + bigt:
             z = (A[2] + B[2] + C[2]) / 3
             if abs(z - zref) > dz or not point_in_quad([A, B, C], x, y): continue
@@ -1562,6 +1692,20 @@ def synthetic_ground(keep, pts3, closed, ground_q, dz=3.0):
             if key not in out: out[key] = (0x13000000, [A, B, C])
         hits += found
     return list(out.values()), len(missing)
+
+
+def route_gap_m(pts3, closed, ground_q, rect=None, step=1.0):
+    """metres of the route (1 m samples, jumps > 150 m skipped, only samples inside rect when given) with no drivable quad under them (nfsu2-city-fullload report)"""
+    cells, big = _ground_cells(ground_q); n = len(pts3); gap = 0.0
+    for i in range(n if closed else n - 1):
+        ax, ay, _az = pts3[i]; bx, by, _bz = pts3[(i + 1) % n]; L = math.hypot(bx - ax, by - ay)
+        if L > 150.0: continue
+        k = max(1, int(round(L / step)))
+        for j in range(k):
+            t = (j + 0.5) / k; x = ax + (bx - ax) * t; y = ay + (by - ay) * t
+            if rect is not None and not (rect[0] <= x < rect[2] and rect[1] <= y < rect[3]): continue
+            if not any(point_in_quad(q, x, y) for _f, q in list(cells.get((int(x // 8), int(y // 8)), ())) + big): gap += L / k
+    return round(gap, 1)
 
 
 class GroundGrid:
@@ -1708,14 +1852,99 @@ def split_event_walls(quads, ev_ids):
     return base, ev, dropped
 
 
-def collision_tris(quads, ground_for_walls):
+WALLCLIP_REV = 2       # content revision of the deck-clipped walls + sloped synthetic ground (companion cache key suffix -wc<REV>; companion/nfsu2.py WALLCLIP_REV must equal it)
+WALLCLIP = False       # set per build by build(wallclip=...)
+DECK_GAP = 3.0         # nfsu2-city-fullload: ground heights within 8 m of an infinite wall that differ by more than this belong to different decks
+DECK_CHAIN_HOPS = 8    # a wall that sees two decks follows the deck of the nearest wall (along its connected wall chain) that sees only one
+
+
+def _wall_xy(q):
+    xy = []
+    for p in q:
+        if not any(abs(p[0] - a) + abs(p[1] - b) < 1e-3 for a, b in xy): xy.append((p[0], p[1]))
+    return xy
+
+
+def _near_ground(gcell, mx, my):
+    near = []
+    for gx in range(int((mx - 8.0) // 8), int((mx + 8.0) // 8) + 1):
+        for gy in range(int((my - 8.0) // 8), int((my + 8.0) // 8) + 1): near += gcell.get((gx, gy), ())
+    return [p for p in near if (p[0] - mx) ** 2 + (p[1] - my) ** 2 < 64.0]
+
+
+def _deck_clusters(near, a, b):
+    """near = [(x, y, z)] -> [[zmin, zmax, zmean, n, dmin]] sorted by z; clusters split where the sorted heights jump by more than DECK_GAP;
+    dmin = xy distance of the nearest member to the wall segment a-b."""
+    if not near: return []
+    pts = sorted(near, key=lambda p: p[2]); groups = [[pts[0]]]
+    for p in pts[1:]:
+        if p[2] - groups[-1][-1][2] > DECK_GAP: groups.append([p])
+        else: groups[-1].append(p)
+    dx, dy = b[0] - a[0], b[1] - a[1]; L2 = dx * dx + dy * dy or 1e-9
+    out = []
+    for g in groups:
+        d = 1e18
+        for x, y, _z in g:
+            t = max(0.0, min(1.0, ((x - a[0]) * dx + (y - a[1]) * dy) / L2)); d = min(d, math.hypot(a[0] + dx * t - x, a[1] + dy * t - y))
+        zs = [p[2] for p in g]; out.append([min(zs), max(zs), sum(zs) / len(zs), len(g), d])
+    return out
+
+
+def deck_wall_ranges(walls, gcell):
+    """walls = [(a, b)] xy endpoints of the always-solid infinite walls; gcell = 8 m grid of the drivable quad centres.
+    -> [(z0, z1) or None] extrusion range per wall. Same range as the legacy rule (min - 1 .. max + 3 of the ground within 8 m) where only one deck is
+    near; where two decks lie within 8 m (bridge over a street, ramp over a road) the wall is clipped to ITS deck: the deck that the connected
+    chain of walls follows (nearest wall with one deck), else the deck nearest to the wall. The top never reaches the next deck above."""
+    n = len(walls); cl = []
+    for a, b in walls: cl.append(_deck_clusters(_near_ground(gcell, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2), a, b))
+    ends = {}
+    for i, (a, b) in enumerate(walls):
+        for p in (a, b): ends.setdefault((round(p[0] * 20), round(p[1] * 20)), []).append(i)
+    adj = [[] for _ in range(n)]
+    for lst in ends.values():
+        for i in lst:
+            for j in lst:
+                if i != j: adj[i].append(j)
+    out = [None] * n
+    for i in range(n):
+        c = cl[i]
+        if not c: continue
+        pick = 0
+        if len(c) > 1:
+            ref = None; seen = {i}; frontier = [i]
+            for _hop in range(DECK_CHAIN_HOPS):
+                nxt = []
+                for u in frontier:
+                    for v in sorted(adj[u]):
+                        if v in seen: continue
+                        seen.add(v); nxt.append(v)
+                one = [cl[v][0][2] for v in nxt if len(cl[v]) == 1]
+                if one: ref = one[0] if len(one) == 1 else sum(one) / len(one); break
+                frontier = nxt
+                if not frontier: break
+            if ref is not None: pick = min(range(len(c)), key=lambda k: (abs(c[k][2] - ref), c[k][2]))
+            else: pick = min(range(len(c)), key=lambda k: (round(c[k][4], 1), c[k][2]))
+        z0, z1 = c[pick][0] - 1.0, c[pick][1] + 3.0
+        if pick + 1 < len(c): z1 = max(min(z1, c[pick + 1][0] - 0.3), c[pick][1] + 0.5)
+        out[i] = (z0, z1)
+    return out
+
+
+def collision_tris(quads, ground_for_walls, deck_clip=False):
     """-> (ground tris, wall tris) in NFS space. Ground quads -> 2 tris (degenerate skipped); infinite walls (z +-127) are extruded over the height
-    range of the drivable quads within 8 m (min - 1 .. max + 3 m); walls are emitted double sided."""
+    range of the drivable quads within 8 m (min - 1 .. max + 3 m); walls are emitted double sided.
+    deck_clip (nfsu2-city-fullload, negotiated wc=1): the extrusion is clipped to the wall's own deck (deck_wall_ranges) so a wall of the lower deck
+    does not cut through the road above it; default off = byte-identical to the legacy packs."""
     ground, walls = [], []
     gcell = {}                                                # 8 m grid of the drivable quad centres: an infinite wall only looks at its 8 m
     for x, y, z in ground_for_walls:                          # neighbourhood instead of scanning every ground point (same points, same zs)
         gcell.setdefault((int(x // 8), int(y // 8)), []).append((x, y, z))
-    for f, q in quads:
+    dr = {}
+    if deck_clip:
+        inf = [(i, _wall_xy(q)) for i, (f, q) in enumerate(quads) if is_wall(q) and is_infinite(q)]
+        inf = [(i, xy) for i, xy in inf if len(xy) >= 2]
+        for (i, _xy), r in zip(inf, deck_wall_ranges([(xy[0], xy[1]) for _i, xy in inf], gcell)): dr[i] = r
+    for qi, (f, q) in enumerate(quads):
         pts = []
         for p in q:
             if not pts or (abs(p[0] - pts[-1][0]) + abs(p[1] - pts[-1][1]) + abs(p[2] - pts[-1][2])) > 1e-4: pts.append(p)
@@ -1735,6 +1964,7 @@ def collision_tris(quads, ground_for_walls):
             zs = [z for gx, gy, z in near if (gx - mx) ** 2 + (gy - my) ** 2 < 64.0]
             if not zs: continue
             z0, z1 = min(zs) - 1.0, max(zs) + 3.0
+            if deck_clip and dr.get(qi): z0, z1 = dr[qi]
             a, b = xy[0], xy[1]
             A, B, C, D = (a[0], a[1], z0), (b[0], b[1], z0), (b[0], b[1], z1), (a[0], a[1], z1)
         else:
@@ -2199,12 +2429,16 @@ def build_city_atlas(root, reg, out_stats=None):
     return pk
 
 
-def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, origin=None, catlas=False):
+def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, origin=None, catlas=False, sector=None, wallclip=None):
     """route (nfsu2_city tiles): a closed xy walk over the road pieces of a streaming tile replaces the event lap (spec = region letter + any 4 digits,
     no start line / minimap); origin = (x, y, z) NFS world point that becomes Unity (0, 0, 0) so all tiles of the city share one frame.
+    sector (nfsu2.sector.<r><n>, nfsu2-city-fullload): {'rect': (x0, y0, x1, y1) NFS world, 'dist': callable, 'chunk': metres} = a NON-overlapping part of the whole city: only the
+    instances / collision quads whose centre lies in the rect, no respawns / sky / marker, world roles cut into chunk cells (one mesh per cell, tag = cell id,
+    origin = cell centre in Unity metres); needs catlas and route = the road walks of the rect (one walk per connected piece, concatenated).
     catlas (tiles only, negotiated catlas=1): no atlas of its own - the rectangles come from the region's shared city atlas (city_atlas_plan) and the pack carries CAID."""
     reg, ev = spec[0].upper(), spec[1:]
     closed = True; rinfo = None
+    wc = WALLCLIP if wallclip is None else bool(wallclip)      # nfsu2_city imports this file as a second module when it runs as __main__: the flag travels as a parameter
     if REC is not None and route is None: REC.track_ident(reg, ev)
     if route is None: max_px = max(max_px, TRACK_MAX_PX)      # nfsu2pack-10: event tracks take the game's full texture size (city tiles keep their small limit)
     if route is not None: nodes = list(route)
@@ -2233,8 +2467,10 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         cn = [(sum(q[0] for q in sl[4:8]) / 4.0, sum(q[1] for q in sl[4:8]) / 4.0), (sum(q[0] for q in sl[0:4]) / 4.0, sum(q[1] for q in sl[0:4]) / 4.0), (mkg['line'][0], mkg['line'][1])] + list(nodes)
     xs = [a for a, b in cn]; ys = [b for a, b in cn]
     X0, X1, Y0, Y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
+    if sector is not None:
+        rx0, ry0, rx1, ry1 = sector['rect']; X0, X1, Y0, Y1 = min(X0, rx0 - margin), max(X1, rx1 + margin), min(Y0, ry0 - margin), max(Y1, ry1 + margin)
     quads = [q for q in trackdata.collision_quads(buf) if any(X0 - 20 < p[0] < X1 + 20 and Y0 - 20 < p[1] < Y1 + 20 for p in q[1])]
-    dist = PathDist(cn, far, closed)
+    dist = PathDist(cn, far, closed) if sector is None else sector['dist']
     if route is None:                                  # events: only the corridor (a long diagonal sprint's bbox holds 50k quads of the city)
         quads = [q for q in quads if dist(sum(p[0] for p in q[1]) / 4, sum(p[1] for p in q[1]) / 4) <= margin + 40.0]
     # collision WALLS with a non-zero low flag byte = the barrier group with that id (L4R?.BUN 0x3412f, trackdata.barrier_groups; L4RA 125 groups,
@@ -2284,6 +2520,10 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         est = sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu, _it, _t in near) + sum(len(w['verts']) * 44 + len(w['idx']) * 4 for w, _nu in farl)
         if est + len(quads) * 200 <= GEO_TARGET: break
     if REC is not None: REC.params_hook(lvl, max_px, far)
+    if sector is not None:                              # non-overlap: an instance belongs to the sector that holds its centre
+        rx0, ry0, rx1, ry1 = sector['rect']
+        near = [t for t in near if rx0 <= (t[2]['bb'][0] + t[2]['bb'][3]) / 2 < rx1 and ry0 <= (t[2]['bb'][1] + t[2]['bb'][4]) / 2 < ry1]
+        farl = [t for t in farl if rx0 <= sum(v[0] for v in t[0]['verts']) / len(t[0]['verts']) < rx1 and ry0 <= sum(v[1] for v in t[0]['verts']) / len(t[0]['verts']) < ry1]
     sel = []
     for w, nu, it, tier in near:
         px = [v[0] for v in w['verts']]; py = [v[1] for v in w['verts']]; pz = [v[2] for v in w['verts']]
@@ -2313,12 +2553,14 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         keep.append(w)
     # nfsu2-dragfloor: the drag strips' road surface is rendered geometry (TRN_RDP_DRAG* / RUNWAY / TEMP_ROAD) without
     # 0x34134 collision quads, so the car falls through.  Fill those route samples from the rendered ground triangles.
-    synth, synth_missing = synthetic_ground(keep, pts3, closed, ground_q)
+    gap_before = route_gap_m(pts3, closed, ground_q, sector['rect'] if sector is not None else None) if wc else None
+    synth, synth_missing = synthetic_ground(keep, pts3, closed, ground_q, sloped=wc)
     if synth:
         quads += synth
         ground_q = [(f, q) for f, q in quads if not is_wall(q)]
         gidx = GroundGrid(ground_q)                    # the synthetic floor joins the index for the dense PATH walks
         gpts = [(sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4, sum(p[2] for p in q) / 4) for f, q in ground_q]
+    gap_after = route_gap_m(pts3, closed, ground_q, sector['rect'] if sector is not None else None) if wc else None
     if route is None:
         # dense PATH: sparse Paths nodes (drag / sprint) put the linear height up to ~1 m off the collision between nodes
         zs = route_z_profile(nodes, closed, gidx, sf['zr'][0] if sf else None)
@@ -2412,17 +2654,28 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
                   for i, lv in enumerate(levels)]     # nfsu2pack-10: DXT5 atlas (section ATLB)
         progress('atlas', 2, 2)
     g = Geo()
-    emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
-    emit_world_parts(g, keep, rects, skip, ROLE_ADD, recentre=O, classes=cls)
-    emit_world_parts(g, keep, rects, skip, ROLE_BLEND, recentre=O, classes=cls)
-    if sky is not None:
+    if sector is None:
+        emit_world_parts(g, keep, rects, skip, ROLE_WORLD, recentre=O, classes=cls)
+        emit_world_parts(g, keep, rects, skip, ROLE_ADD, recentre=O, classes=cls)
+        emit_world_parts(g, keep, rects, skip, ROLE_BLEND, recentre=O, classes=cls)
+    else:
+        cells = {}; ch = float(sector.get('chunk', 125.0)); rx0, ry0 = sector['rect'][0], sector['rect'][1]
+        ncol = int(math.ceil((sector['rect'][2] - rx0) / ch)) + 1
+        for w in keep:
+            cells.setdefault((int((((w['xy'][2] + w['xy'][3]) / 2 - ry0) // ch)) * ncol + int((((w['xy'][0] + w['xy'][1]) / 2 - rx0) // ch))), []).append(w)
+        for cid in sorted(cells):                            # only the opaque world role is chunked (the bulk of the triangles); additive / blend / far stay ONE mesh per sector
+            cx = rx0 + (cid % ncol + 0.5) * ch; cy = ry0 + (cid // ncol + 0.5) * ch
+            emit_world_parts(g, cells[cid], rects, skip, ROLE_WORLD, origin=conv(cx - O[0], cy - O[1], 0.0), recentre=O, classes=cls, tag=cid)
+        emit_world_parts(g, keep, rects, skip, ROLE_ADD, recentre=O, classes=cls)
+        emit_world_parts(g, keep, rects, skip, ROLE_BLEND, recentre=O, classes=cls)
+    if sky is not None and sector is None:
         m = sky['matrix']; sc = (m[12], m[13], m[14])
         emit_world_parts(g, [sky], rects, skip, ROLE_SKY, recentre=sc, classes={k: CL_SKY for k in cls}, keymap=keymap)
     fparts = [w for w, _nu in farl]
     far_role = lambda c: ROLE_FAR_ADD if c == CL_ADD else (-1 if c in (CL_BLEND, CL_SKY) else ROLE_FAR)
     emit_world_parts(g, fparts, rects, skip, ROLE_FAR, recentre=O, classes=cls, role_of=far_role)
     emit_world_parts(g, fparts, rects, skip, ROLE_FAR_ADD, recentre=O, classes=cls, role_of=far_role)
-    if marker is not None:
+    if marker is not None and sector is None:
         emit_world_parts(g, [marker], rects, skip, ROLE_MARKER, classes=cls, role_of=lambda c: ROLE_MARKER)
     preview_grid = None
     if rinfo is not None:
@@ -2434,7 +2687,11 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     walls = barrier_walls(bar, gpts) if not bnames else []        # the real barrier collision (above) replaces the instance walls
     on_path = [wl for wl in walls if any(seg_cross(wl[0], wl[1], na, nb) for na, nb in path_pairs(nodes, closed))]
     walls = [wl for wl in walls if wl not in on_path]
-    gt, wt = collision_tris(quads, gpts)
+    equads = quads
+    if sector is not None:                              # non-overlap: a collision quad belongs to the sector that holds its centre (ground index + walls above saw the full box)
+        rx0, ry0, rx1, ry1 = sector['rect']
+        equads = [(f, q) for f, q in quads if rx0 <= sum(p[0] for p in q) / len(q) < rx1 and ry0 <= sum(p[1] for p in q) / len(q) < ry1]
+    gt, wt = collision_tris(equads, gpts, deck_clip=wc)
     for _a, _b, (A, B, C, D) in walls: wt += [(A, B, C), (A, C, D), (A, C, B), (A, D, C)]
     g.begin(ROLE_COLLIDE)
     vid = {}
@@ -2458,7 +2715,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
         u = conv(x - O[0], y - O[1], z - O[2]); path.extend((u[0], u[1], u[2], c))
     progress('respawn', 0, 1)
     gr = Ground(quads, walls)
-    rsp, rfail = respawn_points(pts3, cum, total, gr, closed=closed)
+    rsp, rfail = respawn_points(pts3, cum, total, gr, closed=closed) if sector is None else ([], 0)      # a sector's route jumps between road pieces: no respawn points
     rspn = array.array('f')
     for s, x, y, z, hd in rsp:
         u = conv(x - O[0], y - O[1], z - O[2]); du = conv(math.sin(hd), math.cos(hd), 0.0)
@@ -2470,7 +2727,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
     (p1, _), (p2, _) = point_at(pts3, cum, total, s_line - 9.0, closed), point_at(pts3, cum, total, s_line - 7.0, closed)
     du = conv(p2[0] - p1[0], p2[1] - p1[1], 0.0); yaw = math.atan2(du[0], du[2])
     # the start pose: 8 m before the line, moved like a respawn point off a median / island onto flat road
-    sp, sfail = respawn_points(pts3, cum, total, gr, svals=[(s_line - 8.0) % total if closed else max(0.0, s_line - 8.0)], zref=bz, closed=closed)
+    sp, sfail = respawn_points(pts3, cum, total, gr, svals=[(s_line - 8.0) % total if closed else max(0.0, s_line - 8.0)], zref=bz, closed=closed) if sector is None else ([], 1)
     if not sfail: st = conv(sp[0][1] - O[0], sp[0][2] - O[1], sp[0][3] - O[2])
     trak = [st[0], st[1], st[2], yaw, total, s_line, O[0], O[1], O[2], float(len(pts3)), float(len(quads)), float(len(keep)), 0, 0, 0, 0]
     rc = None
@@ -2505,7 +2762,7 @@ def build_track(root, spec, max_px=256, margin=80.0, far=FAR_R, route=None, orig
                       'preview_tris': prev_tris, 'preview_cell_m': round(prev_cell, 2),
                       'start_found': sf is not None, 'sky': sky is not None, 'add_tris': roles(ROLE_ADD), 'blend_tris': roles(ROLE_BLEND),
                       'far_tris': roles(ROLE_FAR) + roles(ROLE_FAR_ADD), 'marker_tris': roles(ROLE_MARKER),
-                      'respawn_points': len(rsp), 'race_kind': nfsu2_race.KIND_NAMES[int(rc['race'][1])] if rc else None, 'race_grid': bool(rc and rc['grid']), 'respawn_fallbacks': rfail, 'map_fit': round(mapt[3][6], 3) if mapt else None}}
+                      'route_gap_m_before': gap_before, 'route_gap_m_after': gap_after, 'respawn_points': len(rsp), 'sector_chunks': len({m[7] for m in g.meshes if m[4] == ROLE_WORLD}) if sector is not None else 0, 'race_kind': nfsu2_race.KIND_NAMES[int(rc['race'][1])] if rc else None, 'race_grid': bool(rc and rc['grid']), 'respawn_fallbacks': rfail, 'map_fit': round(mapt[3][6], 3) if mapt else None}}
 
 
 _DILATE_MASKS = {}
@@ -2651,6 +2908,7 @@ def encode(pk, spec):
     if pk.get('shdw'):
         d = pk['shdw']
         sec.append((b'SHDW', struct.pack('<2i4f', d['w'], d['h'], d['hx'], d['hz'], d['cx'], d['cz']) + d['a'], 1))
+    if pk.get('pgrb'): sec.append((b'PGRB', array.array('f', pk['pgrb']).tobytes(), 36))
     if 'phys' in pk: sec.append((b'PHYS', array.array('f', pk['phys']).tobytes(), len(pk['phys'])))
     if pk.get('mphy'): sec.append((b'MPHY', array.array('f', pk['mphy']).tobytes(), len(pk['mphy'])))
     if 'path' in pk: sec.append((b'PATH', pk['path'].tobytes(), len(pk['path']) // 4))
@@ -2742,12 +3000,26 @@ def decode(b):
     if 'HUDR' in secs and secs['HUDR'][1] != secs['HUDR'][2] * 40: raise ValueError("HUDR size")
     if 'PNTL' in secs and (secs['PNTL'][1] != secs['PNTL'][2] * 32 or secs['PNTL'][2] < 1): raise ValueError("PNTL size")
     if 'PNTM' in secs and (secs['PNTM'][1] != secs['PNTM'][2] * PAINT_PARAMS * 4 or secs['PNTM'][2] != secs.get('PNTL', (0, 0, -1))[2]): raise ValueError("PNTM size")
+    if 'PGRB' in secs:
+        o, sz, count = secs['PGRB']
+        if kind != KIND_CAR or sz != 144 or count != 36: raise ValueError('PGRB size')
+        values = struct.unpack_from('<36f', b, o)
+        for level in range(4):
+            v = values[level*9:level*9+9]
+            if not (1 <= v[0] <= 6) or int(v[0]) != v[0]: raise ValueError('PGRB gear count')
+            if not all(0.1 <= x <= 20 for x in v[1:3+int(v[0])]): raise ValueError('PGRB ratio')
+            if any(x != 0 for x in v[3+int(v[0]):]): raise ValueError('PGRB padding')
     if 'TUNE' in secs:
         o, sz, c = secs['TUNE']
         if sz != c * 48 or not 1 <= c <= TUNE_MAX_OPTIONS: raise ValueError("TUNE size")
         for i in range(c):
             cat, = struct.unpack_from('<B', b, o + 48 * i + 24); ma, mb = struct.unpack_from('<2i', b, o + 48 * i + 28)
-            if cat not in (TC_RIM, TC_SPOILER, TC_NEON) or not -1 <= ma < M or not -1 <= mb < M or (cat == TC_RIM and (ma < 0 or mb < 0)): raise ValueError("TUNE option %d" % i)
+            if cat not in (TC_RIM, TC_SPOILER, TC_NEON, TC_BODYKIT, TC_HOOD, TC_HEAD, TC_TAIL, TC_WIDE, TC_BASE) or not -1 <= ma < M or not -1 <= mb < M or (cat == TC_RIM and (ma < 0 or mb < 0)): raise ValueError("TUNE option %d" % i)
+            if cat >= TC_BODYKIT:
+                mc = struct.unpack_from('<i', b, o + i*48 + 40)[0]
+                if not -1 <= mc < M: raise ValueError('bodykit glass reference')
+                if ma < 0 and not b[o + i * 48 + 26] & 1: raise ValueError("bodykit without body")
+                if TC_HOOD <= cat <= TC_WIDE and b[o + i * 48 + 27] < 1: raise ValueError("part option without shop category")
     if 'TMNT' in secs and (secs['TMNT'][1] != 32 or secs['TMNT'][2] != 8): raise ValueError("TMNT size")
     if kind == KIND_TUNE and ('TUNE' not in secs or 'TMNT' not in secs): raise ValueError("tune pack without TUNE / TMNT")
     if 'RSPN' in secs and (secs['RSPN'][1] != secs['RSPN'][2] * 20 or secs['RSPN'][2] < 1): raise ValueError("RSPN size")
@@ -2871,16 +3143,16 @@ def build_events(root):
     return {'v': EVENTS_VERSION, 'converter': VERSION, 'events': evs}
 
 
-SPEC_KINDS = {'car': KIND_CAR, 'room': KIND_ROOM, 'track': KIND_TRACK, 'tune': KIND_TUNE, 'city': 10, 'tile': 3, 'events': 11, 'catlas': 2}     # city / tile: open city (nfsu2_city.py): GSC1 index / streaming tile (GSN1 kind 3)
+SPEC_KINDS = {'car': KIND_CAR, 'room': KIND_ROOM, 'track': KIND_TRACK, 'tune': KIND_TUNE, 'tunek': KIND_TUNE, 'tunep': KIND_TUNE, 'city': 10, 'tile': 3, 'events': 11, 'catlas': 2, 'sector': 3}     # city / tile: open city (nfsu2_city.py): GSC1 index / streaming tile (GSN1 kind 3)
 
 
 def valid_id(kind, ident):
     import re
-    if kind in ('car', 'tune'): return re.match(r'^[a-z0-9_]{1,16}$', ident) is not None
+    if kind in ('car', 'tune', 'tunek', 'tunep'): return re.match(r'^[a-z0-9_]{1,16}$', ident) is not None
     if kind == 'room': return ident in ROOMS
     if kind == 'track': return re.match(r'^[abcdfghr][0-9]{4}$', ident) is not None
     if kind == 'city': return re.match(r'^[abcdfghr]$', ident) is not None
-    if kind == 'tile': return re.match(r'^[abcdfghr][0-9]{1,4}$', ident) is not None        # region letter + tile index of the city plan
+    if kind in ('tile', 'sector'): return re.match(r'^[abcdfghr][0-9]{1,4}$', ident) is not None        # region letter + tile / sector index of the city plan
     if kind == 'events': return ident == 'all'
     if kind == 'catlas': return re.match(r'^[abcdfghr]$', ident) is not None      # the shared city atlas of a region (nfsu2.catlas.<r>)
     return False
@@ -2898,8 +3170,9 @@ def _init_caches():
     tpk.BLOB_CACHE_DIR = os.path.join(base, 'blobs') if base else None
 
 
-def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None, mphy=False, catlas=False):
-    global REC
+def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, vinyl=None, record=None, mphy=False, catlas=False, wallclip=False):
+    global REC, WALLCLIP
+    WALLCLIP = (bool(wallclip) and kind in ('tile', 'track')) or kind == 'sector'       # negotiated wc=1: deck-clipped infinite walls (collision_tris deck_clip); default off = legacy bytes
     if kind not in SPEC_KINDS or not valid_id(kind, ident): raise ValueError("bad pack spec %s.%s" % (kind, ident))
     if record and kind not in ('track', 'tile'): raise ValueError("--record-recipe supports track and tile packs only")
     if catlas and kind != 'tile': raise ValueError("--catlas applies to city tile packs only")
@@ -2928,6 +3201,12 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
         progress('write', 1, 1)
         st = dict(pk['stats']); st.update(bytes=len(data), seconds=round(time.time() - t0, 2), name=pk['name'])
         print(json.dumps(st)); return st
+    if kind == 'sector':                              # nfsu2-city-fullload: one non-overlapping part of the whole city (always shared atlas + deck-clipped walls)
+        import nfsu2_city
+        plan = nfsu2_city.build_plan(root, ident[0], progress=progress)
+        si = int(ident[1:])
+        st = nfsu2_city.build_sector(root, plan, si, out, min(max_px, 128)); st.update(seconds=round(time.time() - t0, 2), name='city %s sector %d' % (ident[0], si))
+        progress('write', 1, 1); print(json.dumps(st)); return st
     if kind in ('city', 'tile'):                      # open city (docs/city.md): the planner lives in nfsu2_city.py
         import nfsu2_city
         plan = nfsu2_city.build_plan(root, ident[0], progress=progress)
@@ -2940,13 +3219,13 @@ def build(kind, ident, root, out, max_px=256, paint=(200, 20, 30), margin=80.0, 
             ti = int(ident[1:])
             if ti >= len(plan['tiles']): raise ValueError("tile %d: the city plan has %d tiles" % (ti, len(plan['tiles'])))
             _use_recorder(_rec)                    # record the tile build only, not build_plan's graph_z
-            st = nfsu2_city.build_tile(root, plan, ti, out, min(max_px, 128), catlas=catlas); st.update(seconds=round(time.time() - t0, 2), name='city %s tile %d' % (ident[0], ti))
+            st = nfsu2_city.build_tile(root, plan, ti, out, min(max_px, 128), catlas=catlas, wallclip=WALLCLIP); st.update(seconds=round(time.time() - t0, 2), name='city %s tile %d' % (ident[0], ti))
         if record: st['recipe_bytes'] = REC.write(record)
         progress('write', 1, 1); print(json.dumps(st)); return st
     if vinyl and kind != 'car': raise ValueError("--vinyl applies to car packs only")
     _use_recorder(_rec)
     if kind == 'car': pk = build_car(root, ident, paint, vinyl, mphy)
-    elif kind == 'tune': pk = build_tune(root, ident, paint)
+    elif kind in ('tune', 'tunek', 'tunep'): pk = build_tune(root, ident, paint, kits=kind != 'tune', swap=kind == 'tunep')
     elif kind == 'room': pk = build_room(root, ident, max_px)
     else: pk = build_track(root, ident, max_px, margin)
     data = encode(pk, 'nfsu2.%s.%s' % (kind, ident))
@@ -3005,13 +3284,14 @@ def main(argv):
         ap.add_argument('--record-recipe', default=None, metavar='FILE', help='T2: record the analysis decisions of this track/tile build into a GRC1 recipe')
         ap.add_argument('--mphy-v2', action='store_true', help='include version 2 Drift assist curves (requires mphy=2 negotiation)')
         ap.add_argument('--catlas', action='store_true', help='city tile only: no atlas of its own, UV rectangles into the shared city atlas (nfsu2.catlas.<r>; negotiated catlas=1)')
+        ap.add_argument('--wallclip', action='store_true', help='track / city tile only: clip the always-solid infinite walls to their own deck (negotiated wc=1; default off = legacy bytes)')
         ap.add_argument('--mphy', action='store_true', help='car pack only: add the additive MPHY section (race-type handling from the install\'s SPEED2.EXE; negotiated by the world, default off)')
         a = ap.parse_args(argv)
         vin = None
         if a.vinyl:
             try: vin = {'id': a.vinyl, 'group': a.vinyl_group, 'colours': vinyls.parse_colours(a.vinyl_colour)}
             except ValueError as e: ap.error(str(e))
-        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe, 2 if a.mphy_v2 else a.mphy, a.catlas)
+        build(a.kind, a.ident.lower(), a.game_root, a.out, a.max_px, tuple(int(x) for x in a.paint.split(',')), a.margin, vin, a.record_recipe, 2 if a.mphy_v2 else a.mphy, a.catlas, a.wallclip)
         return 0
     print(__doc__); return 2
 

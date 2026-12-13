@@ -567,7 +567,7 @@ def track_min_gap(track, cars, steps=240):
 TILE_FAR = 250.0      # far-ring radius of a tile pack (m); the event packs use 700 m, too heavy for a streamed section
 
 
-def build_tile(root, plan, ti, out, max_px=128, catlas=False):
+def build_tile(root, plan, ti, out, max_px=128, catlas=False, wallclip=None):
     """build streaming tile `ti` of the plan into a GSN1 track pack at `out` (same loader as the event packs; TRAK[6..8] = the city origin, so the
     tile is placed at Unity (0, 0, 0)). Returns the pack stats."""
     import nfsu2_pack as P
@@ -575,12 +575,101 @@ def build_tile(root, plan, ti, out, max_px=128, catlas=False):
     if P.REC is not None: P.REC.tile_plan(plan, ti)       # T2: tile edge indices + region plan hash
     # '<region>0000' is only build_track's pseudo spec (no race header / event route: the tile route is passed explicitly);
     # it is not a catalogue event (the event chunk starts at 4000). A 2-node cell-border spur is padded inside build_track.
-    pk = P.build_track(root, plan['region'].lower() + '0000', max_px, plan['margin'], far=TILE_FAR, route=route, origin=plan['origin'], catlas=catlas)
+    pk = P.build_track(root, plan['region'].lower() + '0000', max_px, plan['margin'], far=TILE_FAR, route=route, origin=plan['origin'], catlas=catlas, wallclip=wallclip)
     spec = 'nfsu2.tile.%s%d' % (plan['region'].lower(), ti)      # the identity the world asks for (GsvrNfsPack.LPackMatches compares the NAME line with the request spec)
     data = P.encode(pk, spec); P.decode(data)
     with open(out + '.part', 'wb') as fh: fh.write(data)
     os.replace(out + '.part', out)
     st = dict(pk['stats']); st.update(bytes=len(data), tile=ti, tile_id=t['id'], road_m=round(t['road_m']), est_kb=t['est_kb'])
+    return st
+
+
+# ------------------------------------------------------------------ whole-city sectors (nfsu2-city-fullload)
+SECTOR_K = 4          # the whole city as K x K non-overlapping rectangles of the road bbox (K = 4: 16 sectors, the largest ~57 MB est < one 90 MB GSB1 box)
+# grid-order index of the sector behind id n. Packs (MiB, grid order) 16.8 32.4 8.2 27.4 52.4 7.3 4.3 25.4 10.7 10.8 13.6 -> boxes of ids 0-3 / 4-7 / 8-10 = 84.2 / 77.9 / 47.2 MiB (limit 90)
+SECTOR_ORDER = (4, 0, 8, 6, 1, 3, 9, 5, 7, 10, 2)
+SECTOR_CHUNK = 125.0  # render chunk edge (m) inside a sector pack
+
+
+def sector_rects_all(plan, k=SECTOR_K):
+    """-> [(x0, y0, x1, y1)] NFS world rects of the k x k grid on the road bbox +- the tile margin, row-major (index = iy * k + ix)"""
+    g = plan['graph']; xs = [p[0] for p in g.nodes]; ys = [p[1] for p in g.nodes]; m = plan['margin']
+    X0, X1, Y0, Y1 = min(xs) - m, max(xs) + m, min(ys) - m, max(ys) + m; w = (X1 - X0) / k; h = (Y1 - Y0) / k
+    return [(X0 + ix * w, Y0 + iy * h, X0 + (ix + 1) * w, Y0 + (iy + 1) * h) for iy in range(k) for ix in range(k)]
+
+
+def sector_rects(plan, k=SECTOR_K):
+    """the sectors that have road, in grid order (compact ids: nfsu2.sector.<r><n> = the n-th sector with road; 11 of 16 on the real Bayview data).
+    An id >= the count is a valid EMPTY pack (so a fixed GSB1 box list of SECTOR_SLOTS ids never fails a box)."""
+    g = plan['graph']; m = plan['margin']
+    rects = [r for r in sector_rects_all(plan, k) if len(sector_route(g, r, m)) >= 3]
+    if len(rects) == len(SECTOR_ORDER):                  # the real Bayview data: ids ordered so that 4 consecutive ids = one GSB1 box with >= 5 MiB headroom
+        rects = [rects[i] for i in SECTOR_ORDER]
+    return rects
+
+
+class SegDist(object):
+    """distance (xy) to a set of road segments, 256 m grid; > reach answers reach"""
+    def __init__(self, segs, reach):
+        self.reach = reach; self.grid = {}
+        for s in segs:
+            (ax, ay), (bx, by) = s
+            for gx in range(int((min(ax, bx) - reach) // 256), int((max(ax, bx) + reach) // 256) + 1):
+                for gy in range(int((min(ay, by) - reach) // 256), int((max(ay, by) + reach) // 256) + 1): self.grid.setdefault((gx, gy), []).append(s)
+
+    def __call__(self, x, y):
+        best = 1e18
+        for (ax, ay), (bx, by) in self.grid.get((int(x // 256), int(y // 256)), ()):
+            dx, dy = bx - ax, by - ay; L2 = dx * dx + dy * dy or 1e-9
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2)); px, py = ax + dx * t - x, ay + dy * t - y
+            d = px * px + py * py
+            if d < best: best = d
+        return math.sqrt(best) if best < 1e17 else 1e9
+
+
+def sector_route(g, rect, margin):
+    """road walks of the graph edges with a node within `margin` of the rect: one closed walk per connected piece, concatenated (NFS xy list)"""
+    x0, y0, x1, y1 = rect
+    ins = lambda n: x0 - margin <= g.nodes[n][0] <= x1 + margin and y0 - margin <= g.nodes[n][1] <= y1 + margin
+    edges = {(min(a, b), max(a, b)) for a in g.adj for b in g.adj[a] if ins(a) or ins(b)}
+    nb = {}
+    for a, b in edges: nb.setdefault(a, set()).add(b); nb.setdefault(b, set()).add(a)
+    seen = set(); out = []
+    for n0 in sorted(nb):
+        if n0 in seen: continue
+        comp = {n0}; todo = [n0]
+        while todo:
+            u = todo.pop()
+            for v in nb[u]:
+                if v not in comp: comp.add(v); todo.append(v)
+        seen |= comp
+        walk = closed_walk({n: nb[n] & comp for n in comp}, {e for e in edges if e[0] in comp})
+        out += [g.nodes[n] for n in walk]
+    return out
+
+
+SECTOR_SLOTS = 12     # ids the world asks for (3 GSB1 boxes of 4): ids >= len(sector_rects(plan)) answer a valid empty pack
+
+
+def build_sector(root, plan, si, out, max_px=128):
+    """build whole-city sector `si` (compact id, see sector_rects) into a GSN1 track pack at `out`: shared city atlas, the instances / collision quads whose
+    centre lies in the sector rect (non-overlapping), world roles cut into SECTOR_CHUNK cells, deck-clipped walls. An id past the last sector -> a valid empty
+    pack. Returns the pack stats."""
+    import nfsu2_pack as P
+    rects = sector_rects(plan); g = plan['graph']; m = plan['margin']
+    if si >= SECTOR_SLOTS: raise ValueError('sector %d: the world asks for at most %d sectors' % (si, SECTOR_SLOTS))
+    empty = si >= len(rects)
+    rect = (1.0e7, 1.0e7, 1.0e7 + 1.0, 1.0e7 + 1.0) if empty else rects[si]
+    route = sector_route(g, rects[0] if empty else rect, m)
+    segs = [(g.nodes[a], g.nodes[b]) for a in g.adj for b in g.adj[a] if a < b and (rect[0] - TILE_FAR - 20 <= g.nodes[a][0] <= rect[2] + TILE_FAR + 20 and rect[1] - TILE_FAR - 20 <= g.nodes[a][1] <= rect[3] + TILE_FAR + 20
+                                                                                  or rect[0] - TILE_FAR - 20 <= g.nodes[b][0] <= rect[2] + TILE_FAR + 20 and rect[1] - TILE_FAR - 20 <= g.nodes[b][1] <= rect[3] + TILE_FAR + 20)]
+    sec = {'rect': rect, 'dist': SegDist(segs, TILE_FAR), 'chunk': SECTOR_CHUNK}
+    pk = P.build_track(root, plan['region'].lower() + '0000', max_px, m, far=TILE_FAR, route=route, origin=plan['origin'], catlas=True, sector=sec, wallclip=True)
+    spec = 'nfsu2.sector.%s%d' % (plan['region'].lower(), si)
+    data = P.encode(pk, spec); P.decode(data)
+    with open(out + '.part', 'wb') as fh: fh.write(data)
+    os.replace(out + '.part', out)
+    st = dict(pk['stats']); st.update(bytes=len(data), sector=si, rect=[round(v, 1) for v in rect], empty=empty)
     return st
 
 

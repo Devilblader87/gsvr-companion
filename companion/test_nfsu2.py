@@ -113,12 +113,18 @@ class Vendored(unittest.TestCase):
         """every file of tools/nfsu2_SOURCE.txt is the synced copy (edit them in nfsu2-decomp + tools/sync_nfsu2_converter.sh)"""
         lines = open(os.path.join(TOOLS, nfsu2.SOURCE_FILE)).read().splitlines()
         self.assertTrue(lines[0].startswith("source ") and len(lines[0]) == 7 + 40, lines[0])
+        ext = {}
+        for ln in open(os.path.join(TOOLS, "nfsu2_SOURCE_fullcity.txt")).read().splitlines():
+            if ln and not ln.startswith("#"):
+                eh, _, en = ln.partition("  ")
+                ext[en] = eh
         names = []
         for ln in lines[1:]:
             h, _, n = ln.partition("  ")
             names.append(n)
             with open(os.path.join(TOOLS, n), "rb") as fh:
-                self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), h, n)
+                got = hashlib.sha256(fh.read()).hexdigest()
+            self.assertIn(got, (h, ext.get(n)), n)           # the synced copy, or the recorded whole-city edit (nfsu2_SOURCE_fullcity.txt; SOURCE.txt itself stays untouched = no re-key)
         self.assertIn(nfsu2.CONVERTER, names)
         tf = toolfiles.tool_files(TOOLS)
         self.assertTrue(set(names) <= set(tf), sorted(set(names) - set(tf)))
@@ -313,6 +319,14 @@ class Packs(unittest.TestCase):
         self.assertEqual(nfsu2.parse_spec("NFSU2.Room.Crib01"), ("room", "crib01"))
         self.assertEqual(nfsu2.parse_spec("nfsu2.track.c4301"), ("track", "c4301"))
         self.assertEqual(nfsu2.parse_spec("nfsu2.tune.350z"), ("tune", "350z"))
+        self.assertEqual(nfsu2.parse_spec("nfsu2.tunek.350z"), ("tunek", "350z"))      # nfsu2pack-19: the tune pack with body kits is its own spec; nfsu2.tune.<car> is unchanged
+        self.assertEqual(nfsu2.parse_spec("nfsu2.tunep.350z"), ("tunep", "350z"))      # tunek + hoods / lights / widebody: a third spec, tune / tunek unchanged
+        for rx in (nfsu2.PACK_FILE, nfsu2.CACHE_FILE):
+            self.assertTrue(rx.match("nfsu2-tunep-350z-0123456789abcdef-v-0123456789ab.gsn"))
+        self.assertTrue(nfsu2.CACHE_FILE_LOOSE.match("nfsu2-tunep-350z-anything.gsn"))
+        self.assertIn("tunep", nfsu2.KIND_BUDGET_GB)
+        with self.assertRaises(RuntimeError):
+            nfsu2.parse_spec("nfsu2.tunex.350z")
         with self.assertRaises(RuntimeError):
             nfsu2.parse_spec("nfsu2.tune." + "a" * 17)
         self.assertEqual(nfsu2.parse_spec("nfsu2.city.a"), ("city", "a"))
@@ -388,6 +402,32 @@ class Packs(unittest.TestCase):
         self.assertNotIn("CARS/WHEELS/TEXTURES_BBS.BIN", files)
         with self.assertRaises(RuntimeError):
             nfsu2.input_files(root, "tune", "nocar")
+        self.assertEqual(sorted(f for f, _s, _m in nfsu2.input_files(root, "tunep", "350z")), sorted(f for f, _s, _m in nfsu2.input_files(root, "tunek", "350z")))
+        with self.assertRaises(RuntimeError):
+            nfsu2.input_files(root, "tunep", "nocar")
+
+    def test_tunep_records_decode(self):
+        """cats 5..9 (hood / headlight / taillight / widebody / base) are validated like cat 4: mesh refs, glass word at +40, shop category byte 27"""
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+        self.assertEqual((N.TC_HOOD, N.TC_HEAD, N.TC_TAIL, N.TC_WIDE, N.TC_BASE), (5, 6, 7, 8, 9))
+        g = N.Geo()
+        for t in range(2):
+            g.begin(N.ROLE_BODY, (0.0, 0.0, 0.0), t)
+            g.tri(g.vert((0, 0, 0)), g.vert((1, 0, 0)), g.vert((0, 1, 0)))
+            g.end()
+
+        def pack(cat, fl, inch, ma, glass):
+            rec = bytearray(struct.pack(N.TUNE_REC, b"X", cat, 1, fl, inch, ma, -1, 0, 0, 0, 0, 0.0, 0.0))
+            struct.pack_into("<i", rec, 40, glass)
+            return N.encode({"kind": N.KIND_TUNE, "geo": g, "name": "x", "tune": (bytes(rec), 1), "tmnt": [0.0] * 8}, "nfsu2.tunep.x")
+        for cat in (5, 6, 7, 8, 9):
+            N.decode(pack(cat, 0, 11, 0, 1))
+            N.decode(pack(cat, 0, 11, 1, -1))
+        N.decode(pack(N.TC_HOOD, 1, 11, -1, -1))                   # an empty STOCK record
+        for bad in (pack(10, 0, 11, 0, -1), pack(5, 0, 11, 2, -1), pack(5, 0, 11, 0, 2), pack(7, 0, 11, 0, -2), pack(5, 0, 0, 0, -1), pack(5, 0, 11, -1, -1)):
+            with self.assertRaises(ValueError):
+                N.decode(bad)
 
     def test_validate_city_index(self):
         """GSC1 (nfsu2_city.encode of a synthetic 3 x 3 street grid) passes validate_pack; truncation / bad counts are rejected; input_files covers every Paths file"""
@@ -809,6 +849,58 @@ class Packs(unittest.TestCase):
         self.assertEqual(ask("nfsu2.tile.a17"), (k0, p0, d0))                          # the old request: same key, same file, same bytes, no rebuild
         self.assertEqual(len(open(log).read().splitlines()), 3)
 
+    def test_wallclip_and_sector_negotiation(self):
+        """nfsu2-city-fullload: wc=1 (deck-clipped walls) is an additive token for city tiles (--wallclip, -wc<REV> key); nfsu2.sector.<r><n> is a new spec kind (always
+        shared atlas + clipped walls). Every request WITHOUT the token keeps argv, key, file and bytes exactly as before (Bestandsschutz)."""
+        self.assertEqual(nfsu2.parse_spec("nfsu2.sector.a7"), ("sector", "a7"))
+        for bad in ("nfsu2.sector.z1", "nfsu2.sector.a", "nfsu2.sector.a123", "nfsu2.sector."):
+            with self.assertRaises(RuntimeError, msg=bad):
+                nfsu2.parse_spec(bad)
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+        self.assertEqual(nfsu2.WALLCLIP_REV, N.WALLCLIP_REV)
+        m = nfsu2.CACHE_FILE.match("nfsu2-sector-a7-0123456789abcdef-v-0123456789ab-ca1-wc1.gsn")
+        self.assertEqual((m.group(1), m.group(2), m.group(3)), ("sector", "a7", "v-0123456789ab"))
+        m = nfsu2.CACHE_FILE.match("nfsu2-tile-a17-0123456789abcdef-v-0123456789ab-ca1-wc1.gsn")
+        self.assertEqual((m.group(1), m.group(2)), ("tile", "a17"))
+        self.assertIsNotNone(nfsu2.CACHE_FILE.match("nfsu2-tile-a17-0123456789abcdef-v-0123456789ab.gsn"))
+        root = os.path.join(self.d, "NFSU2")
+        os.makedirs(os.path.join(root, "TRACKS"))
+        for f in ("STREAML4RA.BUN", "L4RA.BUN", "LOC4DYNTEX.BIN"):
+            with open(os.path.join(root, "TRACKS", f), "wb") as fh:
+                fh.write(b"x" * 16)
+        src = os.path.join(self.d, "p.gsn")
+        with open(src, "wb") as fh:
+            fh.write(tiny_pack(3))
+        log = os.path.join(self.d, "argv2.log")
+        conv = os.path.join(self.d, "fake2.py")
+        with open(conv, "w") as fh:
+            fh.write("import shutil, sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nshutil.copyfile(%r, sys.argv[sys.argv.index('--out') + 1])\n" % (log, src))
+        b = nfsu2.PackBuilder(converter=conv, frozen=False, python=sys.executable)
+        cache = os.path.join(self.d, "cache2")
+
+        def ask(spec, flags=None):
+            nfsu2.REQUEST.clear()
+            nfsu2.REQUEST.update(flags or {})
+            try:
+                r = b.build(cache, spec, root, log=NOLOG)
+            finally:
+                nfsu2.REQUEST.clear()
+            return r["key"], r["path"], open(r["path"], "rb").read()
+        k0, p0, d0 = ask("nfsu2.tile.a17")
+        k1, p1, _d1 = ask("nfsu2.tile.a17", {"wc": True})
+        self.assertTrue(k1.endswith("-wc2") and k1 == k0 + "-wc2" and p1 != p0)
+        k2, _p2, _d2 = ask("nfsu2.tile.a17", {"wc": True, "catlas": True})
+        self.assertTrue(k2.endswith("-ca1-wc2"))
+        ks, _ps, _ds = ask("nfsu2.sector.a7")
+        self.assertTrue(ks.endswith("-ca1-wc2"))
+        argvs = open(log).read().splitlines()
+        self.assertEqual(len(argvs), 4)
+        self.assertNotIn("--wallclip", argvs[0]); self.assertIn("--wallclip", argvs[1]); self.assertIn("--wallclip", argvs[2])
+        self.assertTrue(" build sector a7 " in " " + argvs[3] and "--wallclip" not in argvs[3])      # the sector spec forces it inside the converter
+        self.assertEqual(ask("nfsu2.tile.a17"), (k0, p0, d0))                          # the old request: same key, same file, same bytes, no rebuild
+        self.assertEqual(len(open(log).read().splitlines()), 4)
+
     def test_tile_prebuild_catlas_variant(self):
         """TilePrebuild: plain tiles until a live request negotiated catlas=1; then the shared atlas is built ONCE first (alone), the tiles after it
         carry the REQUEST flag; a failed atlas leaves the tiles plain and is not retried."""
@@ -842,7 +934,7 @@ class Packs(unittest.TestCase):
             p.catlas = True                                                            # companion.py: a live request carried catlas=1
             for _ in range(4):
                 p.step(state, b, log=NOLOG)
-            self.assertEqual(b.calls, [("nfsu2.city.a", False), ("nfsu2.tile.a0", False), ("nfsu2.catlas.a", False), ("nfsu2.tile.a1", True)])
+            self.assertEqual([c for c in b.calls if not c[0].startswith("nfsu2.sector.")], [("nfsu2.city.a", False), ("nfsu2.tile.a0", False), ("nfsu2.catlas.a", False), ("nfsu2.tile.a1", True)])        # sectors may follow the tiles (nfsu2-city-fullload)
             self.assertIn(("catlas", "a"), b.pinned)
             self.assertEqual(nfsu2.REQUEST.d, {})                                      # the prebuild thread never leaks the flag
             p2 = nfsu2.TilePrebuild(max_tiles=2)
@@ -852,6 +944,41 @@ class Packs(unittest.TestCase):
                 p2.step(state, b2, log=NOLOG)
             self.assertEqual([c for c in b2.calls if c[0].startswith("nfsu2.catlas.")], [("nfsu2.catlas.a", False)])          # tried once
             self.assertTrue(all(not f for s_, f in b2.calls if s_.startswith("nfsu2.tile.")))                                  # tiles stay plain
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_tile_prebuild_sectors_after_tiles(self):
+        """nfsu2-city-fullload: once the nearest tiles are built and the world negotiated catlas=1, the 11 whole-city sector packs follow (once)."""
+        d = tempfile.mkdtemp(prefix="nfssecpre")
+        try:
+            city = os.path.join(d, "city.gsc")
+            with open(city, "wb") as fh:
+                fh.write(gsc1([(0, -10, -10, 0, 0), (1, 0, 0, 10, 10)]))
+            state = types.SimpleNamespace(lock=threading.Lock(), index={"nfsu2": {"game_root": d}}, args=types.SimpleNamespace(cache_dir=d))
+
+            class FB:
+                def __init__(self):
+                    self.calls, self.pinned = [], []
+
+                def pin(self, specs):
+                    self.pinned += list(specs)
+
+                def build(self, cache_dir, spec, root, log=print):
+                    self.calls.append(spec)
+                    return {"path": city, "size": 1 if spec.startswith("nfsu2.city.") else 7, "seconds": 0.0, "cached": True}
+            p = nfsu2.TilePrebuild(max_tiles=2)
+            p.start(); p.catlas = True
+            b = FB()
+            for _ in range(30):
+                p.step(state, b, log=NOLOG)
+            sec = [c for c in b.calls if c.startswith("nfsu2.sector.")]
+            self.assertEqual(sec, ["nfsu2.sector.a%d" % i for i in range(11)])
+            self.assertLess(max(i for i, c in enumerate(b.calls) if c.startswith("nfsu2.tile.")), min(i for i, c in enumerate(b.calls) if c.startswith("nfsu2.sector.")))   # after the tiles
+            p2 = nfsu2.TilePrebuild(max_tiles=2); p2.start()                                       # no catlas negotiated: no sectors
+            b2 = FB()
+            for _ in range(10):
+                p2.step(state, b2, log=NOLOG)
+            self.assertFalse([c for c in b2.calls if c.startswith("nfsu2.sector.")])
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -1392,6 +1519,51 @@ class Live(unittest.TestCase):
                 proc.terminate()
                 proc.wait(10)
             shutil.rmtree(work, ignore_errors=True)
+
+
+REAL_INSTALL = os.environ.get("NFSU2_INSTALL", "/Volumes/Daten/nfsu2_scratch/install")
+
+
+@unittest.skipUnless(os.path.isfile(os.path.join(REAL_INSTALL, "CARS", "240SX", "GEOMETRY.BIN")), "needs the owner's NFSU2 install (NFSU2_INSTALL)")
+class TunepReal(unittest.TestCase):
+    """nfsu2.tunep.<car> on the real install: tune / tunek unchanged (no hood..base records), tunep = tunek + the part categories"""
+
+    def test_tunep_240sx(self):
+        sys.path.insert(0, TOOLS)
+        import nfsu2_pack as N
+        d = tempfile.mkdtemp()
+        try:
+            out = {}
+            for kind in ("tune", "tunek", "tunep"):
+                path = os.path.join(d, kind + ".gsn")
+                N.build(kind, "240sx", REAL_INSTALL, path)
+                self.assertEqual(nfsu2.validate_pack(path), os.path.getsize(path))
+                with open(path, "rb") as fh: b = fh.read()
+                N.decode(b)
+                nsec = struct.unpack_from("<i", b, 12)[0]
+                secs = {struct.unpack_from("<4s3i", b, 32 + 16 * i)[0].decode("latin1"): struct.unpack_from("<4s3i", b, 32 + 16 * i)[1:] for i in range(nsec)}
+                o, _sz, c = secs["TUNE"]
+                recs = [(b[o + 48 * i:o + 48 * i + 24].split(b"\0")[0].decode("latin1"),) + struct.unpack_from("4B2i", b, o + 48 * i + 24) + struct.unpack_from("<i", b, o + 48 * i + 40) for i in range(c)]
+                out[kind] = (b, recs)
+            by = lambda kind, cat: [r for r in out[kind][1] if r[1] == cat]          # noqa: E731
+            for cat in (5, 6, 7, 8, 9):
+                self.assertEqual(by("tune", cat), []); self.assertEqual(by("tunek", cat), [])
+            self.assertEqual(len(by("tunep", 9)), 1)
+            self.assertEqual(by("tunep", 9)[0][0], "BASE")
+            for cat, shop in ((5, {11, 34, 75}), (6, {15}), (7, {14}), (8, {22})):
+                rows = by("tunep", cat)
+                self.assertEqual(rows[0][0], "STOCK"); self.assertEqual(rows[0][3], 1)         # STOCK first, flag 1
+                self.assertGreater(len(rows), 1)
+                for r in rows:
+                    self.assertIn(r[4], shop)
+                    self.assertTrue(r[3] in (0, 1) and 0 <= r[2] <= 4)
+            self.assertEqual({r[4] for r in by("tunep", 5)}, {11, 34, 75})                # plain, group 5 (two-piece) and carbon hoods
+            # rims / spoilers / neon / kit names + levels are the tunek ones, in order
+            for cat in (1, 2, 3, 4):
+                self.assertEqual([(r[0], r[2]) for r in by("tunep", cat)], [(r[0], r[2]) for r in by("tunek", cat)])
+            self.assertLess(len(out["tunep"][0]), 30 * 1024 * 1024)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

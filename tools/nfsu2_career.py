@@ -9,7 +9,7 @@ event indices, -1 none), ev [{n, k (0 circuit 1 sprint 2 streetx 3 url 4 drag 5 
 track ids]}], cars [{c lower-case car id, e event index that unlocks it}] (cars not listed are free), deals [{n, s stage, pay, cash}], shops [{n, room, ms min
 stage}], cats [{c category (1..10 = performance unlock rules of the packages, 11.. visual parts), l label, pts[3], pr[3], u[3 x [type, a, b]]}] (unlock type 0 never 1 shop (a = shop index) 2/3/4 regular / url / sponsor wins in stage
 a >= b, 6 always), packs [{g group, l level, cat, n parts, t total price}], disc [90, 80, megalow shop index], star 500."""
-import json, os, sys
+import json, os, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import career
@@ -34,7 +34,76 @@ def table_hash(names):
     return h
 
 
-def compact(res):
+# requirement byte (REQ_KIND, INFERRED) -> pack event kind code (0 circuit 1 sprint 2 streetx 3 url 4 drag 5 drift)
+REQ_TO_KIND = {1: 0, 2: 5, 3: 4, 4: 1, 5: 2}
+SMS_DELIVER = {'regular_wins', 'url_wins', 'sponsor_wins', 'event_won', 'dvd', 'magazine', 'value'}   # trigger kinds the world can evaluate (docs/career.md 1b row 7)
+
+
+def fehash(s):
+    """bStringHash with the UPPER-case script spelling as in tools/nfsu2_feng.py: h = h * 33 + c, seed 0xFFFFFFFF."""
+    h = 0xFFFFFFFF
+    for c in s.encode('latin1'): h = (h * 33 + c) & 0xFFFFFFFF
+    return h
+
+
+def lang_table(buf):
+    """LANGUAGES/<lang>.bin chunk 0x39000 -> {label hash: text} (same layout as nfsu2_feng.string_table, stdlib only)."""
+    for _d, off, cid, size, _k in career.walk(buf):
+        if cid != 0x39000: continue
+        bo = off + 8; _x, n, ho, so = struct.unpack_from('<4I', buf, bo); out = {}
+        for i in range(n):
+            h, o = struct.unpack_from('<II', buf, bo + ho + i * 8)
+            a = bo + so + o; e = buf.index(b'\0', a); out[h] = buf[a:e].decode('cp1252', 'replace').replace('^', '\n')
+        return out
+    return {}
+
+
+def load_langs(root):
+    """{'en': table, 'de': table} of the owner's LANGUAGES folder (missing file = empty table, texts then stay '')."""
+    out = {}
+    for code, fn in (('en', 'English.bin'), ('de', 'German.bin')):
+        try: out[code] = lang_table(open(career._find(root, 'LANGUAGES/' + fn), 'rb').read())
+        except (OSError, ValueError, struct.error, TypeError): out[code] = {}
+    return out
+
+
+def extras(res, langs, idx):
+    """additive pack sections (old readers ignore them): start, spons, covers, mags, sms. langs = load_langs() ({} in tests)."""
+    def tx(key, code):
+        return langs.get(code, {}).get(fehash(key), '')
+    st = res.get('start') or {}
+    out = {'start': {'cash': st.get('cash', 0), 'stage': st.get('stage', 0), 'free': [c.lower() for c in st.get('free_cars', [])]}}
+    sp = [[] for _ in range(6)]
+    for stg in res['stages']:
+        for o in stg.get('offers', []):
+            sp[stg['index']].append({'n': o['name'], 'en': tx('SPONSOR_' + o['name'], 'en') or o['name'], 'de': tx('SPONSOR_' + o['name'], 'de') or o['name'], 'cash': o['signing_bonus'],
+                                     'pay': o['race_payout'], 'b': o['bonus'], 'rq': [REQ_TO_KIND.get(k, -1) for k in o['requirement_bytes']]})
+    out['spons'] = sp
+    cov = [{'n': d['name'], 's': d['stage'], 'k': 0 if d['kind'] == 'dvd' else 1, 'cash': d['cash'], 'rq': 1 if d['required'] else 0} for d in res['dvds']]
+    cidx = {d['name']: i for i, d in enumerate(res['dvds'])}
+    out['covers'] = cov
+    mags = []
+    for m in res['magazines']:
+        mags.append({'n': m['item'], 's': m['stage'], 't': m['threshold'], 'u': m['type'], 'c': cidx.get(m['item'], -1), 'sms': m['sms']})
+    out['mags'] = mags
+    midx = {m['sms']: i for i, m in enumerate(mags)}
+    dvd_nums = [i for i, d in enumerate(res['dvds']) if d['kind'] == 'dvd']
+    sms = []
+    for r in res['sms']:
+        e = {'i': r['sms'], 't': r['trigger_id'], 'en': tx(r['sms'] + '_BODY', 'en'), 'de': tx(r['sms'] + '_BODY', 'de')}
+        if r['trigger'] in ('regular_wins', 'url_wins', 'sponsor_wins'): e['st'], e['n'] = r['stage'], r['count']
+        elif r['trigger'] == 'event_won': e['e'] = idx.get(r['value'], -1)
+        elif r['trigger'] == 'dvd': e['d'] = dvd_nums[r['value'] - 1] if 1 <= r['value'] <= len(dvd_nums) else -1
+        elif r['trigger'] == 'magazine': e['m'] = midx.get(r['sms'], -1)
+        elif r['trigger'] == 'value': e['v'] = r['value']
+        e['ok'] = 1 if r['trigger'] in SMS_DELIVER and not (r['trigger'] == 'event_won' and e.get('e', -1) < 0) else 0
+        if not e['ok']: e['en'] = e['de'] = ''                       # texts only for messages the world can deliver (pack size)
+        sms.append(e)
+    out['sms'] = sms
+    return out
+
+
+def compact(res, langs=None):
     """career.read_career() result -> the pack dict."""
     ev = res['events']
     idx = {e['name']: i for i, e in enumerate(ev)}
@@ -63,6 +132,9 @@ def compact(res):
            'packs': [{'g': p['group_id'], 'l': p['level'], 'cat': p['category'], 'n': len(p['parts']), 't': p['price']} for p in res['perf_packages']],
            'groups': [g.upper() for g in career.PERF_GROUPS],
            'disc': [res['rules']['package_discount_pct'], res['rules']['package_discount_megalow_pct'], sidx.get(res['rules']['megalow_shop'], -1)], 'star': 500}
+    if 'dvds' in res and 'sms' in res and 'magazines' in res:        # additive sections after every old key (old worlds and the companion validator ignore them)
+        ehash = {career.bhash(e['name']) & 0xFFFFFFFF: i for i, e in enumerate(ev)}
+        out.update(extras(res, langs or {}, ehash))
     return out
 
 
@@ -70,7 +142,10 @@ def build(root, out_path):
     career.price_table = lambda *a, **k: []                  # per-part DB prices are not needed here (category prices are)
     g = open(career._find(root, 'GLOBAL/GLOBALB.BUN'), 'rb').read()
     res = career.read_career(g)
-    pack = compact(res)
+    try:
+        res['start'] = career.start_state(career.car_names(g), res['car_unlocks'])
+    except (KeyError, TypeError): pass
+    pack = compact(res, load_langs(root))
     if len(pack['ev']) < 100 or len(pack['cats']) < 50: raise SystemExit('career tables look wrong (wrong game version?)')
     with open(out_path, 'w') as f: json.dump(pack, f, separators=(',', ':'))
     return pack

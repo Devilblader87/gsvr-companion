@@ -167,3 +167,74 @@ if __name__ == '__main__':
     cat = catalog(gb, car, cg, library_hashes(inst, 'SPOILER/GEOMETRY.BIN'), wheel_libraries(inst))
     print(json.dumps(summary(cat)))
     if '--json' in sys.argv: print(json.dumps(cat, default=list))
+
+
+def kit_parts(parts, car, kit):
+    """Resolve all three source hashes atomically. Partial kits are not installable.
+
+    Use hashes, not the truncated geometry display names (long car IDs lose _A).
+    """
+    byhash = {p['hash']: p for p in parts}
+    out = []
+    for field in ('front', 'rear', 'skirt'):
+        stem = kit.get(field)
+        part = byhash.get(bhash(stem + '_A')) if stem else None
+        if part is None: return None
+        out.append(part)
+    return out
+
+
+# nfsu2.tunep.<car>: swappable parts of the stock body. Part-DB slot -> (stem suffix of the DB part hash, geometry suffixes of one option's part set)
+SWAP_ALT = {S_HOOD: ('HOOD_LEFT', 'HOOD_RIGHT')}      # hood styles 21..25 (shop category 34) are two pieces: <CAR>_STYLE21_HOOD_LEFT / _RIGHT
+SWAP_SLOTS = ((S_HOOD, 'HOOD', ('HOOD',)),
+              (S_HEAD, 'HEADLIGHT', ('HEADLIGHT_LEFT', 'HEADLIGHT_RIGHT')),
+              (S_TAIL, 'BRAKELIGHT', ('BRAKELIGHT',)),
+              (S_BODY, 'BODY', ('BODY', 'DOOR_LEFT', 'DOOR_RIGHT', 'DOOR_PANEL_LEFT', 'DOOR_PANEL_RIGHT', 'DOOR_SILL_LEFT', 'DOOR_SILL_RIGHT')))
+SWAP_CATEGORY = {S_HOOD: (11, 34, 75), S_HEAD: (15,), S_TAIL: (14,), S_BODY: (22,)}
+K_CARBON = 0x721aff7c
+
+
+def swap_hashes(car):
+    """{slot: [geometry hashes of the stock KIT00 part set]} (not filtered by what the geometry has)."""
+    return {slot: [bhash('%s_KIT00_%s_A' % (car, s)) for s in sfx] for slot, _stem, sfx in SWAP_SLOTS}
+
+
+def part_options(db, car, tid, geo_hashes):
+    """Hood / headlight / tail light / widebody options of a car -> {slot: [{name, level, shop, carbon, hashes}]} in database order (stock parts left out:
+    the STOCK record is the KIT00 set). hashes = geometry hashes of the whole part set (lights: left + right, widebody: body + doors + panels + sills);
+    options whose set is not complete in the car's GEOMETRY.BIN are dropped. level = part byte >> 5 (0..4: the shop level; level_of() masks to 0..3 and would
+    fold the level-4 'unique' parts to 0). shop = 0x34a1c category by tools/career.category_of (hood 11, 34 for group 5, 75 carbon; lights 15 / 14; widebody 22).
+    A CARBONFIBRE part has no geometry stem of its own: it takes the geometry of the plain option with the same name (minus ' CARBON FIBRE')."""
+    import career
+    out = {}
+    for slot, stem_sfx, sfx in SWAP_SLOTS:
+        cands = _stems(car, stem_sfx); rows = []; plain = {}
+        for p in db.parts:
+            if p[1] != slot or p[3] >> 8 != tid: continue
+            a = db.attributes(p)
+            carbon = bool(a.get(K_CARBON))
+            shop = career.category_of(slot, p[2] & 0x1F, {k: a[k] for k in (K_CARBON, 0xEBB03E66) if k in a})
+            if shop not in SWAP_CATEGORY[slot]: raise ValueError('%s slot %d: unexpected shop category %d' % (car, slot, shop))
+            if shop != career.SLOT_CATEGORY[slot] and not carbon and not (slot == S_HOOD and shop == 0x22): raise ValueError('shop category %d' % shop)
+            stem = cands.get(p[0]); name = db.name(p); level = p[2] >> 5
+            hashes = None
+            if stem is not None:
+                if '_KIT00_' in stem: continue                        # the stock set
+                pre = stem[:-len(stem_sfx)]
+                hashes = [bhash(pre + s + '_A') for s in sfx]
+                if not all(h in geo_hashes for h in hashes) and slot in SWAP_ALT:
+                    hashes = [bhash(pre + s + '_A') for s in SWAP_ALT[slot]]
+                if not all(h in geo_hashes for h in hashes): continue
+                plain[(name, level)] = hashes
+            rows.append((name, level, shop, carbon, hashes))
+        opts = []; seen = set()
+        for name, level, shop, carbon, hashes in rows:
+            if hashes is None:
+                base = name[:-len(' CARBON FIBRE')] if name.endswith(' CARBON FIBRE') else name
+                hashes = plain.get((base, level))
+                if hashes is None: continue
+            if (name, level, shop) in seen: continue
+            seen.add((name, level, shop))
+            opts.append({'name': name, 'level': level, 'shop': shop, 'carbon': carbon, 'hashes': hashes})
+        out[slot] = opts
+    return out

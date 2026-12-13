@@ -119,6 +119,15 @@ def merge_audio(conv):
     return _AudioMerged(conv)
 
 
+def conv_unavailable(conv, name):
+    """True when the converter says the content of `name` is not installed (ro_conv.unavailable: Wave B without its data)."""
+    f = getattr(conv, "unavailable", None)
+    try:
+        return bool(f(name)) if callable(f) else False
+    except Exception:
+        return False
+
+
 def conv_version(conv, name):
     """the converter version a pack of `name` is stamped / compared with: conv.pack_version(name) (VERSION + the per-pack revision of
     rose_conv.PACK_REV, so bumping one entry rebuilds only that pack), conv.VERSION for a converter without it, None without a converter."""
@@ -492,6 +501,7 @@ class Manager:
         self.errors = {}                        # name -> last build error text (GUI view)
         self.failed = {}                        # name -> {t, fp, conv, err}: no rebuild before FAIL_RETRY_S / other install
         self.prebuild_started = False
+        self._skip_logged = set()
         self.stopped = False
         self.finishing = 0                      # a finished build whose slot update is still being delivered (wait_idle)
         self.threads = []
@@ -736,12 +746,23 @@ class Manager:
                 return self._building(name)
         return {"state": "error", "size": 0, "path": None, "error": f"{self.fl.label} install changed while asking for {name}: ask again"}
 
+    def _skip_note(self, name):
+        """content not installed (conv.unavailable): log ONE plain line per pack per session instead of started/failed lines. -> True if unavailable."""
+        if not conv_unavailable(self.conv, name):
+            return False
+        with self.cv:
+            first = name not in self._skip_logged
+            self._skip_logged.add(name)
+        if first:
+            self.log(f"[{self.fl.tag}] {name}: Wave B content not installed, skipped")
+        return True
+
     def _warm_next(self, name, fp, now):
         """caller holds the lock. W10 FIRST LOAD: the packs the world asks for after `name` (warm_after) go to the front of the background
         queue (behind nothing but the on-demand pack): a first join builds lobby -> avatar -> start zone back to back while the player is in
         the lobby. Fresh packs are skipped by the worker (no disk IO here); packs in their failure cool-down stay where they are."""
         nxt = [n for n in warm_after(self.conv, name, self._zone()) if n != self.demand and n in self.packs()
-               and self._run_of(n) is None
+               and self._run_of(n) is None and not conv_unavailable(self.conv, n)
                and self._fail_block(n, fp, now) is None]
         if not nxt or self.queue[:len(nxt)] == nxt:
             return
@@ -816,7 +837,7 @@ class Manager:
             if gen != self.gen or not self.usable() or self.stopped:
                 return []
             busy = {self.demand} | {c["name"] for c in self.running if not c["cancel"].is_set()}
-            add = [n for n in prebuild_order(self.conv, self.packs(), self._zone()) if n not in busy and n not in self.queue and states.get(n) != "fresh"
+            add = [n for n in prebuild_order(self.conv, self.packs(), self._zone()) if not conv_unavailable(self.conv, n) and n not in busy and n not in self.queue and states.get(n) != "fresh"
                    and (force or self._fail_block(n, fp, now) is None)]
             if force:
                 self.forced.update(add)
@@ -1060,7 +1081,8 @@ class Manager:
                 cur["hist_s"] = sc.get("seconds") if isinstance(sc.get("seconds"), (int, float)) else None
                 kind = cur["kind"]
                 fields = self._building(name) if kind == "demand" else None
-            self.log(f"[{self.fl.tag}] build {name} started ({kind}, conv {getattr(self.conv, 'VERSION', '?')})")
+            if not self._skip_note(name):
+                self.log(f"[{self.fl.tag}] build {name} started ({kind}, conv {getattr(self.conv, 'VERSION', '?')})")
             if fields:
                 self._notify(name, fields)
             self._build_one(cur, install, fp, gen)
@@ -1228,7 +1250,8 @@ class Manager:
             by = cur["preempted_by"]
             self.log(f"[{self.fl.tag}] build {name} cancelled" + (f" (pre-empted by {by}, requeued)" if by and cur["requeue"] else ""))
         elif err is not None:
-            self.log(f"[{self.fl.tag}] build {name} failed: {err}")
+            if not self._skip_note(name):
+                self.log(f"[{self.fl.tag}] build {name} failed: {err}")
         else:
             self.log(f"[{self.fl.tag}] build {name} done in {result:.0f} s")
         try:

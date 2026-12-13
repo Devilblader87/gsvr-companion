@@ -56,13 +56,13 @@ REG = (("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "
        ("HKLM", r"SOFTWARE\WOW6432Node\Electronic Arts\Need for Speed Underground 2", "Install Dir"),
        ("HKLM", r"SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2", "InstallDir"))
 DEFAULT_SUB = os.path.join("EA GAMES", "Need for Speed Underground 2")
-SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|city|tile|catlas|events|art|music|career|feng)\.([a-z0-9_]{1,16})$")
+SPEC = re.compile(r"^nfsu2\.(car|room|track|sound|tune|tunek|tunep|city|tile|catlas|sector|events|art|music|career|feng)\.([a-z0-9_]{1,16})$")
 SOUND_SETS = ("skid", "nos", "turbo", "shift", "crash", "env", "fx")            # + engine<NN> (NN = 00..40: the car's 8 rpm loops + switch sounds)
 SOUND_CONVERTER = "nfsu2_sound.py"
-PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?\.gsn$")
+PACK_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|tunek|tunep|city|tile|events|art|music|career)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?\.gsn$")
 # prune sees the music .gsm packs too (PACK_FILE is the .gsn catalogue / converter check)
-CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|catlas|events|art|music|career|feng)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?(?:-vp1)?(?:-ca[0-9]+)?\.(?:gsn|gsm)$")   # -m / -m2 / -vp1: negotiated car variants (same converter version; without them here the prune took a fresh -vp1 pack for an old version and dropped it before the world's download, ClientSim 2026-12-10)
-CACHE_FILE_LOOSE = re.compile(r"^nfsu2-(car|room|track|sound|tune|city|tile|catlas|events|art|music|career|feng)-([a-z0-9_]{1,16})-.*\.(?:gsn|gsm)$")
+CACHE_FILE = re.compile(r"^nfsu2-(car|room|track|sound|tune|tunek|tunep|city|tile|catlas|sector|events|art|music|career|feng)-([a-z0-9_]{1,16})-[0-9a-f]{16}-(v-[0-9a-f]{12}.*?)(?:-m2?)?(?:-vp1)?(?:-ca[0-9]+)?(?:-wc[0-9]+)?\.(?:gsn|gsm)$")   # -m / -m2 / -vp1: negotiated car variants (same converter version; without them here the prune took a fresh -vp1 pack for an old version and dropped it before the world's download, ClientSim 2026-12-10)
+CACHE_FILE_LOOSE = re.compile(r"^nfsu2-(car|room|track|sound|tune|tunek|tunep|city|tile|catlas|sector|events|art|music|career|feng)-([a-z0-9_]{1,16})-.*\.(?:gsn|gsm)$")
 BATCH_MAX = 90 * 1024 * 1024               # one GSB1 box (models=a,b,c) stays under VRChat's ~100 MB string download
 BATCH_PARTS = 24
 BOX_MAGIC = b"GSB1"
@@ -77,9 +77,12 @@ MUSIC_CONVERTER = "nfsu2_music.py"         # EA Trax soundtrack (EALayer3 stream
 # + sound sets (>180 packs), so the track pre-build churned packs forever and could even evict the event catalogue.
 KIND_BUDGET_GB = {
     "car": 0.5,        # garage cars are pinned; fallback when the garage pre-build is off (car ~4.6 MB)
+    "tunek": 0.6,      # nfsu2.tunek.<car> (tune + body kits, built on request only)
+    "tunep": 0.6,      # nfsu2.tunep.<car> (tunek + hoods / lights / widebody, built on request only)
     "tune": 0.8,       # garage tunes are pinned; fallback (tune ~8.5 MB)
     "track": 3.0,      # every route of the event catalogue (105 tracks x ~8 MB = ~0.84 GB) fits, pre-build targets are pinned too
     "tile": 3.0,       # TILE_PREBUILD (128) city tiles; the planned tiles are pinned, too
+    "sector": 1.2,     # nfsu2.sector.<r><n>: the whole city as 16 non-overlapping sector packs (~0.4 GB of them is the whole city); full-city preload
     "catlas": 0.25,    # the shared city atlas (one ~80 MB pack per converter version; the current one is pinned by the tile prebuild)
     "music": 0.4,      # ~8 GSNM tracks at ~38 MB; the music index is always pinned
 }
@@ -459,6 +462,8 @@ def parse_spec(mod):
         raise RuntimeError(f"bad city region '{ident}'")
     if kind == "tile" and not re.match(r"^[abcdfghr][0-9]{1,4}$", ident):
         raise RuntimeError(f"bad city tile '{ident}'")
+    if kind == "sector" and not re.match(r"^[abcdfghr][0-9]{1,2}$", ident):
+        raise RuntimeError(f"bad city sector '{ident}'")
     if kind == "catlas" and not re.match(r"^[abcdfghr]$", ident):
         raise RuntimeError(f"bad city atlas region '{ident}'")
     if kind == "career" and ident != "all":
@@ -500,8 +505,10 @@ def box_head(req, sizes):
 # ─────────────────────────────── open-city tile prebuild (docs/nfsu2_city.md) ───────────────────────────────
 TILE_REGION = "a"          # the world's GsvrNfsCityStream.region default
 TILE_PARALLEL_MAX = 6      # tiles built at once by the prebuild (also bounded by the scheduler's free pool slots; a city tile peaks near 0.9 GB)
+WALLCLIP_REV = 2            # = tools/nfsu2_pack.py WALLCLIP_REV: the content revision of the deck-clipped walls / sloped synthetic ground (bump it when that logic changes; never the shared converter version)
 CATLAS_REV = 1             # = tools/nfsu2_pack.py CITY_ATLAS_REV (the cache key suffix -ca<REV> of the shared city atlas + its tiles; a test keeps them equal)
 TILE_PREBUILD = 128        # tiles the companion keeps prebuilt around the city origin (stops there; KIND_BUDGET_GB["tile"] holds them)
+SECTOR_PREBUILD = 11       # nfsu2.sector.<r>0..10 queued after the nearest tiles (nfsu2-city-fullload; tools/nfsu2_city.py SECTOR_K grid: 11 cells with road)
 TILE_MAX_STREAK = 4        # failed builds in a row stop the prebuild queue
 
 
@@ -563,6 +570,7 @@ class TilePrebuild:
         self.current = None
         self.streak = 0
         self.bad = []                       # tiles that failed (skipped)
+        self.sectors_queued = False         # nfsu2-city-fullload: the whole-city sector packs are queued ONCE, after the nearest tiles, when a world negotiated catlas=1
         self.need_plan = False
         self.enabled = False
         self.memo = None
@@ -720,6 +728,17 @@ class TilePrebuild:
                 self.atlas_state = False
                 log(f"nfsu2: shared city atlas prebuild failed: {str(ex)[:200]} (tiles stay plain)")
             return True
+        if self.catlas and self.atlas_state and not self.sectors_queued and not self.queue and not self.running:
+            self.sectors_queued = True                       # the 128 nearest tiles are done: now the 11 whole-city sectors (low priority like the tiles; ~1 min of converter time in total)
+            sec = [f"{MOD}.sector.{self.region}{i}" for i in range(SECTOR_PREBUILD)]
+            with self._lock:
+                self.queue += [x for x in sec if not memo.failed(x)]
+                self.total += len(sec)
+            pin = getattr(builder, "pin", None)
+            if callable(pin):
+                pin([("sector", f"{self.region}{i}") for i in range(SECTOR_PREBUILD)])
+            log(f"nfsu2: tile prebuild: {len(sec)} whole-city sector packs queued after the tiles")
+            return True
         n = self.parallel()
         specs = []
         while len(specs) < n:
@@ -782,7 +801,9 @@ def input_files(root, kind, ident, mphy=False):
         st = os.stat(p)
         return [("/".join(main), st.st_size, st.st_mtime_ns)]
     want = [("GLOBAL", "GLOBALB.BUN")]
-    if kind == "tune":
+    if kind in ("car", "tune", "tunek", "tunep"):
+        want += [("CARS", ident, "TEXTURES.BIN"), ("CARS", "TEXTURES.BIN"), ("CARS", "PLATES", "GEOMETRY.BIN")]
+    if kind in ("tune", "tunek", "tunep"):
         main = ("CARS", ident, "GEOMETRY.BIN")
         want += [("CARS", "SPOILER", "GEOMETRY.BIN")]
         wd = ci_path(root, "CARS", "WHEELS")
@@ -806,7 +827,7 @@ def input_files(root, kind, ident, mphy=False):
                 want += [("TRACKS", d, f) for f in sorted(os.listdir(dp)) if re.match(r"^(paths\d{4}|trackposmarkersall)\.bin$", f, re.I)]
             elif re.match(r"^L4R[A-Za-z]\.BUN$", d, re.I):
                 want.append(("TRACKS", d))
-    elif kind in ("city", "tile", "catlas"):
+    elif kind in ("city", "tile", "catlas", "sector"):
         main = ("TRACKS", "STREAML4R%s.BUN" % ident[0])
         want += [("TRACKS", "L4R%s.BUN" % ident[0]), ("TRACKS", "LOC4DYNTEX.BIN"), ("GLOBAL", "InGameCommon.bun")]
         rdir = ci_path(root, "TRACKS", "ROUTESL4R%s" % ident[0])              # every event route of the region is an input of the road graph
@@ -944,6 +965,24 @@ def _validate_city(b, size):
     return size
 
 
+# The career pack converter files are versioned by their OWN content hash in the career pack key (like the feng files in _build), not by the shared converter
+# version: changing career.py / nfsu2_career.py must not move the cache key of any car / track / tile / room pack (Bestandsschutz). source_version() therefore
+# hashes the manifest with these two lines pinned to their 0.9.67-beta.26 values.
+CAREER_FILES = ("career.py", "nfsu2_career.py")
+CAREER_PINNED = {"career.py": "b6f6c2a65498c31425ea648d9ce075494e00b99a0e48ec54b086c003c09705bb",
+                 "nfsu2_career.py": "37d632ab2303d01d490f0a9670c0bfc6dccfa63ca278056c78087a5a5c4436d8"}
+
+
+def _pin_career(raw):
+    out = []
+    for ln in raw.decode("utf-8", "replace").split("\n"):
+        for name, pin in CAREER_PINNED.items():
+            if ln.endswith("  " + name):
+                ln = pin + "  " + name
+        out.append(ln)
+    return "\n".join(out).encode("utf-8")
+
+
 def source_version(tools=None):
     """sha1 over tools/nfsu2_SOURCE.txt (nfsu2-decomp commit + per-file sha256) -> 'n-<12 hex>': only a converter sync rebuilds the packs.
     The frozen build did not bundle the file (constant 'n-unknown' = stale cached packs after a converter update): without it the
@@ -951,7 +990,7 @@ def source_version(tools=None):
     tools = tools or runtime.tools_dir()
     try:
         with open(os.path.join(tools, SOURCE_FILE), "rb") as fh:
-            return "n-" + hashlib.sha1(fh.read()).hexdigest()[:12]
+            return "n-" + hashlib.sha1(_pin_career(fh.read())).hexdigest()[:12]
     except OSError:
         pass
     try:
@@ -1097,14 +1136,24 @@ class PackBuilder:
             for rel in FENG_SOURCES:
                 with open(os.path.join(runtime.tools_dir(), rel), "rb") as source:
                     h.update(source.read())
-        key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}" + ("-m2" if mphy == 2 else "-m" if mphy else "") + ("-vp1" if kind == "car" and REQUEST.get("vphy", False) else "") + self.catlas_suffix(kind)
+        if kind == "career":                                  # own revision: the two career converter files (see CAREER_PINNED)
+            for rel in CAREER_FILES:
+                with open(os.path.join(runtime.tools_dir(), rel), "rb") as source:
+                    h.update(source.read())
+        key = f"{MOD}-{kind}-{ident}-{h.hexdigest()[:16]}-{self.version}" + ("-m2" if mphy == 2 else "-m" if mphy else "") + ("-vp1" if kind == "car" and REQUEST.get("vphy", False) else "") + self.catlas_suffix(kind) + self.wallclip_suffix(kind)
         return key, os.path.join(cache_dir, key + (".gsm" if kind == "music" and ident != "index" else ".gsn"))
 
     @staticmethod
     def catlas_suffix(kind):
         """shared city atlas (tools/shared_atlas.py): the atlas pack and a tile built with the negotiated token catlas=1 carry the layout revision in the
         cache key; every other pack (and every request without the token) keeps its key byte for byte."""
-        return f"-ca{CATLAS_REV}" if kind == "catlas" or (kind == "tile" and REQUEST.get("catlas", False)) else ""
+        return f"-ca{CATLAS_REV}" if kind in ("catlas", "sector") or (kind == "tile" and REQUEST.get("catlas", False)) else ""
+
+    @staticmethod
+    def wallclip_suffix(kind):
+        """nfsu2-city-fullload content hash of the deck-clipped infinite walls (tools/nfsu2_pack.py WALLCLIP): a city tile built with the negotiated token wc=1 and every
+        sector pack carry -wc<REV> in their cache key; every request WITHOUT the token keeps its key (and bytes). No shared converter version bump."""
+        return f"-wc{WALLCLIP_REV}" if kind == "sector" or (kind == "tile" and REQUEST.get("wc", False)) else ""
 
     def cache_path(self, cache_dir, mod, game_root):
         """the cache file build() would serve for this spec (it may not exist yet)"""
@@ -1117,8 +1166,8 @@ class PackBuilder:
         """_build + a negative cache for tiles: the same failing tile (converter exit 1) answers at once for FAIL_TTL seconds instead of another 8-20 s
         subprocess (docs/nfsu2_city.md)."""
         failed = self.__dict__.setdefault("_failed", {})
-        is_tile = mod.startswith(MOD + ".tile.")
-        fkey = mod + ("|catlas" if is_tile and REQUEST.get("catlas", False) else "")      # a failing shared-atlas tile must not hide the plain one (and vice versa)
+        is_tile = mod.startswith(MOD + ".tile.") or mod.startswith(MOD + ".sector.")
+        fkey = mod + ("|catlas" if is_tile and REQUEST.get("catlas", False) else "") + ("|wc" if is_tile and REQUEST.get("wc", False) else "")      # a failing shared-atlas tile must not hide the plain one (and vice versa)
         if is_tile:
             bad = failed.get(fkey)
             if bad is not None and time.monotonic() - bad[0] < self.FAIL_TTL:
@@ -1197,6 +1246,8 @@ class PackBuilder:
         argv = self.argv(kind=kind, ident=ident, game_root=game_root, out=tmp)
         if kind == "tile" and REQUEST.get("catlas", False):
             argv.append("--catlas")                                       # negotiated: geometry only, rectangles into the shared city atlas
+        if kind == "tile" and REQUEST.get("wc", False):
+            argv.append("--wallclip")                                     # negotiated wc=1: infinite walls clipped to their own deck, sloped synthetic ground
         if kind in ("sound", "art", "music", "career", "feng"):               # tools/nfsu2_<x>.py build <id> (own converter script, same low priority subprocess)
             sc = os.path.join(os.path.dirname(self.converter), {"sound": SOUND_CONVERTER, "art": ART_CONVERTER, "music": MUSIC_CONVERTER, "career": CAREER_CONVERTER, "feng": FENG_CONVERTER}[kind])
             argv = [tok.format(python=self.python, converter=sc, ident=ident, game_root=game_root, out=tmp)

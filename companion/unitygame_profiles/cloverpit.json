@@ -48,7 +48,17 @@
    "POWERUP_EXPLANATION_",
    "POWERUP_CHARM_MODIFIER_",
    "POWERUP_FUSION_",
-   "RARITY_POSTER_"
+   "RARITY_POSTER_",
+   "CARD_",
+   "CARDS_",
+   "DECKBOX_",
+   "DIALOGUE_SKIP_",
+   "TOY_PHONE_",
+   "VARIOUS_MAGAZINE_",
+   "DIALOGUE_PHONE_",
+   "ABILITY_NAME_",
+   "ABILITY_DESCR_",
+   "ABILITY_REPLY_"
   ],
   "terms": [
    "MENU_OPTION_RESTART",
@@ -59,7 +69,12 @@
    "SYMBOLS_POSTER_TITLE",
    "TERMINAL_OFFER_NOTIFICATION_TEXT",
    "TERMINAL_OFFER_TEXT",
-   "VARIOUS_POSTER_ALL_SYMBOLS_MULTIPLIER"
+   "VARIOUS_POSTER_ALL_SYMBOLS_MULTIPLIER",
+   "MENU_OPTION_YES",
+   "MENU_OPTION_NO",
+   "MENU_OPTION_CONTINUE",
+   "PHONE",
+   "ABILITIES"
   ]
  },
  "_src_scale": "auto: enabled perspective Camera without target texture, highest depth = 'Camera Game' (Transform y 6.0, level2 path id 4043). scale = eye_height_m / (camera y - floor_y) = 1.6/6.0. The Player SphereCollider (r 1.0, center y 1.0, gravity off) is a physics proxy, not a body height.",
@@ -73,8 +88,12 @@
   "Texture_SlotMachine_Hot7",
   "TextureSlotMachineCRTMask",
   "Cloverpit Logo Orange - For Slot",
-  "Texture_SlotMachineActivationButtonLIGHT"
+  "Texture_SlotMachineActivationButtonLIGHT",
+  "TextureSlotMachineFire",
+  "TextureSlotMachineFireSuper",
+  "TextureSlotMachine999"
  ],
+ "_extra_textures_fire_src": "SlotMachineScript 666 / 999 screen overlays (sharedassets2): TextureSlotMachineFire scrolls (0,-1), TextureSlotMachineFireSuper (0,-2), TextureSlotMachine999 (0,-1). Added 2026-12-13 (additive: only the CloverPit pack hash changes; the world draws them behind its fire switch).",
  "_extra_textures_hot_src": "SlotMachineScript.materialBurningSlotMachine = SlotMachineMat 0..7 (sharedassets2 363-370): identical except _MainTex = Texture_SlotMachine / Texture_SlotMachine_Hot1..7; BurningLevelSet picks the level from spinCoins*10/debt. Not referenced by any scene renderer, so they ride along as extra textures (CpMachine.SetBurningLevel swaps them).",
  "texts": {
   "keep_prefixes": [

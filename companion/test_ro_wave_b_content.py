@@ -38,6 +38,15 @@ class Content(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, 'GSVR_RO_WAVE_B_DATA'): wave_b_content.load()
 
+    def test_unavailable_hook(self):
+        from ro_conv.wave_b_data import NAMES
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(api.unavailable(NAMES[0]))
+            self.assertFalse(api.unavailable('prontera'))
+            self.assertEqual(api.pack_version(NAMES[0])[-len('-wave-b-unprepared'):], '-wave-b-unprepared')   # cache key unchanged
+        with patch.dict(os.environ, {'GSVR_RO_WAVE_B_DATA': '/x'}):
+            self.assertFalse(api.unavailable(NAMES[0]))
+
     def test_sprite_alias_preserves_runtime_tag(self):
         from unittest.mock import Mock
         vfs = Mock()

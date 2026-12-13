@@ -15,6 +15,7 @@ Default template is auto-detected from `pack.py --help`:
 import cacheguard
 from cacheguard import open_cache as open
 import re
+import json
 import hashlib, os, shlex, shutil, struct, subprocess, sys
 
 import buildprog, convequiv, gamekeys, runtime
@@ -123,6 +124,10 @@ def prune_cache(cache_dir, keep_versions, log=print, spare=()):
             os.remove(p)
         except OSError:
             continue
+        try:
+            os.remove(p[:-4] + ".deps.json")
+        except OSError:
+            pass
         n += 1
         freed += sz
     if n:
@@ -217,6 +222,33 @@ def _zfix_restore(path, backup):
             pass
 
 
+def wad_dependencies(bsp, game_root, mod):
+    """Match pack.load_textures, including first-folder wins and fallback order."""
+    if runtime.tools_dir() not in sys.path:
+        sys.path.append(runtime.tools_dir())
+    from bsp30 import Bsp
+    from wad3 import find_wads
+    entities = Bsp(bsp).entity_list()
+    key = entities[0].get("wad", "") if entities else ""
+    found, _, fallback = find_wads(key, game_root, mod)
+    return [[os.path.abspath(p), os.path.getsize(p), sha1_file(p)]
+            for p in found + fallback if os.path.isfile(p)]
+
+
+def deps_match(path, bsp, game_root, mod):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            previous = json.load(fh)
+    except FileNotFoundError:
+        return True  # legacy
+    except (ValueError, OSError):
+        return False
+    try:
+        return previous == wad_dependencies(bsp, game_root, mod)
+    except Exception:
+        return True  # cannot resolve the WADs now: behave like before the manifest existed (serve the cached pack)
+
+
 class Converter:
     def __init__(self, converter, template=None, python=None, timeout=600, frozen=None):
         self.converter = os.path.abspath(converter)
@@ -294,22 +326,44 @@ class Converter:
             bsp_sha = hashlib.sha1(bsp.encode("utf-8") + b"\0" + raw).hexdigest()
         key = f"{mod}-{mapname}-{bsp_sha[:16]}-{self.version}"
         final = os.path.join(cache_dir, key + ".bin")
-        if os.path.isfile(final) and cacheguard.size(final) > 0:
+        track = os.path.basename(self.converter) == "pack.py" and "--game-root" in self.template
+        deps = final[:-4] + ".deps.json"
+        existing = os.path.isfile(final) and cacheguard.size(final) > 0
+        if existing and (not track or deps_match(deps, bsp, game_root, mod)):
             return dict(path=final, size=cacheguard.size(final), key=key, cached=True,
                         seconds=round(time.monotonic() - t0, 3))
         # a pack a byte-identical converter version wrote under its own key (a build from before the equivalence row existed, e.g.
         # beta.24 after its navigation speed-up) is the same file: adopt it under the canonical key instead of converting again
         suffix = self.version[len(self.version.split("-z")[0]):]
         for alias in convequiv.aliases(os.path.basename(self.converter), self.version[:len(self.version) - len(suffix)]):
+            if existing:
+                break  # a stale canonical entry must be rebuilt
             other = os.path.join(cache_dir, f"{mod}-{mapname}-{bsp_sha[:16]}-{alias}{suffix}.bin")
             try:
                 if os.path.isfile(other) and cacheguard.size(other) > 0:
+                    other_deps = other[:-4] + ".deps.json"
+                    if track:
+                        if not deps_match(other_deps, bsp, game_root, mod):
+                            continue
+                        if os.path.exists(other_deps):
+                            shutil.copyfile(other_deps, deps + ".tmp")
+                            os.replace(deps + ".tmp", deps)
+                        elif os.path.exists(deps):
+                            os.remove(deps)
                     os.replace(other, final)
+                    if track and os.path.exists(other_deps):
+                        os.remove(other_deps)
                     log(f"cache: {os.path.basename(other)} adopted as {key}.bin (byte-identical converter version)")
                     return dict(path=final, size=cacheguard.size(final), key=key, cached=True, seconds=round(time.monotonic() - t0, 3))
             except OSError:
                 continue
         tmp = os.path.join(cache_dir, key + ".tmp")
+        snapshot = None
+        if track:
+            try:
+                snapshot = wad_dependencies(bsp, game_root, mod)
+            except Exception as e:  # never block a conversion on the manifest; no manifest = legacy behaviour
+                log(f"cache: no WAD manifest for {key} ({type(e).__name__})")
         argv = self.argv(bsp=bsp, out=tmp, mod=mod, map=mapname, game_root=game_root, mod_dir=mod_dir)
         argv += list(extra)
         log("build: " + " ".join(shlex.quote(a) for a in argv))
@@ -336,5 +390,12 @@ class Converter:
         if self.zfix:
             zfix_postpass(tmp, os.path.dirname(self.converter), self.python, self.frozen, log, self.timeout)
             size = cacheguard.size(tmp)
+        if snapshot is not None:
+            with open(deps + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh)
+        elif track and os.path.exists(deps):
+            os.remove(deps)  # an old manifest must not judge the new pack
         os.replace(tmp, final)
+        if snapshot is not None:
+            os.replace(deps + ".tmp", deps)
         return dict(path=final, size=size, key=key, cached=False, seconds=round(time.monotonic() - t0, 3))

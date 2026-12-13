@@ -34,3 +34,8 @@ def version(name):
     if name not in NAMES: return ''
     if not os.environ.get('GSVR_RO_WAVE_B_DATA'): return '-wave-b-unprepared'
     return '-wave-b-' + load()[1]
+
+
+def unprepared(name):
+    """True for a Wave B map while its content is not installed (the companion then neither prebuilds nor retries it)."""
+    return name in NAMES and not os.environ.get('GSVR_RO_WAVE_B_DATA')

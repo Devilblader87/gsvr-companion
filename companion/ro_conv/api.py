@@ -144,6 +144,12 @@ def default_build(name):
     return isinstance(name, str) and bool(name) and '@' not in name and name in MAP_ORDER
 
 
+def unavailable(name):
+    """rosebuild hook: content for this pack is not installed -> no background prebuild / warm-up / retry (live requests answer as before)."""
+    from .wave_b_content import unprepared
+    return unprepared(name)
+
+
 def warm_after(name):
     """rosebuild W10 warm-up hook: the world asked for `name` -> the maps it asks for next (they go to the front of the background queue).
     Towns: the world fetches only the maps resident around the player (GsvrRoMaps.LResident == towns.resident), in map id order; the culvert floors are built after each other once
