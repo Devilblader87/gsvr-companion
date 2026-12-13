@@ -2,6 +2,15 @@
 
 All versions of the GSVR Companion, newest first. Downloads: [Releases](https://github.com/Devilblader87/gsvr-companion/releases). Back to the [README](README.md).
 
+## 0.9.67-beta.30 (beta channel test build)
+
+- Need for Speed Underground 2: whole-city sector packs `nfsu2.sector.<r><n>` (the city as 11 sectors from your own game files, built in the background after the nearby tiles). Worlds that do not ask for them are unaffected.
+- Need for Speed Underground 2: walls of stacked road decks (bridges, flyovers) are clipped to their own deck, so they no longer block the road above or below. Only for worlds that ask for it; existing city packs stay byte for byte the same.
+- GoldSrc games (Half-Life and mods): the converted-map cache remembers which WAD files a map used, so changing or removing a WAD rebuilds exactly the affected maps.
+- CloverPit: the fire textures are included, and the toy phone, the magazine and the phone abilities show their real texts from your own game files.
+- Compatibility: older worlds get identical answers to their existing requests (checked against beta.23, 59 of 59 cases identical).
+- Includes everything of beta.27 to beta.29.
+
 ## 0.9.67-beta.26 (beta channel test build)
 
 - Need for Speed Underground 2: shared city texture atlas. Worlds can ask for one atlas per city region (built once, about 80 MB) and for city tiles that point into it, so the city is sharper and the tiles build faster. Requests without the new token get exactly the old answers.
