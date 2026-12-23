@@ -25,3 +25,5 @@ wrld_b2a53dbe-e895-4ea4-a837-8f0c9c3cd89e
 wrld_475a4416-9b10-49da-95c8-25defa2123b0
 # GTA Vice City (alpha, private)
 wrld_64700693-3a93-4964-84c4-4c43b4f29945
+# GSVR Labs (test, private)
+wrld_c4e3cfee-fa12-4269-a1ee-a319b5bccf85
